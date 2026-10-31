@@ -11,6 +11,9 @@ Pre-requisites:
 
 Once you have these set up, running `direnv allow` should bootstrap all the tooling from `flake.nix` + `devenv.nix`.
 
+See [Rust toolchain setup](tools/rust/README.md) for how devenv and
+Bazel share Rust, and how to inspect the selected toolchain.
+
 ### Apple toolchain
 
 Apple toolchain recorded on macOS 27.2 (26B123):

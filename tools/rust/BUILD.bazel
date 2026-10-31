@@ -1,0 +1,15 @@
+load(":inspect.bzl", "inspect_rust")
+
+exports_files(["toolchain.BUILD.bazel"])
+
+platform(
+  name = "apple_silicon",
+  constraint_values = [
+    "@platforms//cpu:aarch64",
+    "@platforms//os:osx",
+  ],
+)
+
+inspect_rust(
+  name = "inspect",
+)
