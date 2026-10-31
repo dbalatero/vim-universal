@@ -23,6 +23,11 @@ in
     rust = {
       enable = true;
       channel = "stable";
+
+      # Use the package shared in here to configure the Rust toolchain
+      toolchainPackage = import ./nix/rust-toolchain.nix {
+        system = pkgs.stdenv.hostPlatform.system;
+      };
     };
 
     swift = {

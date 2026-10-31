@@ -1,3 +1,5 @@
+exports_files(["devenv.lock"])
+
 filegroup(
   name = "readme",
   srcs = ["README.md"],
