@@ -1,0 +1,16 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+  name = "core",
+  crate_name = "vim_universal_core",
+  srcs = ["src/lib.rs"],
+  crate_root = "src/lib.rs",
+  edition = "2024",
+  visibility = ["//visibility:public"],
+)
+
+rust_test(
+  name = "unit_tests",
+  crate = ":core",
+  size = "small",
+)
