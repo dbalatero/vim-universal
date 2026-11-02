@@ -1,13 +1,17 @@
 module(name = "vim-universal")
 
+# ╭───────────────────────────────────────────────────────────╮
+# │ Rust setup                                                │
+# ╰───────────────────────────────────────────────────────────╯
+
 # Provide names for platforms (Apple Silicon macOS, etc)
-bazel_dep(name = "platforms", version = "0.0.11")
+bazel_dep(name = "platforms", version = "1.1.0")
 
 # allow importing nix packages into Bazel
 bazel_dep(name = "rules_nixpkgs_core", version = "0.14.0")
 
 # Provide rust build rules and toolchain definitions
-bazel_dep(name = "rules_rust", version = "0.56.0")
+bazel_dep(name = "rules_rust", version = "0.75.0")
 
 # Disable default compiler toolchain with [], so we can plug in our own
 # Nix-supplied compiler
@@ -19,6 +23,6 @@ nix_rust = use_extension("//tools/rust:extensions.bzl", "nix_rust")
 use_repo(nix_rust, "nix_rust")
 
 register_toolchains(
-  "@nix_rust//:toolchain",
-  "@nix_rust//:rustfmt_toolchain",
+    "@nix_rust//:toolchain",
+    "@nix_rust//:rustfmt_toolchain",
 )

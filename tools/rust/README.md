@@ -4,9 +4,8 @@ Devenv and Bazel share the Rust 1.99.1 package defined in
 [`nix/rust-toolchain.nix`](../../nix/rust-toolchain.nix). Its Nixpkgs and
 rust-overlay inputs are pinned by [`devenv.lock`](../../devenv.lock).
 
-Bazel uses `rules_nixpkgs_core` 0.14.0 to import that package and
-`rules_rust` 0.56.0 for Rust build rules. Default compiler downloads
-from `rules_rust` are disabled.
+Bazel uses `rules_nixpkgs_core` to import that package and `rules_rust` for
+Rust build rules. Default compiler downloads from `rules_rust` are disabled.
 
 The registered toolchain runs on and targets Apple Silicon macOS
 (`aarch64-apple-darwin`).
