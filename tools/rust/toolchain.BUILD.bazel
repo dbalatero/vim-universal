@@ -1,81 +1,81 @@
 load(
-  "@rules_rust//rust:toolchain.bzl",
-  "rust_stdlib_filegroup",
-  "rust_toolchain",
-  "rustfmt_toolchain"
+    "@rules_rust//rust:toolchain.bzl",
+    "rust_stdlib_filegroup",
+    "rust_toolchain",
+    "rustfmt_toolchain",
 )
 
 package(default_visibility = ["//visibility:public"])
 
 filegroup(
-  name = "compiler_libraries",
-  srcs = glob([
-    "lib/*.dylib*",
-    "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
-    "lib/rustlib/aarch64-apple-darwin/codegen-backends/*.dylib",
-    "lib/rustlib/aarch64-apple-darwin/lib/*.dylib",
-  ])
+    name = "compiler_libraries",
+    srcs = glob([
+        "lib/*.dylib*",
+        "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
+        "lib/rustlib/aarch64-apple-darwin/lib/*.dylib",
+    ]),
 )
 
 rust_stdlib_filegroup(
-  name = "standard_library",
-  srcs = glob([
-    "lib/rustlib/aarch64-apple-darwin/lib/*.rlib",
-    "lib/rustlib/aarch64-apple-darwin/lib/*.rmeta",
-    "lib/rustlib/aarch64-apple-darwin/lib/*.dylib",
-    "lib/rustlib/aarch64-apple-darwin/lib/*.a",
-    "lib/rustlib/aarch64-apple-darwin/lib/self-contained/**",
-  ]),
+    name = "standard_library",
+    srcs = glob([
+        "lib/rustlib/aarch64-apple-darwin/lib/*.rlib",
+        "lib/rustlib/aarch64-apple-darwin/lib/*.rmeta",
+        "lib/rustlib/aarch64-apple-darwin/lib/*.dylib",
+    ]),
 )
 
 rust_toolchain(
-  name = "implementation",
-  rustc = "bin/rustc",
-  rust_doc = "bin/rustdoc",
-  cargo = "bin/cargo",
-  cargo_clippy = "bin/cargo-clippy",
-  clippy_driver = "bin/clippy-driver",
-  rustfmt = "bin/rustfmt",
-  rustc_lib = ":compiler_libraries",
-  rust_std = ":standard_library",
-  exec_triple = "aarch64-apple-darwin",
-  target_triple = "aarch64-apple-darwin",
-  default_edition = "2021",
-  binary_ext = "",
-  staticlib_ext = ".a",
-  dylib_ext = ".dylib",
-  stdlib_linkflags = ["-lSystem", "-lresolv"],
+    name = "implementation",
+    binary_ext = "",
+    cargo = "bin/cargo",
+    cargo_clippy = "bin/cargo-clippy",
+    clippy_driver = "bin/clippy-driver",
+    default_edition = "2021",
+    dylib_ext = ".dylib",
+    exec_triple = "aarch64-apple-darwin",
+    rust_doc = "bin/rustdoc",
+    rust_std = ":standard_library",
+    rustc = "bin/rustc",
+    rustc_lib = ":compiler_libraries",
+    rustfmt = "bin/rustfmt",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [
+        "-lSystem",
+        "-lresolv",
+    ],
+    target_triple = "aarch64-apple-darwin",
 )
 
 toolchain(
-  name = "toolchain",
-  toolchain = ":implementation",
-  toolchain_type = "@rules_rust//rust:toolchain",
-  exec_compatible_with = [
-    "@platforms//cpu:aarch64",
-    "@platforms//os:osx",
-  ],
-  target_compatible_with = [
-    "@platforms//cpu:aarch64",
-    "@platforms//os:osx",
-  ],
+    name = "toolchain",
+    exec_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:osx",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:osx",
+    ],
+    toolchain = ":implementation",
+    toolchain_type = "@rules_rust//rust:toolchain",
 )
 
 rustfmt_toolchain(
-  name = "rustfmt_implementation",
-  rustfmt = "bin/rustfmt",
+    name = "rustfmt_implementation",
+    rustfmt = "bin/rustfmt",
 )
 
 toolchain(
-  name = "rustfmt_toolchain",
-  toolchain = ":rustfmt_implementation",
-  toolchain_type = "@rules_rust//rust/rustfmt:toolchain_type",
-  exec_compatible_with = [
-    "@platforms//cpu:aarch64",
-    "@platforms//os:osx",
-  ],
-  target_compatible_with = [
-    "@platforms//cpu:aarch64",
-    "@platforms//os:osx",
-  ],
+    name = "rustfmt_toolchain",
+    exec_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:osx",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:osx",
+    ],
+    toolchain = ":rustfmt_implementation",
+    toolchain_type = "@rules_rust//rust/rustfmt:toolchain_type",
 )

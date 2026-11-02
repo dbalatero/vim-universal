@@ -1,5 +1,42 @@
 { pkgs, ... }:
 let
+  # Expose only the host's Xcode selector, rather than all of /usr/bin.
+  # Xcode itself remains provided by the host, not pinned by Nix.
+  xcodeSelect = pkgs.writeShellScriptBin "xcode-select" ''
+    exec /usr/bin/xcode-select "$@"
+  '';
+
+  # Bazel actions have a separate PATH from the dev shell. Keep their tools
+  # Nix-managed while allowing apple_support to locate the selected Xcode.
+  bazelActionPath = pkgs.lib.makeBinPath (
+    with pkgs;
+    [
+      bash
+      coreutils
+      diffutils
+      file
+      findutils
+      gawk
+      gnugrep
+      gnupatch
+      gnused
+      gnutar
+      gzip
+      python3
+      unzip
+      which
+      zip
+      xcodeSelect
+    ]
+  );
+  bazelAppleConfig = pkgs.writeText "bazel-apple-tools.bazelrc" ''
+    build --action_env=PATH=${bazelActionPath}
+    build --host_action_env=PATH=${bazelActionPath}
+  '';
+  bazelWithAppleTools = pkgs.writeShellScriptBin "bazel" ''
+    exec ${pkgs.bazel_9}/bin/bazel --bazelrc=${bazelAppleConfig} "$@"
+  '';
+
   appleTool =
     name:
     pkgs.writeShellScriptBin name ''
@@ -15,6 +52,10 @@ let
     '';
 in
 {
+  # Use the system provided XCode/SDK, not the Nix-flavored one that is behind
+  # cutting-edge.
+  apple.sdk = null;
+
   env = {
     DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer";
   };
@@ -39,8 +80,9 @@ in
   packages =
     with pkgs;
     [
-      bazel
+      bazelWithAppleTools
       bazel-buildtools
+      xcodeSelect
     ]
     ++ map appleTool [
       "swift"

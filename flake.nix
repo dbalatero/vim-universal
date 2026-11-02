@@ -27,9 +27,19 @@
     in
     {
       devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = [ pkgs.devenv ];
-        };
+        default =
+          (pkgs.mkShell.override {
+            # Bootstrap devenv without injecting a compiler or the Apple SDK,
+            # so we can provide our own system SDK
+            stdenv = pkgs.stdenvNoCC.override {
+              # stdenvNoCC == no compilers
+              # remove the SDK
+              extraBuildInputs = [ ];
+            };
+          })
+            {
+              packages = [ pkgs.devenv ];
+            };
       });
     };
 }
