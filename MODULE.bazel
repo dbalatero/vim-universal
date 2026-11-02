@@ -26,3 +26,9 @@ register_toolchains(
     "@nix_rust//:toolchain",
     "@nix_rust//:rustfmt_toolchain",
 )
+
+# ╭───────────────────────────────────────────────────────────╮
+# │ Swift setup                                               │
+# ╰───────────────────────────────────────────────────────────╯
+
+bazel_dep(name = "rules_swift", version = "4.2.2")
