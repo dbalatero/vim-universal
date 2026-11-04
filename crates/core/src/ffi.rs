@@ -29,7 +29,10 @@ mod tests {
             // lifetime of this program
             let greeting = unsafe { CStr::from_ptr(ptr) };
 
-            assert_eq!(greeting.to_bytes_with_nul(), b"Hello from Rust!\0",);
+            assert_eq!(
+                greeting.to_bytes_with_nul(),
+                "Hello from Rust 👋\0".as_bytes()
+            );
         }
     }
 }
