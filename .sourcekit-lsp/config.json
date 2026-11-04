@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/swiftlang/sourcekit-lsp/main/config.schema.json",
+  "fallbackBuildSystem": {
+    "swiftCompilerFlags": [
+      "-parse-as-library"
+    ]
+  }
+}

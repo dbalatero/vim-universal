@@ -1,6 +1,16 @@
-load("@rules_swift//swift:swift_binary.bzl", "swift_binary")
+load("@rules_apple//apple:macos.bzl", "macos_application")
+load("@rules_swift//swift:swift_library.bzl", "swift_library")
 
-swift_binary(
+swift_library(
+    name = "app_sources",
+    srcs = ["VimUniversalApp.swift"],
+)
+
+macos_application(
     name = "macos",
-    srcs = ["main.swift"],
+    bundle_id = "com.balatero.VimUniversal",
+    bundle_name = "VimUniversal",
+    infoplists = ["Info.plist"],
+    minimum_os_version = "11.0",
+    deps = [":app_sources"],
 )
