@@ -31,4 +31,5 @@ register_toolchains(
 # │ Swift setup                                               │
 # ╰───────────────────────────────────────────────────────────╯
 
+bazel_dep(name = "rules_apple", version = "5.3.0")
 bazel_dep(name = "rules_swift", version = "4.2.2")
