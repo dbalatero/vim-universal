@@ -1,16 +1,33 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_swift//swift:swift_interop_hint.bzl", "swift_interop_hint")
 
 rust_library(
-  name = "core",
-  crate_name = "vim_universal_core",
-  srcs = ["src/lib.rs"],
-  crate_root = "src/lib.rs",
-  edition = "2024",
-  visibility = ["//visibility:public"],
+    name = "core",
+    srcs = [
+        "src/ffi.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "vim_universal_core",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
 )
 
 rust_test(
-  name = "unit_tests",
-  crate = ":core",
-  size = "small",
+    name = "unit_tests",
+    size = "small",
+    crate = ":core",
+)
+
+cc_library(
+    name = "ffi",
+    hdrs = ["include/VimUniversalCoreFFI.h"],
+    aspect_hints = [":ffi_swift"],
+    visibility = ["//visibility:public"],
+)
+
+swift_interop_hint(
+    name = "ffi_swift",
+    module_name = "VimUniversalCoreFFI",
 )

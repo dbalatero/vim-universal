@@ -1,5 +1,12 @@
+// Include the FFI interface as a module in this build
+mod ffi;
+
+use std::ffi::CStr;
+
+static GREETING: &CStr = c"Hello from Rust!";
+
 pub fn greeting() -> &'static str {
-    "Hello from Rust!"
+    GREETING.to_str().expect("greeting is valid UTF-8")
 }
 
 #[cfg(test)]
