@@ -1,5 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/swiftlang/sourcekit-lsp/main/config.schema.json",
+  "backgroundIndexing": true,
+  "backgroundPreparationMode": "build",
   "fallbackBuildSystem": {
     "swiftCompilerFlags": [
       "-parse-as-library"

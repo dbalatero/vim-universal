@@ -13,6 +13,36 @@ Once you have these set up, running `direnv allow` should bootstrap all the tool
 
 See [Rust toolchain setup](tools/rust/README.md) for how devenv and Bazel share Rust, and how to inspect the selected toolchain.
 
+### Editing Rust and Swift
+
+Open the editor from the direnv-enabled project shell. The existing development
+environment prepares the language servers' standard project files automatically:
+
+- **Rust:** `rules_rust` generates `rust-project.json` from the workspace's Bazel
+  targets. Its flycheck helper supplies Bazel/rustc and Clippy diagnostics
+  on save. rust-analyzer discovers this file without editor-specific settings.
+- **Swift:** devenv writes `.bsp/sourcekit.json`, pointing SourceKit-LSP at the
+  pinned `sourcekit-bazel-bsp` adapter and the macOS application target. The
+  adapter discovers Swift compiler arguments and the C module from Bazel.
+
+Use your editor's usual rust-analyzer and SourceKit-LSP support (for example,
+Neovim's LSP configuration or VS Code's Rust Analyzer and Swift extensions).
+No personal editor configuration is modified. Existing formatter settings remain
+in effect; the development shell supplies the pinned Rust tools and selected Xcode.
+
+Rust metadata refreshes when direnv reloads, including after changes to the
+watched Bazel definitions at the next shell prompt. SourceKit's adapter discovers
+its build settings on connection. After changing build definitions, return to the
+project shell and restart the language server if the editor still shows old data.
+Generated files are local and ignored by Git; a fresh development shell recreates
+them. The first run builds the Rust editor helpers; later runs use Bazel's cache.
+
+Validated with rust-analyzer 1.99.1, Xcode 27.2's SourceKit-LSP (Swift 6.4.2),
+sourcekit-bazel-bsp 0.8.3, and Neovim 0.13 nightly. Checks cover completion, hover,
+definition navigation, type errors appearing and clearing, and fresh editor
+sessions. Swift navigation reaches `crates/core/include/VimUniversalCoreFFI.h`;
+navigation into the Rust implementation is not provided.
+
 ### Formatting and linting
 
 Each package has `:format` (fix) and `:lint` (read-only checks), including its

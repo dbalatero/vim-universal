@@ -1,11 +1,37 @@
 load(
     "@rules_rust//rust:toolchain.bzl",
+    "rust_analyzer_toolchain",
     "rust_stdlib_filegroup",
     "rust_toolchain",
     "rustfmt_toolchain",
 )
 
 package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "rust_sources",
+    srcs = glob(["lib/rustlib/src/rust/library/**"]),
+)
+
+rust_analyzer_toolchain(
+    name = "rust_analyzer_implementation",
+    proc_macro_srv = "libexec/rust-analyzer-proc-macro-srv",
+    rust_analyzer = "bin/rust-analyzer",
+    rustc = "bin/rustc",
+    rustc_srcs = ":rust_sources",
+    rustc_srcs_path = "lib/rustlib/src/rust/library",
+    version = "1.99.1",
+)
+
+toolchain(
+    name = "rust_analyzer_toolchain",
+    exec_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:osx",
+    ],
+    toolchain = ":rust_analyzer_implementation",
+    toolchain_type = "@rules_rust//rust/rust_analyzer:toolchain_type",
+)
 
 filegroup(
     name = "compiler_libraries",
