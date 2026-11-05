@@ -1,15 +1,18 @@
+load("//tools/style:defs.bzl", "package_style")
 load(":inspect.bzl", "inspect_rust")
 
 exports_files(["toolchain.BUILD.bazel"])
 
 platform(
-  name = "apple_silicon",
-  constraint_values = [
-    "@platforms//cpu:aarch64",
-    "@platforms//os:osx",
-  ],
+    name = "apple_silicon",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:osx",
+    ],
 )
 
 inspect_rust(
-  name = "inspect",
+    name = "inspect",
 )
+
+package_style()

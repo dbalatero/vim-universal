@@ -36,3 +36,6 @@ register_toolchains(
 bazel_dep(name = "rules_apple", version = "5.3.0")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_swift", version = "4.2.2")
+
+style_tools = use_extension("//tools/style:extensions.bzl", "style_tools")
+use_repo(style_tools, "apple_format", "nix_buildtools")
