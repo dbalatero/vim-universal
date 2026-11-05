@@ -13,12 +13,28 @@ Once you have these set up, running `direnv allow` should bootstrap all the tool
 
 See [Rust toolchain setup](tools/rust/README.md) for how devenv and Bazel share Rust, and how to inspect the selected toolchain.
 
-### Rust formatting and linting
+### Formatting and linting
+
+Each package has `:format` (fix) and `:lint` (read-only checks), including its
+Bazel/Starlark files:
 
 ```sh
-bazel run //crates/core:format  # Fix formatting
-bazel test //crates/core:lint   # Check formatting and Clippy without editing files
+bazel run //apps/macos:format  # Swift + Bazel formatting
+bazel test //apps/macos:lint   # Strict Swift style + compiler diagnostics + Bazel
+bazel run //crates/core:format # Rust + Bazel formatting
+bazel test //crates/core:lint  # Rust formatting + Clippy + Bazel
+bazel run //:format           # Root Bazel files
+bazel test //...              # All checks and unit tests
 ```
+
+Swift uses selected Xcode's `swift-format` (6.4.4), with four-space indentation
+and a 100-column limit in [swift-format.json](tools/style/swift-format.json).
+Buildifier 10.1.0 comes from the devenv Nixpkgs revision pinned in `devenv.lock`;
+[buildifier.json](tools/style/buildifier.json) keeps its default lint rules.
+Checks declare their tools/configs as inputs. Formatting only visits declared
+Swift sources and package-local Bazel/Starlark source files, excluding generated
+outputs and external repositories. New packages can call `package_style()` from
+`//tools/style:defs.bzl` to adopt the convention.
 
 ### Apple toolchain
 

@@ -1,6 +1,10 @@
+load("//tools/style:defs.bzl", "package_style")
+
 exports_files(["devenv.lock"])
 
 filegroup(
-  name = "readme",
-  srcs = ["README.md"],
+    name = "readme",
+    srcs = ["README.md"],
 )
+
+package_style()

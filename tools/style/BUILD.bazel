@@ -1,0 +1,8 @@
+load(":defs.bzl", "package_style")
+
+exports_files([
+    "swift-format.json",
+    "buildifier.json",
+])
+
+package_style()
