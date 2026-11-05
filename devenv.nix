@@ -83,6 +83,7 @@ in
     [
       bazelWithAppleTools
       bazel-buildtools
+      just
       xcodeSelect
     ]
     ++ map appleTool [
