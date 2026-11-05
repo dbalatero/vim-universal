@@ -25,6 +25,7 @@ cc_library(
     hdrs = ["include/VimUniversalCoreFFI.h"],
     aspect_hints = [":ffi_swift"],
     visibility = ["//visibility:public"],
+    deps = [":core"],
 )
 
 swift_interop_hint(
