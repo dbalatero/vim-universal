@@ -13,6 +13,13 @@ Once you have these set up, running `direnv allow` should bootstrap all the tool
 
 See [Rust toolchain setup](tools/rust/README.md) for how devenv and Bazel share Rust, and how to inspect the selected toolchain.
 
+### Rust formatting and linting
+
+```sh
+bazel run //crates/core:format  # Fix formatting
+bazel test //crates/core:lint   # Check formatting and Clippy without editing files
+```
+
 ### Apple toolchain
 
 Apple toolchain recorded on macOS 27.2 (26B123):
