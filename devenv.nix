@@ -87,15 +87,20 @@ in
   };
 
   enterShell = ''
-    mkdir -p .bsp/skbsp_generated
-    # Rust checks share the normal output base so bazel-* links stay consistent.
-    # Keep successful cached builds quiet; retain the latest output for failures.
-    if ! {
-      bazel run @rules_rust//tools/rust_analyzer:setup -- \
-        --skip-rustfmt --clippy --output-base "$(bazel info output_base)" print &&
-      bazel run @rules_rust//tools/rust_analyzer:gen_rust_project -- //...
-    } >.devenv/rust-analyzer.log 2>&1; then
-      cat .devenv/rust-analyzer.log >&2
+    if ! /usr/bin/xcrun --sdk macosx --find swiftc >/dev/null 2>&1; then
+      echo "Xcode isn't ready. Skipping Bazel setup." >&2
+      echo "Install Xcode, open it to finish setup, then run: direnv reload" >&2
+    else
+      mkdir -p .bsp/skbsp_generated
+      # Rust checks share the normal output base so bazel-* links stay consistent.
+      # Keep successful cached builds quiet; retain the latest output for failures.
+      if ! {
+        bazel run @rules_rust//tools/rust_analyzer:setup -- \
+          --skip-rustfmt --clippy --output-base "$(bazel info output_base)" print &&
+        bazel run @rules_rust//tools/rust_analyzer:gen_rust_project -- //...
+      } >.devenv/rust-analyzer.log 2>&1; then
+        cat .devenv/rust-analyzer.log >&2
+      fi
     fi
   '';
 
