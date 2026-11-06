@@ -27,6 +27,7 @@ use_repo(nix_rust, "nix_rust")
 register_toolchains(
     "@nix_rust//:toolchain",
     "@nix_rust//:rustfmt_toolchain",
+    "@nix_rust//:rust_analyzer_toolchain",
 )
 
 # ╭───────────────────────────────────────────────────────────╮

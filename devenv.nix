@@ -1,5 +1,7 @@
 { pkgs, ... }:
 let
+  sourcekitBsp = import ./nix/sourcekit-bazel-bsp.nix { inherit pkgs; };
+
   # Expose the host's Xcode selector to the dev shell.
   # Xcode itself remains provided by the host, not pinned by Nix.
   xcodeSelect = pkgs.writeShellScriptBin "xcode-select" ''
@@ -60,6 +62,42 @@ in
   env = {
     DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer";
   };
+
+  # Standard BSP discovery, shared by Neovim, VS Code, and other LSP clients.
+  files.".bsp/sourcekit.json".json = {
+    name = "sourcekit-bazel-bsp";
+    version = sourcekitBsp.version;
+    bspVersion = "2.2.0";
+    languages = [
+      "swift"
+      "c"
+      "cpp"
+      "objective-c"
+      "objective-cpp"
+    ];
+    argv = [
+      "${sourcekitBsp}/bin/sourcekit-bazel-bsp"
+      "serve"
+      "--target"
+      "//apps/macos:macos"
+      "--compile-top-level"
+      "--index-flag"
+      "experimental_convenience_symlinks=ignore"
+    ];
+  };
+
+  enterShell = ''
+    mkdir -p .bsp/skbsp_generated
+    # Rust checks share the normal output base so bazel-* links stay consistent.
+    # Keep successful cached builds quiet; retain the latest output for failures.
+    if ! {
+      bazel run @rules_rust//tools/rust_analyzer:setup -- \
+        --skip-rustfmt --clippy --output-base "$(bazel info output_base)" print &&
+      bazel run @rules_rust//tools/rust_analyzer:gen_rust_project -- //...
+    } >.devenv/rust-analyzer.log 2>&1; then
+      cat .devenv/rust-analyzer.log >&2
+    fi
+  '';
 
   languages = {
     rust = {
