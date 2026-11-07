@@ -8,8 +8,9 @@ Pre-requisites:
 - Install `direnv`
     - Hook `direnv` into your shell
 - Install `nix`
+- Install `devenv`
 
-Once you have these set up, running `direnv allow` should bootstrap all the tooling from `flake.nix` + `devenv.nix`.
+Once you have these set up, running `direnv allow` should bootstrap all the tooling from `devenv.nix`.
 
 See [Rust toolchain setup](tools/rust/README.md) for how devenv and Bazel share Rust, and how to inspect the selected toolchain.
 
