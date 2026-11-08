@@ -4,6 +4,10 @@ The goal of this project is to seamlessly embed a Vim mode in every input box of
 
 We've done a lot of deep research based on my prior work in this area. See @docs/RESEARCH.md for an overview when looking into research tasks.
 
+# Creating Linear tickets
+
+See: @docs/LINEAR.md for more guidance.
+
 # Working on tasks with humans
 
 When we're working together, I will often paste in a Linear ticket to start.
