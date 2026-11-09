@@ -1,6 +1,9 @@
 load("//tools/style:defs.bzl", "package_style")
 
-exports_files(["devenv.lock"])
+exports_files([
+    "devenv.lock",
+    "rustfmt.toml",
+])
 
 filegroup(
     name = "readme",
