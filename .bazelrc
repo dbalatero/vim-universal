@@ -2,3 +2,4 @@ build --macos_minimum_os=11.0
 build --host_macos_minimum_os=11.0
 build --features=swift.enable_v6
 build --@rules_rust//rust/settings:experimental_use_allocator_libraries_with_mangled_symbols
+build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml

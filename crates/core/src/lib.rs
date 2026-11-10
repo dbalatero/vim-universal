@@ -1,5 +1,6 @@
 // Include the FFI interface as a module in this build
 mod ffi;
+mod field_snapshot;
 
 use std::ffi::CStr;
 
