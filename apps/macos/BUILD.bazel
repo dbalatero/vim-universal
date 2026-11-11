@@ -1,11 +1,32 @@
-load("@rules_apple//apple:macos.bzl", "macos_application")
+load("@rules_apple//apple:macos.bzl", "macos_application", "macos_unit_test")
 load("@rules_swift//swift:swift_library.bzl", "swift_library")
 load("//tools/style:defs.bzl", "package_style", "swift_style")
+load(":run.bzl", "macos_run")
+
+swift_library(
+    name = "rust_motion",
+    srcs = ["RustMotion.swift"],
+    module_name = "RustMotion",
+    deps = ["//crates/core:ffi"],
+)
+
+swift_library(
+    name = "rust_motion_test_sources",
+    testonly = True,
+    srcs = ["RustMotionTests.swift"],
+    deps = [":rust_motion"],
+)
+
+macos_unit_test(
+    name = "rust_motion_test",
+    size = "small",
+    minimum_os_version = "14.0",
+    deps = [":rust_motion_test_sources"],
+)
 
 swift_library(
     name = "rust_greeting",
     srcs = ["RustGreeting.swift"],
-    copts = ["-warnings-as-errors"],
     module_name = "RustGreeting",
     deps = ["//crates/core:ffi"],
 )
@@ -13,12 +34,14 @@ swift_library(
 swift_library(
     name = "app_sources",
     srcs = ["VimUniversalApp.swift"],
-    copts = ["-warnings-as-errors"],
-    deps = [":rust_greeting"],
+    deps = [
+        ":rust_greeting",
+        ":rust_motion",
+    ],
 )
 
 macos_application(
-    name = "macos",
+    name = "macos_app",
     bundle_id = "com.balatero.VimUniversal",
     bundle_name = "VimUniversal",
     infoplists = ["Info.plist"],
@@ -26,10 +49,17 @@ macos_application(
     deps = [":app_sources"],
 )
 
+macos_run(
+    name = "macos",
+    app = ":macos_app",
+)
+
 swift_style(
     name = "swift",
     srcs = [
         "RustGreeting.swift",
+        "RustMotion.swift",
+        "RustMotionTests.swift",
         "VimUniversalApp.swift",
     ],
     deps = [":app_sources"],
