@@ -63,7 +63,7 @@ def swift_style(name, srcs, deps = []):
     common = dict(
         srcs = srcs,
         tool = "@apple_format//:swift-format",
-        config = "//tools/style:swift-format.json",
+        config = "//:.swift-format",
         data = ["@apple_format//:identity.txt"],
     )
     _style_binary(

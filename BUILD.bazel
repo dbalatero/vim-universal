@@ -1,6 +1,7 @@
 load("//tools/style:defs.bzl", "package_style")
 
 exports_files([
+    ".swift-format",
     "devenv.lock",
     "rustfmt.toml",
 ])

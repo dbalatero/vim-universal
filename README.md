@@ -59,7 +59,7 @@ bazel test //...              # All checks and unit tests
 ```
 
 Swift uses selected Xcode's `swift-format` (6.4.4), with four-space indentation
-and a 100-column limit in [swift-format.json](tools/style/swift-format.json).
+and a 100-column limit in [.swift-format](.swift-format).
 Buildifier 10.1.0 comes from the devenv Nixpkgs revision pinned in `devenv.lock`;
 [buildifier.json](tools/style/buildifier.json) keeps its default lint rules.
 Checks declare their tools/configs as inputs. Formatting only visits declared
