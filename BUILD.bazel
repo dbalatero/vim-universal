@@ -4,6 +4,8 @@ exports_files([
     ".swift-format",
     "devenv.lock",
     "rustfmt.toml",
+    "Cargo.toml",
+    "Cargo.lock",
 ])
 
 filegroup(

@@ -18,4 +18,11 @@ When we're working together, I will often paste in a Linear ticket to start.
 - Ask me how much I know, and what I'm missing
 - I mostly want to pair together and use you as a sounding board and a way to get unstuck
 - My terminal is often about 35 lines high, 80 chars wide - try to keep things conversational within that size, so I can work in bite-sized pieces
+
+# Commit messages
+
 - If I ask for a commit msg, use Conventional Commits style with a topic line, plus optional bullet points below. Err on the side of brevity for bullet points.
+
+# 3rd party packages
+
+- For packages pulled into Swift or Cargo/Rust, prefer the latest versions.
