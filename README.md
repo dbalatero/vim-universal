@@ -95,7 +95,7 @@ The developer directory, compiler, and SDK paths should point into
 To verify the configuration used by Bazel's Swift compilation action:
 
 ```bash
-bazel aquery 'mnemonic("SwiftCompile", //apps/macos:macos)' --output=text
+bazel aquery 'mnemonic("SwiftCompile", //apps/macos:macos_app)' --output=text
 ```
 
 Check `XCODE_VERSION_OVERRIDE` and `APPLE_SDK_VERSION_OVERRIDE` for the selected
@@ -112,3 +112,8 @@ To build and run the macOS app:
 bazel build //apps/macos
 bazel run //apps/macos
 ```
+
+The run target opens the built app through macOS Launch Services, bringing its
+window forward. Each run launches a fresh instance and waits until it quits;
+closing the last sample window quits the app. The application bundle target is
+`//apps/macos:macos_app`, also used by the Swift language server.

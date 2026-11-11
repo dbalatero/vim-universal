@@ -79,7 +79,7 @@ in
       "${sourcekitBsp}/bin/sourcekit-bazel-bsp"
       "serve"
       "--target"
-      "//apps/macos:macos"
+      "//apps/macos:macos_app"
       "--compile-top-level"
       "--index-flag"
       "experimental_convenience_symlinks=ignore"
