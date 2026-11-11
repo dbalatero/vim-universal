@@ -18,6 +18,16 @@ When we're working together, I will often paste in a Linear ticket to start.
 - Ask me how much I know, and what I'm missing
 - I mostly want to pair together and use you as a sounding board and a way to get unstuck
 - My terminal is often about 35 lines high, 80 chars wide - try to keep things conversational within that size, so I can work in bite-sized pieces
+- Once either of us indicates we're done with the ticket, quiz me on what we did.
+
+# Quizzing and tutoring
+
+- For a post-ticket quiz, use a lightweight review mode of the `socratic-tutor` skill. These instructions override its full-session workflow for ticket reviews.
+  - Use our implementation conversation as the initial diagnostic; skip formal placement, skill maps, progress bars and mastery levels.
+  - Ask one question at a time. Focus on predicting behavior, explaining design choices and applying concepts to new examples.
+  - Probe mistaken reasoning with a narrower question before explaining. Explain unfamiliar library facts directly rather than expecting me to deduce undocumented behavior.
+  - Revisit misconceptions later with a different example to check understanding, then finish with a short recap of any remaining weak spots. Do not require mastery of every subskill to end a ticket review.
+- Use the full `socratic-tutor` workflow when I explicitly request a structured tutoring or mastery session. A request to quiz me on a ticket alone means the lightweight review above.
 
 # Commit messages
 
