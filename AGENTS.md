@@ -6,7 +6,15 @@ We've done a lot of deep research based on my prior work in this area. See @docs
 
 # Creating Linear tickets
 
-See: @docs/LINEAR.md for more guidance.
+See: @docs/LINEAR.md for more guidance. Always use the Linear MCP.
+
+# Rust and platform responsibilities
+
+- Rust owns Vim key interpretation, command buffering/counts, modes, selection policy and operation sequencing. Platform adapters forward neutral key inputs and platform facts, not pre-parsed Vim commands.
+- Rust returns UI state (including mode and pending input), an immediate key pass/consume decision, and zero or more platform-neutral effects. Pending input describes an unfinished sequence, not keystroke history.
+- Swift owns macOS event translation, text/selection acquisition, native UI rendering and effect execution. It reports snapshots/completions back to Rust with session/operation identity; it does not reconstruct Vim semantics or decide the next editing operation.
+- Keep platform types and APIs outside the portable Rust engine. Test with a fake adapter so another operating system can implement the same narrow protocol later. Avoid speculative cross-platform infrastructure.
+- Prefix-only input should not require a field snapshot. Rust requests acquisition when needed; platform work must not block input capture. Keep requested edits distinct from observed completion.
 
 # Working on tasks with humans
 

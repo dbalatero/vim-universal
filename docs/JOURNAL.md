@@ -1,5 +1,77 @@
 # Planning journal
 
+## 2026-11-11 — Serialize sessions and separate input deferral
+
+Recorded an actor-style session without requiring an async runtime: one owner,
+synchronous event handling, asynchronous adapter work and a bounded key FIFO.
+Replies/invalidation must progress while keys wait. Rust queue tests belong to
+VIM-35, ABI serialization to VIM-26, and native-input deferral/ordering to VIM-28.
+An opaque deferred-event token is a candidate contract, not a chosen API or a
+claim that replay preserves typing/IME behavior. Failure, timeout, cancellation
+and overflow UX remain open; buffered keys must not move to another field.
+
+Reopened pending-display timing in the design and VIM-35/VIM-33: completed
+syntax may clear immediately or remain visible during execution. Parser
+completion stays separate from edit acceptance either way. These are planning
+updates only; no state-machine or adapter implementation was added.
+
+## 2026-11-11 — Separate observations from command acceptance
+
+Added [VIM_STATE_MACHINE.md](VIM_STATE_MACHINE.md) as a compact design map for
+VIM-35: modes, pending syntax, command memory, execution and field-session
+validity are separate dimensions. Broader Vim behavior is reference scope, not
+an instruction to implement every mode in the first slice.
+
+Agreed that Rust defines expected outcomes, compares reported observations and
+commits associated Vim state. Swift selects platform APIs, executes semantic
+requests and reports observed text/selection plus limits and failures. Rust does
+not own app/API routing; the adapter does not decide Vim command acceptance.
+Readback is not an atomic transaction, and uncertain/partial changes cannot be
+treated as confirmed no-effect or safely replayed. Exact reply types, evidence
+requirements and busy-session policy remain open. This records design only.
+
+Added a counted-find sequence diagram with accepted, refused and uncertain
+branches. Updated VIM-35, VIM-26 and VIM-33 to reference the design and explicitly
+test Rust-owned comparison/acceptance rather than trusting adapter success flags.
+The document is a local draft until committed and published; ticket status and
+dependencies are unchanged.
+
+## 2026-11-11 — Put key interpretation and UI state in Rust
+
+Revised the earlier VIM-33 split after design discussion. Swift forwards neutral
+keys and platform facts; Rust owns modes, counts, command buffering, selection
+policy and sequencing. Each input returns an immediate pass/consume decision and
+post-input UI state separately from platform effects. `3` and then `f` display
+`3` and `3f` without reading the field; the target completes the sequence, clears
+pending display and requests a snapshot. Completion of that request can produce
+a selection effect. All replies are correlated to their session and operation.
+Platform adapters perform requests and report results; Rust does not call Swift
+directly or accept pre-parsed Vim motion commands from it.
+
+Created [VIM-35](https://linear.app/vim-universal/issue/VIM-35) for the pure Rust
+session and fake-reply tests. Moved [VIM-26](https://linear.app/vim-universal/issue/VIM-26)
+to M2.03b for the C ABI/effect round trip; it now depends on VIM-35.
+[VIM-33](https://linear.app/vim-universal/issue/VIM-33) is M2.03c: synthetic key
+input, fake effects and Rust-provided mode/pending-input display in Swift, after
+VIM-26. VIM-24/VIM-25 remain an independent fixture/acquisition branch. VIM-27
+joins that branch with the session protocol; VIM-28 connects native keys rather
+than implementing a second command parser. VIM-29 and VIM-32 now explicitly
+extend and verify Rust-owned UI state. Existing statuses and completed work were
+preserved. Nonempty-selection, unsupported-key and busy-session policies remain
+explicit design/test decisions in VIM-35, not assumed implementation.
+
+Created [VIM-34](https://linear.app/vim-universal/issue/VIM-34), M2.13, as the P2
+(Medium) end-of-milestone search-memory cleanup: early return for forward search,
+two passes for backward search and O(1) extra search memory. Scheduling it last
+does not create a false technical dependency on VIM-32.
+
+These are planning updates, not implementation. Titles and dependency edges
+record the recommended sequence; the MCP cannot change manual list rank, and no
+computer interaction was used to reorder issues. The platform split is also
+recorded in AGENTS.md. The portable-core/effect separation is consistent with the
+[editing-port research](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/EDITING_PORT.md);
+additional operating-system adapters remain future work.
+
 ## 2026-11-11 — Separate motion search from ABI planning
 
 Scoped [VIM-23](https://linear.app/vim-universal/issue/VIM-23) to pure Rust
