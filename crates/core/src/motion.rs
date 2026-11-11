@@ -1,0 +1,585 @@
+//! Pure character-find planning in UTF-16 coordinates.
+//!
+//! Targets are printable ASCII and must occur at a grapheme start.
+//! TODO: Consider matching precomposed accents: `e` matches `e\u{0301}`,
+//! but not `\u{00E9}`. Preserve original UTF-16 offsets if normalizing comparisons.
+
+use icu_segmenter::GraphemeClusterSegmenter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Forward,
+    Backward,
+}
+
+/// An offset measured in UTF-16 code units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Utf16Offset(pub(crate) u64);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FindCharPositionError {
+    InvalidUtf16,
+    InvalidOrigin,
+    UnsupportedTarget,
+    InvalidOccurrence,
+}
+
+/// Finds a matching character on the current logical line.
+///
+/// Searches strictly before or after `origin`.
+/// Returns `Ok(None)` when there aren't enough matches.
+/// CR, LF and CRLF delimit logical lines. The end of the text is a valid origin.
+///
+/// # Arguments
+///
+/// * `text` — Document text encoded as UTF-16.
+/// * `origin` — Position to search from, in UTF-16 code units.
+/// * `target` — Printable ASCII character to find.
+/// * `direction` — Search forward or backward from the origin.
+/// * `occurrence` — Which match to return: 1 means the nearest.
+///
+/// # Errors
+///
+/// Returns an error for malformed UTF-16, an invalid origin,
+/// an unsupported target, or an occurrence of zero.
+pub(crate) fn find_char_position(
+    text: &[u16],
+    origin: Utf16Offset,
+    target: char,
+    direction: Direction,
+    occurrence: usize,
+) -> Result<Option<Utf16Offset>, FindCharPositionError> {
+    if occurrence == 0 {
+        return Err(FindCharPositionError::InvalidOccurrence);
+    }
+
+    if !target.is_ascii() || target.is_ascii_control() {
+        return Err(FindCharPositionError::UnsupportedTarget);
+    }
+
+    // Validate UTF-16 without allocating a copy.
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| FindCharPositionError::InvalidUtf16)?;
+    }
+
+    // Ensure the origin is on a grapheme boundary
+    let origin = usize::try_from(origin.0)
+        .map_err(|_| FindCharPositionError::InvalidOrigin)?;
+
+    let segmenter = GraphemeClusterSegmenter::new();
+
+    if !segmenter
+        .segment_utf16(text)
+        .any(|boundary| boundary == origin)
+    {
+        return Err(FindCharPositionError::InvalidOrigin);
+    }
+
+    // Figure out the range of text for the current line
+    let line_range = logical_line_range(text, origin);
+    let line_start = line_range.start;
+    let line = &text[line_range];
+
+    let target_unit = target as u16;
+    let mut matches = Vec::new();
+
+    for boundary in segmenter.segment_utf16(line) {
+        if line.get(boundary) != Some(&target_unit) {
+            continue;
+        }
+
+        // Found a single match
+        let position = line_start + boundary;
+        let in_direction = match direction {
+            Direction::Forward => position > origin,
+            Direction::Backward => position < origin,
+        };
+
+        if in_direction {
+            matches.push(position);
+        }
+    }
+
+    if matches.len() < occurrence {
+        return Ok(None);
+    }
+
+    let index = match direction {
+        Direction::Forward => occurrence - 1,
+        Direction::Backward => matches.len() - occurrence,
+    };
+
+    Ok(Some(Utf16Offset(matches[index] as u64)))
+}
+
+/// Returns the logical line containing an already-validated origin.
+/// Excludes CR/LF line endings.
+fn logical_line_range(text: &[u16], origin: usize) -> std::ops::Range<usize> {
+    // Match function for line break
+    let is_line_break =
+        |unit: &u16| *unit == u16::from(b'\n') || *unit == u16::from(b'\r');
+
+    let line_start = text[..origin]
+        .iter()
+        .rposition(is_line_break)
+        .map_or(0, |index| index + 1);
+
+    let line_end = text[origin..]
+        .iter()
+        .position(is_line_break)
+        .map_or(text.len(), |index| origin + index);
+
+    line_start..line_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod find_char_position {
+        use super::*;
+
+        #[test]
+        fn backward_find_requires_enough_matches() {
+            let text: Vec<u16> = "e e x".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(4),
+                'e',
+                Direction::Backward,
+                3,
+            );
+
+            assert_eq!(result, Ok(None));
+        }
+
+        #[test]
+        fn backward_find_returns_requested_occurrence() {
+            let text: Vec<u16> = "e e e x".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(6),
+                'e',
+                Direction::Backward,
+                3,
+            );
+
+            assert_eq!(result, Ok(Some(Utf16Offset(0))));
+        }
+
+        #[test]
+        fn forward_find_excludes_origin() {
+            let text: Vec<u16> = "e e e".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(0),
+                'e',
+                Direction::Forward,
+                2,
+            );
+
+            assert_eq!(result, Ok(Some(Utf16Offset(4))));
+        }
+
+        #[test]
+        fn forward_find_stays_on_current_line() {
+            let text: Vec<u16> = "x\ne".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(0),
+                'e',
+                Direction::Forward,
+                1,
+            );
+
+            assert_eq!(result, Ok(None));
+        }
+
+        #[test]
+        fn forward_find_returns_utf16_offset_after_emoji() {
+            let text: Vec<u16> = "x😀e".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(0),
+                'e',
+                Direction::Forward,
+                1,
+            );
+
+            assert_eq!(result, Ok(Some(Utf16Offset(3))));
+        }
+
+        #[test]
+        fn forward_find_matches_base_of_combining_sequence() {
+            // U+0301 is a combining acute accent: e + ◌́ forms the grapheme é.
+            let text: Vec<u16> = "x e\u{0301}".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(0),
+                'e',
+                Direction::Forward,
+                1,
+            );
+
+            assert_eq!(result, Ok(Some(Utf16Offset(2))));
+        }
+
+        #[test]
+        fn forward_find_does_not_match_precomposed_accent() {
+            // U+00E9 is é as one scalar, rather than e + a combining accent.
+            // TODO: Consider accent-insensitive matching in the future.
+            let text: Vec<u16> = "x \u{00E9}".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(0),
+                'e',
+                Direction::Forward,
+                1,
+            );
+
+            assert_eq!(result, Ok(None));
+        }
+
+        #[test]
+        fn rejects_origin_inside_combining_sequence() {
+            // e is at offset 0; its combining acute accent is at offset 1.
+            let text: Vec<u16> = "e\u{0301} x".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(1),
+                'x',
+                Direction::Forward,
+                1,
+            );
+
+            assert_eq!(result, Err(FindCharPositionError::InvalidOrigin));
+        }
+
+        #[test]
+        fn forward_find_on_empty_crlf_line_returns_none() {
+            let text: Vec<u16> = "x\r\n\r\ne".encode_utf16().collect();
+
+            let result = find_char_position(
+                &text,
+                Utf16Offset(3),
+                'e',
+                Direction::Forward,
+                1,
+            );
+
+            assert_eq!(result, Ok(None));
+        }
+
+        #[test]
+        fn backward_find_excludes_origin() {
+            let text: Vec<u16> = "e e e".encode_utf16().collect();
+            assert_eq!(
+                find_char_position(
+                    &text,
+                    Utf16Offset(4),
+                    'e',
+                    Direction::Backward,
+                    2
+                ),
+                Ok(Some(Utf16Offset(0)))
+            );
+        }
+
+        #[test]
+        fn missing_or_insufficient_matches_return_none() {
+            let text: Vec<u16> = "e x e".encode_utf16().collect();
+            for direction in [Direction::Forward, Direction::Backward] {
+                for (target, occurrence) in
+                    [('z', 1), ('e', 2), ('e', usize::MAX)]
+                {
+                    assert_eq!(
+                        find_char_position(
+                            &text,
+                            Utf16Offset(2),
+                            target,
+                            direction,
+                            occurrence
+                        ),
+                        Ok(None),
+                        "{direction:?}, {target:?}, {occurrence}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn searches_stay_between_lf_cr_and_crlf_endings() {
+            for ending in ["\n", "\r", "\r\n"] {
+                let text: Vec<u16> =
+                    format!("e{ending}x{ending}e").encode_utf16().collect();
+                let origin = Utf16Offset(1 + ending.len() as u64);
+                for direction in [Direction::Forward, Direction::Backward] {
+                    assert_eq!(
+                        find_char_position(&text, origin, 'e', direction, 1),
+                        Ok(None),
+                        "{ending:?}, {direction:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn returns_document_offsets_on_later_lines() {
+            let text: Vec<u16> = "😀\r\ne x e".encode_utf16().collect();
+            for (direction, expected) in
+                [(Direction::Forward, 8), (Direction::Backward, 4)]
+            {
+                assert_eq!(
+                    find_char_position(
+                        &text,
+                        Utf16Offset(6),
+                        'e',
+                        direction,
+                        1
+                    ),
+                    Ok(Some(Utf16Offset(expected)))
+                );
+            }
+        }
+
+        #[test]
+        fn empty_text_and_empty_lines_have_no_matches() {
+            for (input, origin) in
+                [("", 0), ("\n", 0), ("\n", 1), ("e\n\ne", 2), ("e\r\n", 3)]
+            {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                for direction in [Direction::Forward, Direction::Backward] {
+                    assert_eq!(
+                        find_char_position(
+                            &text,
+                            Utf16Offset(origin),
+                            'e',
+                            direction,
+                            1
+                        ),
+                        Ok(None),
+                        "{input:?}, {origin}, {direction:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn accepts_origin_at_text_end() {
+            let text: Vec<u16> = "e😀".encode_utf16().collect();
+            assert_eq!(
+                find_char_position(
+                    &text,
+                    Utf16Offset(3),
+                    'e',
+                    Direction::Backward,
+                    1
+                ),
+                Ok(Some(Utf16Offset(0)))
+            );
+            assert_eq!(
+                find_char_position(
+                    &text,
+                    Utf16Offset(3),
+                    'e',
+                    Direction::Forward,
+                    1
+                ),
+                Ok(None)
+            );
+        }
+
+        #[test]
+        fn backward_find_matches_combining_base_after_emoji() {
+            // U+0301 attaches to e; the preceding emoji occupies two UTF-16 units.
+            let text: Vec<u16> = "😀e\u{0301} x".encode_utf16().collect();
+            assert_eq!(
+                find_char_position(
+                    &text,
+                    Utf16Offset(5),
+                    'e',
+                    Direction::Backward,
+                    1
+                ),
+                Ok(Some(Utf16Offset(2)))
+            );
+        }
+
+        #[test]
+        fn skips_ascii_target_inside_a_grapheme() {
+            // U+0600 has the Unicode Prepend property: it joins the following e.
+            // That e is ASCII, but is not a valid grapheme start.
+            let text: Vec<u16> = "x \u{0600}e e x".encode_utf16().collect();
+            for (origin, direction) in
+                [(0, Direction::Forward), (7, Direction::Backward)]
+            {
+                assert_eq!(
+                    find_char_position(
+                        &text,
+                        Utf16Offset(origin),
+                        'e',
+                        direction,
+                        1
+                    ),
+                    Ok(Some(Utf16Offset(5)))
+                );
+                assert_eq!(
+                    find_char_position(
+                        &text,
+                        Utf16Offset(origin),
+                        'e',
+                        direction,
+                        2
+                    ),
+                    Ok(None)
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_origin_inside_surrogate_pair_emoji_sequence_or_crlf() {
+            for (input, origin) in [
+                ("😀x", 1),
+                ("👩\u{200D}💻x", 2),
+                ("👩\u{200D}💻x", 3),
+                ("x\r\ne", 2),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                assert_eq!(
+                    find_char_position(
+                        &text,
+                        Utf16Offset(origin),
+                        'x',
+                        Direction::Forward,
+                        1
+                    ),
+                    Err(FindCharPositionError::InvalidOrigin),
+                    "{input:?}, {origin}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_out_of_bounds_origin() {
+            for origin in [2, u64::MAX] {
+                assert_eq!(
+                    find_char_position(
+                        &[u16::from(b'x')],
+                        Utf16Offset(origin),
+                        'x',
+                        Direction::Forward,
+                        1
+                    ),
+                    Err(FindCharPositionError::InvalidOrigin)
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_malformed_utf16_even_outside_current_line() {
+            for text in [
+                vec![0xD800],
+                vec![0xDC00],
+                vec![0xD800, 0x0065],
+                vec![0x0078, 0x000A, 0xD800],
+            ] {
+                assert_eq!(
+                    find_char_position(
+                        &text,
+                        Utf16Offset(0),
+                        'e',
+                        Direction::Forward,
+                        1
+                    ),
+                    Err(FindCharPositionError::InvalidUtf16)
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_zero_occurrence() {
+            assert_eq!(
+                find_char_position(
+                    &[],
+                    Utf16Offset(0),
+                    'e',
+                    Direction::Forward,
+                    0
+                ),
+                Err(FindCharPositionError::InvalidOccurrence)
+            );
+        }
+
+        #[test]
+        fn rejects_non_ascii_and_control_targets() {
+            for target in
+                ['é', '😀', '\u{0301}', '\0', '\t', '\n', '\r', '\u{007F}']
+            {
+                assert_eq!(
+                    find_char_position(
+                        &[],
+                        Utf16Offset(0),
+                        target,
+                        Direction::Forward,
+                        1
+                    ),
+                    Err(FindCharPositionError::UnsupportedTarget),
+                    "{target:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn accepts_space_and_punctuation_targets() {
+            let text: Vec<u16> = "x ~".encode_utf16().collect();
+            for (target, expected) in [(' ', 1), ('~', 2)] {
+                assert_eq!(
+                    find_char_position(
+                        &text,
+                        Utf16Offset(0),
+                        target,
+                        Direction::Forward,
+                        1
+                    ),
+                    Ok(Some(Utf16Offset(expected)))
+                );
+            }
+        }
+    }
+
+    mod logical_line_range {
+        use super::*;
+
+        #[test]
+        fn excludes_line_endings_at_valid_origins() {
+            for (input, origin, expected) in [
+                ("", 0, 0..0),
+                ("ab", 0, 0..2),
+                ("ab", 2, 0..2),
+                ("ab\ncd", 2, 0..2),
+                ("ab\ncd", 3, 3..5),
+                ("ab\rcd", 3, 3..5),
+                ("ab\r\ncd", 2, 0..2),
+                ("ab\r\ncd", 4, 4..6),
+                ("ab\r\ncd", 6, 4..6),
+                ("\r\n\r\n", 2, 2..2),
+                ("ab\r\n", 4, 4..4),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                assert_eq!(
+                    logical_line_range(&text, origin),
+                    expected,
+                    "{input:?}, {origin}"
+                );
+            }
+        }
+    }
+}

@@ -1,6 +1,14 @@
 // Include the FFI interface as a module in this build
 mod ffi;
 mod field_snapshot;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Motion planning will be called by the VIM-33 ABI"
+    )
+)]
+mod motion;
 
 use std::ffi::CStr;
 

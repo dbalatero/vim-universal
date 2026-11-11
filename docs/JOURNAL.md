@@ -1,5 +1,24 @@
 # Planning journal
 
+## 2026-11-11 — Separate motion search from ABI planning
+
+Scoped [VIM-23](https://linear.app/vim-universal/issue/VIM-23) to pure Rust
+character-find planning and regression tests. Created
+[VIM-33](https://linear.app/vim-universal/issue/VIM-33) for the request/result ABI
+and Swift sample. Rust owns mode/origin policy and returns a proposed selection
+change; the internal position search is not itself the exported contract.
+VIM-33 depends on VIM-23 and VIM-22, and replaces VIM-23 as the direct motion
+dependency of VIM-27. Existing statuses were preserved. These are planning
+changes, not claims that the ABI or host application work is implemented.
+
+The Rust search uses ICU4X grapheme boundaries on borrowed UTF-16, printable-ASCII
+targets and positive occurrence counts. Precomposed-accent matching remains a
+documented future decision. No-match results propose no destination; they do not
+describe an observed host selection change.
+
+The connector cannot change manual list rank; the M2.03b prefix records the
+intended placement, but manual view ordering has not been changed or verified.
+
 ## 2026-11-09 — UTF-16 snapshot contract
 
 Updated [VIM-21](https://linear.app/vim-universal/issue/VIM-21) after design

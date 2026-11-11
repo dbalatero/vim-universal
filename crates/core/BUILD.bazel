@@ -1,8 +1,11 @@
+load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_multirun//:defs.bzl", "command")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 load("@rules_swift//swift:swift_interop_hint.bzl", "swift_interop_hint")
 load("//tools/style:defs.bzl", "package_style")
+
+exports_files(["Cargo.toml"])
 
 cc_test(
     name = "ffi_test",
@@ -17,11 +20,13 @@ rust_library(
         "src/ffi.rs",
         "src/field_snapshot.rs",
         "src/lib.rs",
+        "src/motion.rs",
     ],
     crate_name = "vim_universal_core",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True),
 )
 
 rust_test(

@@ -4,3 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
