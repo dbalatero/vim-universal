@@ -1,7 +1,8 @@
 use crate::field_session_protocol::{
     CaretChangeOutcome, CaretChangeReply, FieldSessionFailure, FieldSessionId,
-    FieldSessionUpdate, FieldSnapshotReply, InputId, KeyHandlingDecision,
-    KeyInput, KeyResponse, Mode, OperationId, PlatformRequest, UiState,
+    FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply, InputId,
+    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
+    PlatformRequest, UiState,
 };
 use crate::key::Key;
 use crate::motion::{Utf16Offset, find_char_position};
@@ -16,6 +17,12 @@ pub struct FieldSession {
     pending_command: PendingCommand,
     execution: FieldExecutionState,
     next_operation_id: u64,
+    lifecycle: FieldSessionLifecycle,
+}
+
+enum FieldSessionLifecycle {
+    Active,
+    Retired,
 }
 
 enum FieldExecutionState {
@@ -51,6 +58,7 @@ impl FieldSession {
             pending_command: PendingCommand::new(),
             execution: FieldExecutionState::Idle,
             next_operation_id: 0,
+            lifecycle: FieldSessionLifecycle::Active,
         }
     }
 
@@ -66,6 +74,18 @@ impl FieldSession {
         _input_id: InputId,
         input: KeyInput,
     ) -> KeyResponse {
+        if self.is_retired() {
+            // If this session is retired, we should passthru keys to the OS
+            return KeyResponse {
+                decision: KeyHandlingDecision::PassThrough,
+                update: FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: None,
+                },
+            };
+        }
+
         match self.mode {
             Mode::Insert => todo!("host typing and Normal entry"),
             Mode::Normal => {
@@ -90,7 +110,9 @@ impl FieldSession {
         &mut self,
         reply: FieldSnapshotReply<'_>,
     ) -> FieldSessionUpdate {
-        if !self.matches_snapshot_request(reply.session_id, reply.operation_id)
+        if self.is_retired()
+            || !self
+                .matches_snapshot_request(reply.session_id, reply.operation_id)
         {
             return FieldSessionUpdate {
                 ui_state: self.ui_state(),
@@ -148,8 +170,23 @@ impl FieldSession {
                     failure: None,
                 }
             }
-            Err(_failure) => {
-                todo!("Handle snapshot acquisition failure")
+            Err(FieldSnapshotFailure::AcquisitionFailed) => {
+                FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(
+                        FieldSessionFailure::SnapshotAcquisitionFailed,
+                    ),
+                }
+            }
+            Err(FieldSnapshotFailure::TargetUnavailable) => {
+                self.retire();
+
+                FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(FieldSessionFailure::FieldTargetUnavailable),
+                }
             }
         }
     }
@@ -160,8 +197,11 @@ impl FieldSession {
     ) -> FieldSessionUpdate {
         let mut failure = None;
 
-        if self
-            .matches_caret_change_request(reply.session_id, reply.operation_id)
+        if !self.is_retired()
+            && self.matches_caret_change_request(
+                reply.session_id,
+                reply.operation_id,
+            )
         {
             if let FieldExecutionState::AwaitingCaretChange {
                 expected_position,
@@ -203,6 +243,16 @@ impl FieldSession {
             requests: Vec::new(),
             failure,
         }
+    }
+
+    fn is_retired(&self) -> bool {
+        matches!(self.lifecycle, FieldSessionLifecycle::Retired)
+    }
+
+    fn retire(&mut self) {
+        self.lifecycle = FieldSessionLifecycle::Retired;
+        self.mode = Mode::Insert;
+        self.pending_command = PendingCommand::new();
     }
 
     fn matches_snapshot_request(
@@ -308,6 +358,54 @@ mod tests {
     mod handle_caret_change_reply {
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
+
+        #[test]
+        fn ignores_matching_caret_completion_after_retirement() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    ..
+                }
+            ));
+
+            session.retire();
+
+            // Correct IDs and readback would complete an active session's
+            // operation, so only retirement should prevent acceptance here.
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            });
+
+            assert!(update.requests.is_empty());
+            assert_eq!(update.failure, None);
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(session.is_retired());
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    expected_position: Utf16Offset(1),
+                    planning_text,
+                } if planning_text == &text
+            ));
+        }
 
         #[test]
         fn unresolved_preserves_caret_change_until_verified_completion() {
@@ -438,9 +536,74 @@ mod tests {
     mod handle_snapshot_reply {
         use super::*;
         use crate::{
+            field_session_protocol::FieldSnapshotFailure,
             field_snapshot::FieldSnapshot, motion::FindDirection,
             pending_command::VimMotion,
         };
+
+        #[test]
+        fn retires_unavailable_target_and_passes_through_new_keys() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Err(FieldSnapshotFailure::TargetUnavailable),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::FieldTargetUnavailable)
+            );
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(session.is_retired());
+
+            // Try sending a key after retiring the session, it should passthru
+            let result =
+                session.handle_input_key(InputId(3), KeyInput::for_char('f'));
+
+            assert_eq!(result.decision, KeyHandlingDecision::PassThrough);
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.pending_input, "");
+        }
+
+        #[test]
+        fn reports_snapshot_acquisition_failure_and_ignores_duplicate() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::SnapshotAcquisitionFailed)
+            );
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+            let duplicate = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(duplicate.failure, None);
+            assert!(duplicate.requests.is_empty());
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
 
         #[test]
         fn ignores_wrong_kind_replies_with_matching_ids() {
