@@ -146,4 +146,7 @@ pub enum FieldSessionFailure {
     /// for example because a platform read failed or returned incomplete
     /// or invalid data.
     SnapshotAcquisitionFailed,
+
+    /// The original field is no longer usable; its session has been retired.
+    FieldTargetUnavailable,
 }
