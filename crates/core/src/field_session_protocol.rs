@@ -87,6 +87,12 @@ pub struct Modifiers {
     pub meta: bool,
 }
 
+impl Modifiers {
+    pub fn has_non_shift_modifiers(&self) -> bool {
+        self.control || self.alt || self.meta
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyInput {
     pub key: Key,
@@ -161,4 +167,12 @@ pub enum FieldSessionFailure {
     /// The attempt finished, but the adapter could not obtain usable
     /// readback, so Rust cannot verify the resulting text and caret.
     CaretReadbackUnavailable,
+
+    /// Normal-mode input used a modifier combination this slice
+    /// does not interpret.
+    UnsupportedModifiedInput,
+
+    /// Input arrived while platform work was outstanding.
+    /// No input was retained; the existing operation remains pending.
+    SessionBusy,
 }

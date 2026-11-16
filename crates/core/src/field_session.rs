@@ -87,21 +87,50 @@ impl FieldSession {
         }
 
         match self.mode {
-            Mode::Insert => todo!("host typing and Normal entry"),
+            Mode::Insert => {
+                // TODO(VIM-36): Enter Normal entry through a configured
+                // gesture, subject to eligibility and composition facts. Until
+                // then, pass all Insert input through.
+                KeyResponse {
+                    decision: KeyHandlingDecision::PassThrough,
+                    update: FieldSessionUpdate {
+                        ui_state: self.ui_state(),
+                        requests: Vec::new(),
+                        failure: None,
+                    },
+                }
+            }
             Mode::Normal => {
-                if input.modifiers.control
-                    || input.modifiers.alt
-                    || input.modifiers.meta
-                {
-                    todo!("shortcut and control-mod-key policies");
+                if !matches!(&self.execution, FieldExecutionState::Idle) {
+                    // TODO(VIM-38): Defer and queue input while platform work
+                    // is pending.
+                    return KeyResponse {
+                        decision: KeyHandlingDecision::Consume,
+                        update: FieldSessionUpdate {
+                            ui_state: self.ui_state(),
+                            requests: Vec::new(),
+                            failure: Some(FieldSessionFailure::SessionBusy),
+                        },
+                    };
                 }
 
-                match &self.execution {
-                    FieldExecutionState::Idle => {
-                        self.handle_idle_normal_key(input.key)
-                    }
-                    _ => todo!("defer input while platform work is pending"),
+                if input.modifiers.has_non_shift_modifiers() {
+                    // TODO(VIM-41): Apply interrupt and host-shortcut policies
+                    self.pending_command = PendingCommand::new();
+
+                    return KeyResponse {
+                        decision: KeyHandlingDecision::Consume,
+                        update: FieldSessionUpdate {
+                            ui_state: self.ui_state(),
+                            requests: Vec::new(),
+                            failure: Some(
+                                FieldSessionFailure::UnsupportedModifiedInput,
+                            ),
+                        },
+                    };
                 }
+
+                self.handle_idle_normal_key(input.key)
             }
         }
     }
@@ -894,6 +923,205 @@ mod tests {
 
     mod handle_input_key {
         use super::*;
+        use crate::field_snapshot::FieldSnapshot;
+        use crate::motion::FindDirection;
+
+        #[test]
+        fn passes_through_insert_input_without_starting_work() {
+            for key in [
+                Key::Character('f'),
+                Key::Escape,
+                Key::Character('j'),
+                Key::Character('k'),
+            ] {
+                let mut session = FieldSession::new(FieldSessionId(1));
+                let response = session.handle_input_key(
+                    InputId(1),
+                    KeyInput {
+                        key,
+                        modifiers: Modifiers::default(),
+                    },
+                );
+
+                assert_eq!(response.decision, KeyHandlingDecision::PassThrough);
+                assert_eq!(response.update.ui_state.mode, Mode::Insert);
+                assert_eq!(response.update.ui_state.pending_input, "");
+                assert_eq!(response.update.failure, None);
+                assert!(response.update.requests.is_empty());
+                assert!(matches!(session.execution, FieldExecutionState::Idle));
+            }
+        }
+
+        #[test]
+        fn rejects_busy_input_without_replacing_pending_operation() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            // Busy handling takes precedence even for a modified key.
+            let response = session.handle_input_key(
+                InputId(3),
+                KeyInput {
+                    key: Key::Character('x'),
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                },
+            );
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(
+                response.update.failure,
+                Some(FieldSessionFailure::SessionBusy)
+            );
+            assert!(response.update.requests.is_empty());
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    operation_id: OperationId(0),
+                    command: VimCommand::Move(VimMotion::FindCharacter {
+                        count: 1,
+                        direction: FindDirection::Forward,
+                        target: 'e',
+                    }),
+                }
+            ));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            let response =
+                session.handle_input_key(InputId(4), KeyInput::for_char('f'));
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(
+                response.update.failure,
+                Some(FieldSessionFailure::SessionBusy)
+            );
+            assert!(response.update.requests.is_empty());
+            assert_eq!(response.update.ui_state.pending_input, "");
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    expected_position: Utf16Offset(1),
+                    planning_text,
+                } if planning_text == &text
+            ));
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            });
+            assert_eq!(update.failure, None);
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+            // The rejected f was not buffered for later interpretation.
+            let response =
+                session.handle_input_key(InputId(5), KeyInput::for_char('e'));
+            assert!(response.update.requests.is_empty());
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+
+        #[test]
+        fn rejects_non_shift_modifiers_and_clears_pending_input() {
+            for modifiers in [
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+            ] {
+                let mut session = FieldSession::new(FieldSessionId(1));
+                session.mode = Mode::Normal;
+                session.handle_input_key(InputId(1), KeyInput::for_char('3'));
+                session.handle_input_key(InputId(2), KeyInput::for_char('f'));
+
+                let response = session.handle_input_key(
+                    InputId(3),
+                    KeyInput {
+                        key: Key::Character('e'),
+                        modifiers,
+                    },
+                );
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert_eq!(
+                    response.update.failure,
+                    Some(FieldSessionFailure::UnsupportedModifiedInput)
+                );
+                assert!(response.update.requests.is_empty());
+                assert_eq!(response.update.ui_state.mode, Mode::Normal);
+                assert_eq!(response.update.ui_state.pending_input, "");
+                assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+                session.handle_input_key(InputId(4), KeyInput::for_char('f'));
+                session.handle_input_key(InputId(5), KeyInput::for_char('e'));
+                assert!(matches!(
+                    &session.execution,
+                    FieldExecutionState::AwaitingFieldSnapshot {
+                        command: VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            ..
+                        }),
+                        ..
+                    }
+                ));
+            }
+        }
+
+        #[test]
+        fn accepts_shifted_character_as_find_command() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            let response = session.handle_input_key(
+                InputId(1),
+                KeyInput {
+                    key: Key::Character('F'),
+                    modifiers: Modifiers {
+                        shift: true,
+                        ..Modifiers::default()
+                    },
+                },
+            );
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(response.update.failure, None);
+            assert_eq!(response.update.ui_state.pending_input, "F");
+            assert!(response.update.requests.is_empty());
+
+            let response =
+                session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            assert_eq!(response.update.failure, None);
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    command: VimCommand::Move(VimMotion::FindCharacter {
+                        count: 1,
+                        direction: FindDirection::Backward,
+                        target: 'e',
+                    }),
+                    ..
+                }
+            ));
+        }
 
         #[test]
         fn requests_snapshot_only_after_find_target() {
