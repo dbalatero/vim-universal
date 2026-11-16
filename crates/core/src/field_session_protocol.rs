@@ -46,6 +46,7 @@ pub struct KeyResponse {
 pub struct FieldSessionUpdate {
     pub ui_state: UiState,
     pub requests: Vec<PlatformRequest>,
+    pub failure: Option<FieldSessionFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,4 +133,9 @@ pub enum CaretChangeOutcome<'text> {
 
     /// The adapter cannot yet establish whether the attempt finished.
     Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldSessionFailure {
+    CaretChangeRefused,
 }
