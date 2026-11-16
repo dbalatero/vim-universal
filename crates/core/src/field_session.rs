@@ -234,24 +234,38 @@ impl FieldSession {
                 match reply.outcome {
                     CaretChangeOutcome::Unresolved => {}
                     CaretChangeOutcome::Finished { readback } => {
-                        let verified = match readback {
-                            Ok(snapshot) => {
-                                snapshot.text() == planning_text.as_slice()
+                        let verification = match readback {
+                            Ok(snapshot)
+                                if snapshot.text()
+                                    == planning_text.as_slice()
                                     && snapshot.selection().start()
                                         == expected_position.0
-                                    && snapshot.selection().length() == 0
+                                    && snapshot.selection().length() == 0 =>
+                            {
+                                Ok(())
                             }
-                            Err(_) => false,
+                            Ok(_) => {
+                                // Usable readback, but we are not matching the
+                                // if booleans above (wrong result)
+                                Err(FieldSessionFailure::CaretReadbackMismatch)
+                            }
+                            Err(_) => Err(
+                                FieldSessionFailure::CaretReadbackUnavailable,
+                            ),
                         };
 
-                        if verified {
-                            self.execution = FieldExecutionState::Idle;
-                        } else {
-                            todo!(
-                                "reconcile mismatched or unavailable readback"
-                            );
+                        match verification {
+                            Ok(()) => {
+                                self.execution = FieldExecutionState::Idle
+                            }
+                            Err(reason) => {
+                                // TODO(VIM-40): Reconcile readback failures when safe
+                                self.retire();
+                                failure = Some(reason);
+                            }
                         }
                     }
+
                     CaretChangeOutcome::RefusedBeforeChange => {
                         self.execution = FieldExecutionState::Idle;
                         failure = Some(FieldSessionFailure::CaretChangeRefused);
@@ -380,6 +394,95 @@ mod tests {
     mod handle_caret_change_reply {
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
+
+        #[test]
+        fn retires_when_caret_readback_is_unavailable() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Err(FieldSnapshotFailure::AcquisitionFailed),
+                },
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::CaretReadbackUnavailable)
+            );
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(session.is_retired());
+        }
+
+        #[test]
+        fn retires_on_caret_readback_mismatch() {
+            let cases = [
+                ("changed text", "hallo", 1, 0),
+                ("wrong caret", "hello", 0, 0),
+                ("nonempty selection", "hello", 1, 1),
+            ];
+
+            for (name, observed_text, start, length) in cases {
+                let mut session = FieldSession::new(FieldSessionId(1));
+                session.mode = Mode::Normal;
+                session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+                session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+                let planning_text: Vec<u16> = "hello".encode_utf16().collect();
+
+                session.handle_snapshot_reply(FieldSnapshotReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                    result: Ok(
+                        FieldSnapshot::new(&planning_text, 0, 0).unwrap()
+                    ),
+                });
+
+                let readback_text: Vec<u16> =
+                    observed_text.encode_utf16().collect();
+                let update =
+                    session.handle_caret_change_reply(CaretChangeReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(1),
+                        outcome: CaretChangeOutcome::Finished {
+                            readback: Ok(FieldSnapshot::new(
+                                &readback_text,
+                                start,
+                                length,
+                            )
+                            .unwrap()),
+                        },
+                    });
+
+                assert_eq!(
+                    update.failure,
+                    Some(FieldSessionFailure::CaretReadbackMismatch),
+                    "case: {name}",
+                );
+
+                assert!(update.requests.is_empty(), "case: {name}");
+                assert_eq!(
+                    update.ui_state.mode,
+                    Mode::Insert,
+                    "case:
+  {name}"
+                );
+                assert!(session.is_retired(), "case: {name}");
+            }
+        }
 
         #[test]
         fn ignores_matching_caret_completion_after_retirement() {
