@@ -149,4 +149,8 @@ pub enum FieldSessionFailure {
 
     /// The original field is no longer usable; its session has been retired.
     FieldTargetUnavailable,
+
+    /// The snapshot cannot safely support the requested Normal-mode motion,
+    /// such as a nonempty selection or an invalid caret origin.
+    InvalidPlanningContext,
 }
