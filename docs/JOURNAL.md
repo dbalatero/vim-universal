@@ -242,3 +242,18 @@ Completed M1 greeting tickets retain their historical UTF-8 API contract.
 Named the observation a field snapshot because it includes text and selection:
 `VUFieldSnapshot` at the C boundary, and `FieldSnapshot` in `field_snapshot.rs`
 for ordinary Rust validation. Updated the affected ticket examples accordingly.
+
+## 2026-11-16 — VIM-45 automatic Rust editor refresh
+
+Revised VIM-45 with the user: retain automatic refresh and Bazel-file watches,
+using a content hash to skip unchanged setup instead of requiring manual refresh.
+Changed inputs may still wait for Bazel. `just editor-setup` forces regeneration.
+
+Implemented shared Python input discovery, SHA-256 caching, output existence
+checks, serialized setup, and success-only cache publication. Directory watches
+include new/deleted build definitions while excluding generated directories.
+Seven focused tests pass, covering cache hits, force, input changes, missing outputs,
+failed setup, and inputs changing during generation. Real forced setup succeeded.
+Warm `direnv reload` followed by `direnv export bash` took 0.48 seconds locally;
+the cached script took 29–32 ms. Bash syntax and diff whitespace checks pass.
+Live editor navigation/diagnostics after adding a source file remain unverified.

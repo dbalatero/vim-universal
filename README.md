@@ -31,12 +31,27 @@ Neovim's LSP configuration or VS Code's Rust Analyzer and Swift extensions).
 No personal editor configuration is modified. Existing formatter settings remain
 in effect; the development shell supplies the pinned Rust tools and selected Xcode.
 
-Rust metadata refreshes when direnv reloads, including after changes to the
-watched Bazel definitions at the next shell prompt. SourceKit's adapter discovers
-its build settings on connection. After changing build definitions, return to the
-project shell and restart the language server if the editor still shows old data.
-Generated files are local and ignored by Git; a fresh development shell recreates
-them. The first run builds the Rust editor helpers; later runs use Bazel's cache.
+Rust editor setup runs automatically on shell entry when a saved SHA-256 hash
+of build definitions, dependency locks, Nix configuration, or the setup script
+changes. Unchanged inputs and existing outputs skip all Bazel commands. Ordinary
+Rust source edits do not trigger setup. Build-file changes trigger direnv reloads
+at the next shell prompt; directory watches also detect added/deleted build files.
+Generated directories are excluded. Changed inputs can still make reload wait for
+Bazel; successful setup saves the hash, and failed setup is retried next time.
+
+After adding a Rust source file, declare it in its Bazel target (and Rust module
+where needed), then return to the shell prompt to refresh metadata. SourceKit's
+adapter discovers its build settings on connection. Restart the language server
+if the editor still shows old data. To force a refresh, including after external
+Bazel cache cleanup or changes to configuration outside this repository, run:
+
+```sh
+just editor-setup
+```
+
+Generated files and the hash cache are local and ignored by Git. Missing Rust
+project metadata or editor helpers trigger setup again. The latest setup output
+is in `.devenv/rust-analyzer.log`; failures are also printed in the shell.
 
 Validated with rust-analyzer 1.99.1, Xcode 27.2's SourceKit-LSP (Swift 6.4.2),
 sourcekit-bazel-bsp 0.8.3, and Neovim 0.13 nightly. Checks cover completion, hover,
