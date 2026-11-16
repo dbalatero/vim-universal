@@ -37,6 +37,14 @@ When we're working together, I will often paste in a Linear ticket to start.
   - Revisit misconceptions later with a different example to check understanding, then finish with a short recap of any remaining weak spots. Do not require mastery of every subskill to end a ticket review.
 - Use the full `socratic-tutor` workflow when I explicitly request a structured tutoring or mastery session. A request to quiz me on a ticket alone means the lightweight review above.
 
+# Naming
+
+- Prefer names that identify the domain and purpose, rather than generic names
+  like `Command`, `Result`, `ParseResult`, or `Effect` for project-defined types.
+  For example, prefer `VimCommand`, `VimParseResult`, or `PlatformRequest`.
+- Use enough specificity that a name makes sense at its call sites without
+  requiring the reader to infer its meaning from the defining file.
+
 # Commit messages
 
 - If I ask for a commit msg, use Conventional Commits style with a topic line, plus optional bullet points below. Err on the side of brevity for bullet points.

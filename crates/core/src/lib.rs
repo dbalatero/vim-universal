@@ -1,14 +1,11 @@
 // Include the FFI interface as a module in this build
 mod ffi;
+mod field_session;
+mod field_session_protocol;
 mod field_snapshot;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "VIM-35 session integration follows in the next PR"
-    )
-)]
 mod key;
+mod pending_command;
+
 #[cfg_attr(
     not(test),
     expect(
@@ -17,14 +14,6 @@ mod key;
     )
 )]
 mod motion;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "VIM-35 session integration follows in the next PR"
-    )
-)]
-mod pending_command;
 
 use std::ffi::CStr;
 

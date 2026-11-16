@@ -7,13 +7,14 @@ pub struct Selection {
     length: u64,
 }
 
-#[expect(
-    dead_code,
-    reason = "Validated snapshot fields will be used by motion planning"
-)]
-pub struct FieldSnapshot<'text> {
-    text: &'text [u16],
-    selection: Selection,
+impl Selection {
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -21,6 +22,15 @@ pub enum ValidationError {
     SelectionOutOfBounds,
     InvalidUtf16,
     SelectionSplitsSurrogatePair,
+}
+
+#[expect(
+    dead_code,
+    reason = "Validated snapshot fields will be used by motion planning"
+)]
+pub struct FieldSnapshot<'text> {
+    text: &'text [u16],
+    selection: Selection,
 }
 
 // Low surrogates are the second UTF-16 unit in a surrogate pair.
@@ -59,6 +69,14 @@ impl<'text> FieldSnapshot<'text> {
             text,
             selection: Selection { start, length },
         })
+    }
+
+    pub fn text(&self) -> &[u16] {
+        self.text
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.selection
     }
 }
 

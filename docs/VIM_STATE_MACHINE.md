@@ -5,6 +5,17 @@ The character-find planner exists; the session does not yet. This structure is p
 the Vim behaviors cited are the compatibility reference, not implemented features.
 This maps state families and transitions, not every command or configurable mapping.
 
+## Resume here
+
+The working API diagram and the policies below were reviewed with the user.
+No session implementation or new session types have been written. The user writes
+production code; continue pairing in small steps. The next proposed coding bite
+is `InputId`, `OperationId`, `KeyResponse` and `SessionUpdate`, followed by a fake
+`f` → `e` → snapshot → selection-reply path. Keep the decisions below unless new
+evidence warrants changing them; see **Details to resolve while shaping the
+protocol** for the narrower remaining gaps. Linear descriptions have been aligned
+with this local design; these latest documentation edits are not yet published.
+
 ## Keep these states separate
 
 | State | Answers | Examples |
@@ -17,8 +28,8 @@ This maps state families and transitions, not every command or configurable mapp
 
 `Normal + AwaitFindTarget` is different from `Normal + WaitingForSnapshot`.
 The former needs another key; the latter has a complete command awaiting data.
-The UI may show unfinished syntax or retain the executing command. Clear timing
-is a product decision still open; clearing the display does not confirm an edit.
+The pending-input display clears as soon as syntax is complete. Execution is
+tracked separately; clearing the display does not confirm an edit.
 
 ## Mode families
 
@@ -41,10 +52,19 @@ families; [Insert](https://neovim.io/doc/user/insert/),
 For our project, ordinary Insert text belongs to the host/IME. A native selected
 range does not by itself mean Rust is in Visual or Select mode.
 
+In VIM-29, the entry gesture will activate Vim on the current field: no selection
+enters Normal; an existing selection is adopted as characterwise Visual without
+changing the highlighted text. Escape from Visual collapses to its active
+endpoint and enters Normal after verification. This is an explicit activation
+policy, not an automatic inference from every observed native selection.
+VIM-35 remains Insert/Normal; selection-aware Visual activation is deferred.
+
 ## Pending syntax
 
 Use a small parser with explicit context, rather than a separate mode for every
-prefix. Preserve the typed prefix for display and parsed fields for meaning.
+prefix. Retain parsed fields and enough bounded syntax to render pending input.
+For first-slice counts, display the effective count, including saturation at the
+configured maximum, rather than retaining an unbounded string of typed digits.
 
 | Context / waiting for | Example | Next input does |
 | --- | --- | --- |
@@ -117,9 +137,9 @@ Assume an eligible Normal session and occurrence 3:
 | --- | --- | --- |
 | `3` | `3` | Remember count; no field read |
 | `f` | `3f` | Await target; no field read |
-| `e` | Clear or retain `3fe` (TBD) | Finish command; request snapshot |
-| Matching snapshot reply | Execution display (TBD) | Find third `e`; request caret change, or no change |
-| Matching effect result | Clear when command finishes | Reconcile session using reported outcome |
+| `e` | Empty | Finish command; request snapshot |
+| Matching snapshot reply | Empty | Find third `e`; request caret change, or no change |
+| Matching effect result | Empty | Reconcile session using reported outcome |
 | Escape while `3f` is pending | Empty | Cancel prefix; no find executes |
 
 `F` changes search direction. Search remains within the logical line, starts
@@ -128,8 +148,57 @@ VIM-23 currently accepts printable ASCII targets: decomposed `e` + accent can
 match `e`; precomposed `é` does not. This is a project limitation.
 
 An immediately complete command such as future `w` has no unfinished syntax.
-Insert-mode ordinary typing passes through. Escape/i transitions, unsupported
-keys, count overflow and nonempty-selection entry require explicit Rust policy.
+Insert-mode ordinary typing passes through unless it has already been deferred;
+deferred input must use the ordered delivery protocol below.
+
+### Agreed input policies
+
+These are design decisions, not implemented session behavior.
+
+- Counts saturate at a named constant, initially `999_999_999`, matching
+  [Neovim's count parser](https://github.com/neovim/neovim/blob/master/src/nvim/normal.c).
+  Further digits remain part of the same count. Display the effective number:
+  an oversized prefix followed by `f` displays `999999999f`. There is no
+  count-overflow error or unbounded raw-prefix history.
+- Unsupported commands consume their input, clear the unfinished prefix and
+  return an unsupported outcome without a UI error, snapshot or edit. Continue
+  queued input. Interpret input in parser context: `fw` is a supported find
+  target, even though standalone `w` is outside the first slice.
+- Escape remains in the key FIFO. When processed, it cancels unfinished syntax;
+  it does not bypass earlier commands or cancel an executing find.
+- Ctrl-C in Normal is a separate interrupt: bypass queued keys, discard queued
+  input and unfinished syntax, prevent undispatched work, and reconcile any
+  edit already dispatched. Stay in Normal for this case.
+- Entry requires adapter-reported eligibility and explicitly inactive
+  composition. If composition is active or unknown, remain in Insert and let
+  the host handle Escape.
+- Provisionally, Command-modified shortcuts exit/reset Vim and pass through to
+  the host. Other unsupported combinations are consumed silently in Normal;
+  supported Vim control keys retain their explicit behavior. Ordinary Insert
+  input and shortcuts belong to the host.
+  VIM-28 already specifies Tab/Shift-Tab as host-navigation exceptions that
+  release ownership and pass through; preserve that existing requirement.
+
+Neovim is the default reference for ordinary Vim semantics. Native selection
+adoption, host shortcut ownership and external-effect recovery require product
+policies. Use its ordinary Insert-to-Normal caret behavior as the reference while
+respecting the project's grapheme boundaries. The first slice still collapses
+an existing selection on entry: prefer a reported active endpoint; the fallback
+for unknown direction and exact boundary conversion remain to be specified.
+
+### Session invalidation
+
+Blur or a change of field exits Vim and retires the session. Reset all session
+state, including pending syntax, queued input and command memory; late replies
+cannot revive it. Returning to the same field starts fresh in Insert.
+
+For the first slice, any left-click also exits/resets Vim and passes through to
+the host, even in the same field. This replaces the earlier idea of keeping
+Normal mode after a same-field click. Mouse positioning, operator-plus-click
+behavior and staying in Vim after clicking are deferred. VIM-35 tests generic
+invalidation; VIM-28 wires native events. Retiring a session cannot undo a host
+operation already dispatched, and old work must never be retargeted to a new
+session.
 
 ## Execution is a separate state machine
 
@@ -178,46 +247,97 @@ Request `DeleteRange` as one semantic operation. The adapter may select text,
 establish native readiness and post Delete internally. Rust should not sequence
 platform-specific intermediate steps or assume selection readback proves readiness.
 
-### API flow: counted character find
+### Session API and identity
 
-Arrows from Rust are returned state or drained effects, not callbacks into Swift.
+Use named synchronous methods on the Rust session: `handle_input_key`,
+`handle_snapshot_reply`, `handle_effect_reply`, `handle_timeout`, and
+`invalidate`. Swift serializes access to the same session. A public all-purpose
+event enum is not required.
+
+`handle_input_key` returns `KeyResponse { disposition, update }`. Other handlers
+return `SessionUpdate`, containing post-event UI state and `Vec<Effect>`.
+Effects are ordered; a dependent request is emitted only after its prerequisite
+has completed. Multiple effects can express retained-input cleanup followed by
+new work. These are Rust design names, not C ABI declarations; VIM-26 defines
+C-compatible representations and storage lifetimes instead of exposing `Vec`.
+
+The adapter assigns `InputId(u64)` using a counter unique within the session.
+Rust assigns separate `OperationId(u64)` counters to platform requests. Every request
+and reply belongs to a session identity; reusing an input counter in a new
+session must not make old references valid. A snapshot reply carries session ID,
+operation ID and the existing field-snapshot payload. Stale, duplicate or
+wrong-kind replies cannot advance the session.
+
+For the first-slice selection change, retain the planning text and expected
+caret. Accept only a finished attempt whose full readback has the same text and
+the expected selection, with valid target identity and observation coverage.
+Selection outcomes distinguish `RefusedBeforeChange`, `Finished { readback }`
+and `Unresolved`. Readback may be a full snapshot or an acquisition failure.
+`Finished` describes completion, not semantic success; `Unresolved` cannot
+establish that outstanding work has finished.
+
+### API flow: counted find and deferred Insert input
+
+Arrows from Rust are state and effects returned by each event-handler call, not
+callbacks into Swift. Swift does not poll or await a Rust output queue.
 Names describe the protocol; exact C declarations are deferred to VIM-26.
 
 ```mermaid
 sequenceDiagram
-    participant A as Platform adapter
+    participant A as Swift adapter
     participant R as Rust session
     participant H as Host field
-    Note over A,R: Eligible Normal session; replies carry session/operation IDs
-    A->>R: Key('3'), then Key('f')
-    R-->>A: Consume keys; UI pending: "3", then "3f"; no effects
-    A->>R: Key('e')
-    R-->>A: Consume key; execution UI state; ReadSnapshot
-    A->>H: Acquire text and selection
-    H-->>A: Observed state
-    A->>R: Snapshot reply with identity and coverage
-    R->>R: Validate snapshot and plan find
-    alt No match or unusable snapshot
-        R-->>A: No edit; UI state / reason
-    else Destination found
-        R->>R: Retain expected selection and staged state
-        R-->>A: SetSelection request
-        A->>H: Revalidate target; attempt edit; read back
-        H-->>A: Observations or failure
-        A->>R: Report observations, limits and attempt outcome
-        R->>R: Check identity, evidence and expected result
-        alt Sufficient evidence matches expectation
-            R->>R: Accept outcome; commit associated Vim state
-            R-->>A: Updated UI state
-        else Confirmed refusal before any change
-            R->>R: Discard staged change
-            R-->>A: Updated UI state / reason
-        else Mismatch, partial change or insufficient evidence
-            R->>R: Do not commit or replay the edit
-            R-->>A: Request fresh state, or retire invalid session
-        end
-    end
+    Note over A,R: Session S is already Normal; example input is 3feix
+    A->>R: handle_input_key(1, '3')
+    R-->>A: Consume; Normal, pending "3"; effects []
+    A->>R: handle_input_key(2, 'f')
+    R-->>A: Consume; Normal, pending "3f"; effects []
+    A->>R: handle_input_key(3, 'e')
+    R-->>A: Consume; pending empty; [ReadSnapshot(S, 10)]
+    A->>H: Acquire text and selection asynchronously
+    A->>R: handle_input_key(4, 'i')
+    R-->>A: Defer; Normal; effects []
+    A->>R: handle_input_key(5, 'x')
+    R-->>A: Defer; Normal; effects []
+    Note over A,R: Swift retains inputs 4 and 5; Rust queues their keys and IDs
+    H-->>A: Snapshot
+    A->>R: handle_snapshot_reply(S, 10, snapshot)
+    R->>R: Validate, find third e, retain text and expected caret
+    R-->>A: Normal; [SetSelection(S, 11, target)]
+    A->>H: Revalidate target, set selection, acquire full readback
+    H-->>A: Attempt finished, with readback
+    A->>R: handle_effect_reply(S, 11, Finished(readback))
+    R->>R: Verify unchanged text and expected caret; accept
+    R->>R: Drain i into Insert; x becomes deferred host input
+    R-->>A: Insert; [DiscardInputs(S, [4]), DeliverInputs(S, 12, [5])]
+    A->>A: Release retained input 4
+    A->>H: Deliver retained input 5 using a qualified mechanism
+    Note over A,R: Later input stays deferred until delivery is acknowledged
+    H-->>A: Delivery outcome
+    A->>R: handle_effect_reply(S, 12, delivery outcome)
+    R-->>A: Insert; effects [] if delivered and queue empty
 ```
+
+The diagram shows successful operations. `DiscardInputs` releases adapter-owned
+input with no host delivery; `DeliverInputs` requests delivery and requires a
+correlated outcome before dependent input proceeds. These effect names are a
+sketch of the agreed token contract, not implemented APIs. Confirmed delivery
+allows retained storage to be released; uncertain delivery is not blindly
+replayed. Exact partial-delivery receipts remain part of native qualification.
+
+Other paths use the same handlers:
+
+- No find match: finish without a selection effect and drain queued input.
+- Refused before change: clear queued input, return discard effects and report
+  the failure; do not claim movement occurred.
+- Finished with mismatch or unavailable readback: reconcile using fresh state;
+  do not accept the requested selection or repeat the edit automatically.
+- Unresolved attempt: suspend dependent work until completion is established;
+  retire if bounded recovery cannot establish usable state.
+- `handle_timeout(session_id, operation_id)`: clear queued input and enter the
+  agreed recovery path. A timeout is not proof that a host edit stopped.
+- `invalidate(reason)`: retire/reset the session, release queued retained input
+  and prevent undispatched work. Already-dispatched work cannot be undone.
 
 Reacquisition is a new read, not an edit retry. A stale reply cannot advance a
 different session. Matching readback supports acceptance only within the
@@ -240,6 +360,9 @@ not commit a host transaction, guarantee undo grouping or provide rollback.
 Start with an actor-style session: one owner calls a synchronous event handler,
 which updates state and emits effects. No actor framework, Tokio or Rust threads
 are required. The adapter executes effects asynchronously and submits replies.
+Each synchronous handler call returns promptly with UI state, any newly available
+effects and, for key input, its immediate disposition. An empty effect list means
+there is no new work from that event, not necessarily that the session is idle.
 
 - Keep one dependent operation in flight and a bounded FIFO of neutral keys.
 - While busy, queue keys but continue processing replies and invalidations.
@@ -247,30 +370,59 @@ are required. The adapter executes effects asynchronously and submits replies.
 - After resolving an operation, process queued keys in order until another
   operation must be awaited. Reinterpret them using the resulting mode.
 - Never deliver queued input to a new field after focus/session invalidation.
-  Overflow, timeout, cancellation and failure recovery need explicit policies.
 
-Rust command buffering is not native-event replay. For future `cehello`, `hello`
-may become Insert input after deletion succeeds, but swallowed events can no
-longer pass through naturally. The adapter must deliver them using a qualified
-mechanism. Later live input must not overtake earlier deferred input.
+| Event | First-slice policy |
+| --- | --- |
+| Find has no match | Complete without movement; continue queued input and obtain a fresh snapshot for the next find. |
+| Unsupported command | Silent editing no-op; clear its prefix and continue queued input. |
+| Confirmed platform refusal before any change | Clear queued input and report the failure. This queue policy is provisional and separate from the reported outcome. |
+| Queue overflow | Initial capacity: 64 neutral keys. On another key, clear queued input, stop command acceptance and report an explicit queue-full error; reconcile dispatched work. |
+| Outstanding request timeout | Initial limit: 1 second per request, internally tunable after native testing. Clear queued input and enter recovery; never blindly retry an uncertain edit. |
 
-One candidate contract is `PassThrough / Consume / Defer(token)`: the adapter
-retains native input, while Rust stores only a neutral key and an opaque token.
-Token lifetime, ordered delivery, acknowledgement and failure handling are not
-settled. Replaying key events is not assumed safe for IME/dead-key composition.
+Overflow/timeout recovery can resume automatically in Normal with an empty queue
+only after outstanding work has finished and fresh state establishes that the
+same field is usable. If the adapter cannot establish completion, keep execution
+suspended and retire the session when recovery cannot establish a usable state.
+A fresh snapshot alone does not make resumption safe if an older edit can still
+finish afterward. Exact recovery bounds and input disposition while recovering
+remain protocol details to settle. This timeout applies to platform requests,
+not an unfinished built-in prefix waiting for another key.
+
+Rust command buffering is not native-event replay. For `feihello`, `hello` may
+arrive while the find is in flight and become Insert input after queued `i` is
+processed. Swallowed events can no longer pass through naturally.
+
+Use opaque input identifiers and delivery acknowledgements: the adapter retains
+native input; Rust queues neutral keys plus identifiers. When deferred keys
+become Insert text, Rust requests ordered delivery and waits for acknowledgement
+before later input can overtake them. `PassThrough / Consume / Defer` refers to
+the incoming input ID; exact Rust declarations and the ABI are not chosen. Token release,
+partial-delivery evidence and failure receipts remain to be specified. Retired
+session input must never be delivered into a new field. Native delivery requires
+a qualified mechanism; event replay is not assumed safe for IME/dead-key input.
 
 VIM-35 tests the queue with fake input/replies; VIM-26 serializes access across the
 ABI. Native deferral belongs to VIM-28's adapter qualification, starting with
 ordinary keys. Fake-backend success does not establish native typing fidelity.
 
-Before implementing VIM-35, settle:
+### Details to resolve while shaping the protocol
 
-- Queue size/time limits and treatment of Escape, failures and overflow.
-- Whether the UI retains a complete command while its effects are pending.
-- Which mode/command-memory changes are provisional until an edit is confirmed?
-- What evidence does each operation require, and how do replies represent it?
-- How does entering Normal handle a nonempty selection and grapheme position?
-- What facts invalidate the session, and what state survives reconciliation?
+- Exact Rust declarations for snapshot/selection receipts, identity and coverage.
+  The first-slice evidence contract requires finished work, full unchanged text
+  and the expected selection. Readback still does not establish causality or
+  atomicity.
+- Bounded recovery, input disposition during recovery, and outstanding host work
+  across retirement/reactivation. Retirement itself cannot cancel a dispatched
+  host effect or prove it has finished.
+- Deferred-input token lifecycle, delivery acknowledgements and partial failure.
+- First-slice Normal-entry selection fallback and caret/grapheme conversion.
+- Staged mode changes associated with verified caret changes. Broader command
+  memory and edit-command transitions remain later-ticket work.
+
+The 64-key capacity, 1-second request timeout, refusal queue policy and shortcut
+policy are initial choices. Keep outcome facts separate from policy so those
+choices can change without redesigning platform observations. No session types,
+native event delivery or new mode implementation have been added by this design.
 
 ## Implementation order
 
