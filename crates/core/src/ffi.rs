@@ -1,7 +1,12 @@
+mod session_registry;
+
 use super::GREETING;
 use std::ffi::c_char;
 
-use crate::field_snapshot::FieldSnapshot;
+use crate::{
+    ffi::session_registry::{SessionRegistryError, session_registry},
+    field_snapshot::FieldSnapshot,
+};
 
 const MAX_UTF16_UNITS: usize = isize::MAX as usize / size_of::<u16>();
 
@@ -72,6 +77,17 @@ pub unsafe extern "C" fn vu_validate_field_snapshot(
 
 const VU_STATUS_OK: u32 = 0;
 const VU_STATUS_INVALID_SNAPSHOT: u32 = 1;
+const VU_STATUS_INVALID_HANDLE: u32 = 2;
+const VU_STATUS_HANDLE_EXHAUSTED: u32 = 3;
+const VU_STATUS_INTERNAL_ERROR: u32 = 4;
+
+fn session_registry_error_status(error: SessionRegistryError) -> u32 {
+    match error {
+        SessionRegistryError::InvalidHandle => VU_STATUS_INVALID_HANDLE,
+        SessionRegistryError::HandleExhausted => VU_STATUS_HANDLE_EXHAUSTED,
+        SessionRegistryError::LockPoisoned => VU_STATUS_INTERNAL_ERROR,
+    }
+}
 
 #[repr(C)]
 struct VUSelection {
@@ -251,5 +267,74 @@ mod tests {
 
             assert_eq!(result.status, VU_STATUS_INVALID_SNAPSHOT);
         }
+    }
+}
+
+/// Opaque registry ID. Zero is invalid; released IDs are never reused.
+type VUSessionHandle = u64;
+
+/// C-owned value containing a status and a nonzero handle only on success.
+/// Contains no borrowed pointers or buffers requiring separate deallocation.
+#[repr(C)]
+pub struct VUSessionCreateResult {
+    status: u32,
+    handle: VUSessionHandle,
+}
+
+/// Creates a Rust-owned session in Insert mode with empty pending input.
+///
+/// Returns `VU_STATUS_OK` and a nonzero handle on success. The caller must
+/// coordinate one release; copying the handle does not retain the session.
+/// Returns handle zero with `VU_STATUS_HANDLE_EXHAUSTED` if IDs are exhausted,
+/// or `VU_STATUS_INTERNAL_ERROR` for lock poisoning or a caught unwinding panic.
+/// Released IDs do not become available for reuse.
+///
+/// Registry access is synchronous and mutex-serialized, with no ordering
+/// guarantee between concurrent callers. This does not acquire a native field.
+/// Unwinding panics are caught before crossing C; aborting failures remain fatal.
+/// A panic while holding the registry lock poisons it and prevents later access.
+#[unsafe(no_mangle)]
+pub extern "C" fn vu_session_create() -> VUSessionCreateResult {
+    let result = std::panic::catch_unwind(|| {
+        session_registry()
+            .create()
+            .map_err(session_registry_error_status)
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(handle) => VUSessionCreateResult {
+            status: VU_STATUS_OK,
+            handle,
+        },
+        Err(status) => VUSessionCreateResult { status, handle: 0 },
+    }
+}
+
+/// Removes a session and drops its Rust-owned state before returning success.
+///
+/// Returns `VU_STATUS_OK`, or `VU_STATUS_INVALID_HANDLE` for zero, unknown, or
+/// already released IDs. Callers should clear their stored handle on either
+/// status. Returns `VU_STATUS_INTERNAL_ERROR` for a poisoned registry lock or
+/// caught unwinding panic; that status does not confirm cleanup. Poisoned state
+/// is not recovered. No pointer validity precondition applies to numeric IDs.
+///
+/// Registry access is synchronous and mutex-serialized. Concurrent releases
+/// yield one success, then invalid-handle errors, absent an internal error.
+/// Callers must synchronize their own handle storage. Release cannot cancel
+/// dispatched host work: adapters retain their targets/resources until safe
+/// cleanup. Unwinding panics are caught before crossing C; aborts remain fatal.
+#[unsafe(no_mangle)]
+pub extern "C" fn vu_session_release(handle: VUSessionHandle) -> u32 {
+    let result = std::panic::catch_unwind(|| {
+        session_registry()
+            .release(handle)
+            .map_err(session_registry_error_status)
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(()) => VU_STATUS_OK,
+        Err(status) => status,
     }
 }

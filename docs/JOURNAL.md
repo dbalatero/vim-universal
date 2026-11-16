@@ -1,5 +1,15 @@
 # Planning journal
 
+## 2026-11-16 — Track slow direnv reloads separately
+
+Created [VIM-45](https://linear.app/vim-universal/issue/VIM-45) to move
+Bazel-backed Rust editor setup out of shell activation into an explicit command
+and remove Bazel-file watches from `.envrc`. The local setup log showed a
+15-second setup build, followed by project generation waiting for another Bazel
+command and rebuilding tools. Acceptance includes metadata refresh documentation,
+editor verification, and warm reload timing. Related to VIM-5 and VIM-9; this is
+backlog planning, with no tooling changes implemented.
+
 ## 2026-11-16 — Verify the narrowed VIM-35 implementation
 
 Completed local verification of the one-command Rust session. Invalid planning
