@@ -153,4 +153,12 @@ pub enum FieldSessionFailure {
     /// The snapshot cannot safely support the requested Normal-mode motion,
     /// such as a nonempty selection or an invalid caret origin.
     InvalidPlanningContext,
+
+    /// The attempt finished, but observed text or selection differed
+    /// from the expected result, such as after an external edit.
+    CaretReadbackMismatch,
+
+    /// The attempt finished, but the adapter could not obtain usable
+    /// readback, so Rust cannot verify the resulting text and caret.
+    CaretReadbackUnavailable,
 }
