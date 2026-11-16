@@ -133,7 +133,19 @@ impl FieldSession {
         match reply.result {
             Ok(snapshot) => {
                 if snapshot.selection().length() != 0 {
-                    todo!("handle a non-empty selection")
+                    // This Normal-mode find requires a collapsed caret.
+                    //
+                    // TODO(VIM-36): Handle existing selections during mode entry.
+                    // TODO(VIM-40): Reconcile invalid context when safe instead of retiring.
+                    self.retire();
+
+                    return FieldSessionUpdate {
+                        ui_state: self.ui_state(),
+                        requests: Vec::new(),
+                        failure: Some(
+                            FieldSessionFailure::InvalidPlanningContext,
+                        ),
+                    };
                 }
 
                 let VimCommand::Move(VimMotion::FindCharacter {
@@ -159,8 +171,18 @@ impl FieldSession {
                             )]
                         }
                         Ok(None) => Vec::new(),
-                        Err(error) => {
-                            todo!("handle motion planning failure: {error:?}")
+                        Err(_) => {
+                            // TODO(VIM-40): Reconcile invalid context when safe
+                            // instead of retiring it
+                            self.retire();
+
+                            return FieldSessionUpdate {
+                                ui_state: self.ui_state(),
+                                requests: Vec::new(),
+                                failure: Some(
+                                    FieldSessionFailure::InvalidPlanningContext,
+                                ),
+                            };
                         }
                     };
 
@@ -542,6 +564,54 @@ mod tests {
         };
 
         #[test]
+        fn retires_on_nonempty_selection_before_planning() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 2).unwrap()),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::InvalidPlanningContext)
+            );
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(session.is_retired());
+        }
+
+        #[test]
+        fn retires_when_caret_splits_a_grapheme() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "e\u{301} hello".encode_utf16().collect();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::InvalidPlanningContext)
+            );
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(session.is_retired());
+        }
+
+        #[test]
         fn retires_unavailable_target_and_passes_through_new_keys() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
@@ -568,8 +638,8 @@ mod tests {
                 session.handle_input_key(InputId(3), KeyInput::for_char('f'));
 
             assert_eq!(result.decision, KeyHandlingDecision::PassThrough);
-            assert!(update.requests.is_empty());
-            assert_eq!(update.ui_state.pending_input, "");
+            assert!(result.update.requests.is_empty());
+            assert_eq!(result.update.ui_state.pending_input, "");
         }
 
         #[test]

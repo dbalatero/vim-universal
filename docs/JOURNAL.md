@@ -1,5 +1,42 @@
 # Planning journal
 
+## 2026-11-15 — Split the session work into explicit ticket boundaries
+
+The user approved narrowing [VIM-35](https://linear.app/vim-universal/issue/VIM-35)
+to an already-Normal, one-command-at-a-time fake-adapter find. Existing parser,
+request/reply, verification, refusal, read-failure and target-loss retirement work
+is retained. Remaining closure work must eliminate reachable panic placeholders
+within the limited API contract. Invalid planning context and mismatched or
+unavailable readback will conservatively report failure and retire; that policy
+is approved but not implemented by this planning update. Unresolved dispatched
+work is never assumed complete.
+
+Created six Rust follow-ups in Milestone 2:
+
+- [VIM-36](https://linear.app/vim-universal/issue/VIM-36): mode entry/exit.
+- [VIM-37](https://linear.app/vim-universal/issue/VIM-37): explicit invalidation.
+- [VIM-38](https://linear.app/vim-universal/issue/VIM-38): bounded Normal-key FIFO.
+- [VIM-39](https://linear.app/vim-universal/issue/VIM-39): acknowledged host delivery.
+- [VIM-40](https://linear.app/vim-universal/issue/VIM-40): bounded recovery/timeouts.
+- [VIM-41](https://linear.app/vim-universal/issue/VIM-41): interrupts/shortcuts.
+
+Narrowed VIM-26 and VIM-33 to the initial find ABI and fake Swift demonstration.
+Created [VIM-42](https://linear.app/vim-universal/issue/VIM-42) for control/recovery
+ABI extensions, [VIM-43](https://linear.app/vim-universal/issue/VIM-43) for deferred
+input ownership over C, and [VIM-44](https://linear.app/vim-universal/issue/VIM-44)
+for the extended Swift mode/queue simulation. These follow-ups do not block the
+minimal ABI/demo. VIM-28 now requires VIM-42/VIM-43 as well as VIM-27. Aligned
+VIM-27's fixture preconditions, VIM-29's activation reference and VIM-32's
+integration responsibilities with the split.
+
+Existing statuses, milestones and completed tickets were preserved; new tickets
+are Backlog in Milestone 2. VIM-35 stays In Progress. Ticket descriptions,
+milestone assignments and dependency edges were read back after publication.
+Numbered titles suggest stages; manual list ranking was not changed or verified.
+This update changes planning and documentation only, not production code, Git
+branches, commits or PRs. Continue user-authored work in small PRs and explain
+each slice's behavior before its implementation.
+
 ## 2026-11-11 — Save the session API handoff and align Linear
 
 Recorded the reviewed API-call diagram for `3feix`: named synchronous Rust

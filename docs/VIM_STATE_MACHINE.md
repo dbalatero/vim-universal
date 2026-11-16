@@ -1,20 +1,48 @@
 # Vim state machine
 
-Design map for [VIM-35](https://linear.app/vim-universal/issue/VIM-35).
-The character-find planner exists; the session does not yet. This structure is proposed;
-the Vim behaviors cited are the compatibility reference, not implemented features.
+Design map for the Rust session and its incremental follow-ups, starting with
+[VIM-35](https://linear.app/vim-universal/issue/VIM-35). The parser and basic
+snapshot/caret request-reply path exist and have Rust tests. Broader behaviors
+below remain design targets; their presence here is not evidence of implementation.
 This maps state families and transitions, not every command or configurable mapping.
 
 ## Resume here
 
-The working API diagram and the policies below were reviewed with the user.
-No session implementation or new session types have been written. The user writes
-production code; continue pairing in small steps. The next proposed coding bite
-is `InputId`, `OperationId`, `KeyResponse` and `SessionUpdate`, followed by a fake
-`f` → `e` → snapshot → selection-reply path. Keep the decisions below unless new
-evidence warrants changing them; see **Details to resolve while shaping the
-protocol** for the narrower remaining gaps. Linear descriptions have been aligned
-with this local design; these latest documentation edits are not yet published.
+On 2026-11-15, VIM-35 was narrowed to an already-Normal, one-command-at-a-time
+fake-adapter find. Counts, f/F, pending display, correlated snapshot/caret replies,
+verified completion, refusal, acquisition failure and target-loss retirement are
+implemented. Input entry, modifiers, busy input, invalid planning context and bad
+readback still have unfinished paths. The ticket remains In Progress.
+
+Finish the limited contract without reachable panic placeholders. The agreed
+interim policy is to report failure and retire on invalid planning context or
+mismatched/unavailable readback; automatic reconciliation is VIM-40. Unresolved
+work remains suspended; retirement cannot establish that dispatched work stopped.
+Define non-panicking outcomes or enforced API boundaries for input outside this
+limited harness. Ordinary construction remains Insert; explicit Normal test
+setup does not implement native activation.
+
+The user writes production code and wants small stacked PRs, with the behavior
+explained before adding types or methods. Do not create branches, commits or
+worktrees without explicit instructions. The latest completed slice is retirement;
+the next work is closing the narrowed VIM-35 contract, not implementing the whole
+queue/mode/recovery design. Linear owns status, dependencies and work order.
+
+## Scope after the ticket split
+
+- VIM-35: one-command find and conservative failure handling.
+- VIM-36: Insert/Normal entry and exit; VIM-37: explicit invalidation.
+- VIM-38: bounded Normal-key FIFO; VIM-39: deferred host-input delivery receipts.
+- VIM-40: bounded reconciliation/timeouts; VIM-41: interrupts and shortcuts.
+- VIM-26 / VIM-33: minimal C ABI and Swift fake-field demonstration, independent
+  of the queue and automatic recovery follow-ups.
+- VIM-42 / VIM-43: session-control and deferred-input ABI extensions;
+  VIM-44: extended Swift mode/queue simulation.
+
+The longer sequences and policies below describe these combined tickets, not the
+acceptance scope of VIM-35 alone. In particular, the 3feix diagram needs VIM-39,
+VIM-42/VIM-43 and VIM-44. Full observation coverage and target identity remain
+requirements for accepting edits in every slice.
 
 ## Keep these states separate
 
@@ -57,7 +85,8 @@ enters Normal; an existing selection is adopted as characterwise Visual without
 changing the highlighted text. Escape from Visual collapses to its active
 endpoint and enters Normal after verification. This is an explicit activation
 policy, not an automatic inference from every observed native selection.
-VIM-35 remains Insert/Normal; selection-aware Visual activation is deferred.
+VIM-36 owns initial Insert/Normal activation; VIM-35 assumes Normal in its fake
+harness. Selection-aware Visual activation remains deferred to VIM-29.
 
 ## Pending syntax
 
@@ -153,7 +182,8 @@ deferred input must use the ordered delivery protocol below.
 
 ### Agreed input policies
 
-These are design decisions, not implemented session behavior.
+These are design decisions across the split session tickets; not all are
+implemented. See the scope and resume notes above.
 
 - Counts saturate at a named constant, initially `999_999_999`, matching
   [Neovim's count parser](https://github.com/neovim/neovim/blob/master/src/nvim/normal.c).
@@ -195,7 +225,7 @@ cannot revive it. Returning to the same field starts fresh in Insert.
 For the first slice, any left-click also exits/resets Vim and passes through to
 the host, even in the same field. This replaces the earlier idea of keeping
 Normal mode after a same-field click. Mouse positioning, operator-plus-click
-behavior and staying in Vim after clicking are deferred. VIM-35 tests generic
+behavior and staying in Vim after clicking are deferred. VIM-37 tests generic
 invalidation; VIM-28 wires native events. Retiring a session cannot undo a host
 operation already dispatched, and old work must never be retargeted to a new
 session.
@@ -280,7 +310,8 @@ establish that outstanding work has finished.
 
 Arrows from Rust are state and effects returned by each event-handler call, not
 callbacks into Swift. Swift does not poll or await a Rust output queue.
-Names describe the protocol; exact C declarations are deferred to VIM-26.
+Names describe the protocol; VIM-26 covers the minimal find ABI and VIM-42/VIM-43
+cover the mode/control and delivery extensions.
 
 ```mermaid
 sequenceDiagram
@@ -401,8 +432,8 @@ partial-delivery evidence and failure receipts remain to be specified. Retired
 session input must never be delivered into a new field. Native delivery requires
 a qualified mechanism; event replay is not assumed safe for IME/dead-key input.
 
-VIM-35 tests the queue with fake input/replies; VIM-26 serializes access across the
-ABI. Native deferral belongs to VIM-28's adapter qualification, starting with
+VIM-38/VIM-39 test the queue and delivery with fake input/replies; VIM-43
+transports that protocol across the serialized C ABI. Native deferral belongs to VIM-28's adapter qualification, starting with
 ordinary keys. Fake-backend success does not establish native typing fidelity.
 
 ### Details to resolve while shaping the protocol
@@ -421,16 +452,20 @@ ordinary keys. Fake-backend success does not establish native typing fidelity.
 
 The 64-key capacity, 1-second request timeout, refusal queue policy and shortcut
 policy are initial choices. Keep outcome facts separate from policy so those
-choices can change without redesigning platform observations. No session types,
-native event delivery or new mode implementation have been added by this design.
+choices can change without redesigning platform observations. Basic session types
+and fake-reply behavior exist; native delivery and mode entry remain follow-ups.
 
-## Implementation order
+## Implementation stages
 
-1. VIM-35: pure Rust session, minimal parser and fake replies; keep f/F planners.
-2. VIM-26: transport those inputs, UI states, effects and replies through C.
-3. VIM-33: Swift renders state and exercises the protocol with a fake field.
-4. VIM-27/28: real field effects and input capture use the same protocol.
-5. VIM-29 onward: add Visual, then edit/history commands without a second parser.
+The minimal demonstration path is VIM-35 → VIM-26 → VIM-33. VIM-27 adds real
+fixture effects without requiring native input capture or automatic recovery.
 
-Broader modes, operators, mappings, registers and repeat are extension points,
-not requirements to implement in VIM-35. Linear owns the live work order.
+The Rust follow-ups VIM-36–VIM-41 add mode entry, invalidation, input ordering,
+delivery and recovery. VIM-42/VIM-43 transport those controls; VIM-44 extends the
+fake Swift demonstration. VIM-28 needs both ABI extensions before qualifying
+native capture and deferred delivery. VIM-29 onward adds Visual and edit/history
+commands through the same Rust-owned interpretation protocol.
+
+These are scope boundaries, not a second task backlog. Linear owns dependencies
+and live work order. Broader modes, operators, mappings, registers and repeat are
+extension points, not requirements to implement in VIM-35.
