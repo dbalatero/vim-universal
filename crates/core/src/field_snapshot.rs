@@ -1,7 +1,3 @@
-#[expect(
-    dead_code,
-    reason = "Validated snapshot fields will be used by motion planning"
-)]
 pub struct Selection {
     start: u64,
     length: u64,
@@ -24,10 +20,6 @@ pub enum ValidationError {
     SelectionSplitsSurrogatePair,
 }
 
-#[expect(
-    dead_code,
-    reason = "Validated snapshot fields will be used by motion planning"
-)]
 pub struct FieldSnapshot<'text> {
     text: &'text [u16],
     selection: Selection,

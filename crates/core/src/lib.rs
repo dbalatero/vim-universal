@@ -1,9 +1,34 @@
 // Include the FFI interface as a module in this build
 mod ffi;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Session integration follows in VIM-26")
+)]
 mod field_session;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Session integration follows in VIM-26")
+)]
 mod field_session_protocol;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Session integration follows in VIM-26")
+)]
 mod field_snapshot;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Session integration follows in VIM-26")
+)]
 mod key;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Session integration follows in VIM-26")
+)]
 mod pending_command;
 
 #[cfg_attr(

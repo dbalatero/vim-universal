@@ -11,22 +11,33 @@ This maps state families and transitions, not every command or configurable mapp
 On 2026-11-15, VIM-35 was narrowed to an already-Normal, one-command-at-a-time
 fake-adapter find. Counts, f/F, pending display, correlated snapshot/caret replies,
 verified completion, refusal, acquisition failure and target-loss retirement are
-implemented. Input entry, modifiers, busy input, invalid planning context and bad
-readback still have unfinished paths. The ticket remains In Progress.
+implemented. As of 2026-11-16, invalid planning context and mismatched/unavailable
+caret readback report failure and retire. There are no remaining todo!() paths in
+the core sources. All 74 Rust tests, strict Clippy, formatting, the macOS build
+and all 12 Bazel test targets passed. This records local verification, not PR
+merge or Linear completion.
 
-Finish the limited contract without reachable panic placeholders. The agreed
-interim policy is to report failure and retire on invalid planning context or
-mismatched/unavailable readback; automatic reconciliation is VIM-40. Unresolved
-work remains suspended; retirement cannot establish that dispatched work stopped.
-Define non-panicking outcomes or enforced API boundaries for input outside this
-limited harness. Ordinary construction remains Insert; explicit Normal test
-setup does not implement native activation.
+The implemented input boundary passes all Insert input through, including Escape
+and the user's preferred future jk entry gesture. Normal input while busy is
+consumed with SessionBusy; it is not queued, retained or replayed. While idle,
+Ctrl/Alt/Meta input clears pending syntax and reports UnsupportedModifiedInput;
+Shift is allowed with the adapter-translated character. These temporary policies
+are for the synthetic harness, not native capture qualification. Ordinary
+construction remains Insert; tests explicitly arrange Normal. Mode entry is
+VIM-36, queueing VIM-38 and shortcut policies VIM-41.
+
+Unresolved work remains suspended; retirement cannot establish that dispatched
+work stopped. Automatic reconciliation and timeout bounds remain VIM-40. Snapshot
+and readback payloads in this slice mean full validated field observations; they
+do not support partial coverage or prove atomicity. Native adapters must preserve
+the target identity/coverage contract before using this protocol.
 
 The user writes production code and wants small stacked PRs, with the behavior
 explained before adding types or methods. Do not create branches, commits or
-worktrees without explicit instructions. The latest completed slice is retirement;
-the next work is closing the narrowed VIM-35 contract, not implementing the whole
-queue/mode/recovery design. Linear owns status, dependencies and work order.
+worktrees without explicit instructions. The latest slice completes validation
+of the narrowed VIM-35 contract. Finish documentation and stack review, then give
+the requested comprehensive walkthrough and lightweight one-question-at-a-time
+quiz before starting another ticket. Linear owns status, dependencies and work order.
 
 ## Scope after the ticket split
 

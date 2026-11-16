@@ -1,5 +1,31 @@
 # Planning journal
 
+## 2026-11-16 — Verify the narrowed VIM-35 implementation
+
+Completed local verification of the one-command Rust session. Invalid planning
+context and mismatched/unavailable caret readback now report failure and retire.
+Insert input passes through; busy Normal input is consumed with SessionBusy and
+is not retained. Idle non-Shift modifiers clear the prefix and report unsupported
+input. Mode entry (including the user's preferred jk gesture), queueing and
+native shortcut behavior remain follow-up work.
+
+Added session-level coverage for no/insufficient matches, wrong-session and
+wrong-operation replies, duplicate successful replies during subsequent work,
+retirement during acquisition, cancellation and counted Unicode finds in both
+directions. A small fake field executes requests and reports its own modeled
+selection; expected UTF-16 offsets are asserted independently. This does not
+qualify native macOS editing or delivery.
+
+All 74 Cargo tests pass. Strict Clippy and formatting pass; the macOS app builds,
+and all 12 Bazel test targets pass. Removed obsolete lint expectations and scoped
+unused-code expectations to pending ABI integration/reserved Defer behavior.
+No remaining todo!() paths were found in the core sources.
+
+The user owns commits, branches and stack submission. This entry records local
+implementation and validation, not a PR merge or Linear status change. The next
+step is the requested comprehensive code walkthrough and lightweight review quiz,
+then a fresh ticket with its own explicit scope.
+
 ## 2026-11-15 — Split the session work into explicit ticket boundaries
 
 The user approved narrowing [VIM-35](https://linear.app/vim-universal/issue/VIM-35)
