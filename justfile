@@ -52,3 +52,7 @@ lint:
 # Build the app and run all tests and quality checks without changing source.
 check: build
     bazel test //...
+
+# Force regeneration of Rust editor helpers and project metadata.
+editor-setup:
+    python3 tools/rust/editor_setup.py --force

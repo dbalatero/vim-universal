@@ -92,15 +92,8 @@ in
       echo "Install Xcode, open it to finish setup, then run: direnv reload" >&2
     else
       mkdir -p .bsp/skbsp_generated
-      # Rust checks share the normal output base so bazel-* links stay consistent.
-      # Keep successful cached builds quiet; retain the latest output for failures.
-      if ! {
-        bazel run @rules_rust//tools/rust_analyzer:setup -- \
-          --skip-rustfmt --clippy --output-base "$(bazel info output_base)" print &&
-        bazel run @rules_rust//tools/rust_analyzer:gen_rust_project -- //...
-      } >.devenv/rust-analyzer.log 2>&1; then
-        cat .devenv/rust-analyzer.log >&2
-      fi
+      # Failed editor setup should not prevent the development shell opening.
+      python3 tools/rust/editor_setup.py || echo "Rust editor setup failed; retry with just editor-setup." >&2
     fi
   '';
 
@@ -127,6 +120,7 @@ in
       bazelWithAppleTools
       bazel-buildtools
       just
+      python3
       xcodeSelect
     ]
     ++ map appleTool [
