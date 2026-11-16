@@ -24,11 +24,11 @@ const char *vim_universal_hello_world(void);
 #define VU_STATUS_INTERNAL_ERROR 4U
 
 /**
- * Opaque ID owned by this loaded Rust library's session registry, not a pointer.
- * Zero is invalid. Issued IDs are never reused within this registry's lifetime.
- * Copying an ID does not retain the session or transfer ownership. Do not pass
- * it to free(), persist it across process runs, or use it after release.
- * The caller coordinates one release for each successful creation.
+ * Opaque ID owned by this loaded Rust library's session registry, not a
+ * pointer. Zero is invalid. Issued IDs are never reused within this registry's
+ * lifetime. Copying an ID does not retain the session or transfer ownership. Do
+ * not pass it to free(), persist it across process runs, or use it after
+ * release. The caller coordinates one release for each successful creation.
  *
  * Lifecycle calls are synchronous and serialize registry access with a mutex;
  * they may wait for another caller. Concurrent calls have no guaranteed order.
@@ -40,11 +40,32 @@ const char *vim_universal_hello_world(void);
  */
 typedef uint64_t VUSessionHandle;
 
+#define VU_MODE_INSERT 0U
+#define VU_MODE_NORMAL 1U
+
+/**
+ * Owned UI snapshot, independent of the session's lifetime and later changes.
+ * On success, mode is a VU_MODE_* tag and pending_text contains UTF-8 bytes
+ * without a NUL terminator; pending_text_len counts bytes. Empty text uses NULL
+ * and length zero. On failure, ignore mode; text is NULL with length zero.
+ * Release with vu_owned_ui_state_free after copying any needed data. Copying
+ * this struct does not duplicate the allocation or its cleanup obligation.
+ */
+typedef struct {
+  uint32_t status;
+  uint32_t mode;
+  const uint8_t *pending_text;
+  size_t pending_text_len;
+} VUOwnedUiState;
+
 typedef struct {
   // VU_STATUS_OK, VU_STATUS_HANDLE_EXHAUSTED, or VU_STATUS_INTERNAL_ERROR.
   uint32_t status;
-  // Nonzero on success; zero on failure. No caller-owned buffer is returned.
+  // Nonzero on success; zero on failure. Release separately from ui_state.
   VUSessionHandle handle;
+  // Initial UI snapshot; its status matches the enclosing result's status.
+  // Pass to vu_owned_ui_state_free, including on failure.
+  VUOwnedUiState ui_state;
 } VUSessionCreateResult;
 
 /**
@@ -53,6 +74,9 @@ typedef struct {
  * On success, returns VU_STATUS_OK and a nonzero handle.
  * On failure, returns an error status and handle zero.
  * The caller must release each successfully created session.
+ * The result also owns its initial UI snapshot. Pass result.ui_state to
+ * vu_owned_ui_state_free on both success and failure. Freeing this snapshot
+ * does not release the session, and releasing the session does not free it.
  * VU_STATUS_HANDLE_EXHAUSTED means no further IDs can be allocated without
  * overflow; releasing existing sessions does not make their IDs reusable.
  * VU_STATUS_INTERNAL_ERROR means the registry lock is poisoned or an unwinding
@@ -64,14 +88,18 @@ VUSessionCreateResult vu_session_create(void);
  * Removes the session and drops its Rust-owned state before returning success.
  * Returns VU_STATUS_OK on success, or
  * VU_STATUS_INVALID_HANDLE if the handle is zero, unknown, or already released.
- * Returns VU_STATUS_INTERNAL_ERROR for a poisoned lock or caught unwinding panic;
- * this status does not confirm cleanup. A poisoned registry is not recovered.
- * Clear the caller's stored handle after OK or INVALID_HANDLE.
+ * Returns VU_STATUS_INTERNAL_ERROR for a poisoned lock or caught unwinding
+ * panic; this status does not confirm cleanup. A poisoned registry is not
+ * recovered. Clear the caller's stored handle after OK or INVALID_HANDLE.
  * Concurrent releases of a live handle yield one OK and then INVALID_HANDLE,
- * provided no internal error occurs. Repeated release is not a successful no-op.
+ * provided no internal error occurs. Repeated release is not a successful
+ * no-op.
  *
  * Release only owns Rust cleanup. It cannot cancel dispatched host work or free
- * adapter-owned targets/resources; the adapter retains those until safe cleanup.
+ * adapter-owned targets/resources; the adapter retains those until safe
+ * cleanup.
+ * Previously returned UI snapshots remain valid and require separate cleanup
+ * with vu_owned_ui_state_free.
  */
 uint32_t vu_session_release(VUSessionHandle handle);
 
@@ -124,6 +152,18 @@ typedef struct {
  * entire call. The caller remains responsible for the pointer's validity.
  */
 VUValidationResult vu_validate_field_snapshot(VUFieldSnapshot input);
+
+/**
+ * Frees the pending-text buffer owned by the ui_state returned from
+ * vu_session_create. Does not release the session itself.
+ *
+ * Pass the unmodified state exactly once after copying any needed text into
+ * caller-owned storage. Empty/error states with NULL text are safe to free.
+ * Copying the struct does not duplicate ownership: do not free multiple copies
+ * or access the text after freeing it. Do not free the buffer with free().
+ * The buffer remains valid independently of the session until this call.
+ */
+void vu_owned_ui_state_free(VUOwnedUiState state);
 
 #ifdef __cplusplus
 }

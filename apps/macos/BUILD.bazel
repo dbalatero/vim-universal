@@ -4,17 +4,20 @@ load("//tools/style:defs.bzl", "package_style", "swift_style")
 load(":run.bzl", "macos_run")
 
 swift_library(
-    name = "rust_session_test_sources",
+    name = "field_session_test_sources",
     testonly = True,
-    srcs = ["RustSessionTests.swift"],
-    deps = ["//crates/core:ffi"],
+    srcs = ["FieldSessionTests.swift"],
+    deps = [
+        ":field_session",
+        "//crates/core:ffi",
+    ],
 )
 
 macos_unit_test(
-    name = "rust_session_test",
+    name = "field_session_test",
     size = "small",
     minimum_os_version = "14.0",
-    deps = [":rust_session_test_sources"],
+    deps = [":field_session_test_sources"],
 )
 
 swift_library(
@@ -74,7 +77,8 @@ swift_style(
         "RustGreeting.swift",
         "RustMotion.swift",
         "RustMotionTests.swift",
-        "RustSessionTests.swift",
+        "FieldSession.swift",
+        "FieldSessionTests.swift",
         "VimUniversalApp.swift",
     ],
     deps = [":app_sources"],
@@ -83,4 +87,12 @@ swift_style(
 package_style(
     checks = [":swift_check"],
     formatters = [":format_swift"],
+)
+
+swift_library(
+    name = "field_session",
+    copts = ["-enable-testing"],
+    srcs = ["FieldSession.swift"],
+    module_name = "FieldSession",
+    deps = ["//crates/core:ffi"],
 )
