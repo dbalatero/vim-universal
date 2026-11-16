@@ -253,52 +253,47 @@ impl FieldSession {
                 reply.session_id,
                 reply.operation_id,
             )
-        {
-            if let FieldExecutionState::AwaitingCaretChange {
+            && let FieldExecutionState::AwaitingCaretChange {
                 expected_position,
                 planning_text,
                 ..
             } = &self.execution
-            {
-                match reply.outcome {
-                    CaretChangeOutcome::Unresolved => {}
-                    CaretChangeOutcome::Finished { readback } => {
-                        let verification = match readback {
-                            Ok(snapshot)
-                                if snapshot.text()
-                                    == planning_text.as_slice()
-                                    && snapshot.selection().start()
-                                        == expected_position.0
-                                    && snapshot.selection().length() == 0 =>
-                            {
-                                Ok(())
-                            }
-                            Ok(_) => {
-                                // Usable readback, but we are not matching the
-                                // if booleans above (wrong result)
-                                Err(FieldSessionFailure::CaretReadbackMismatch)
-                            }
-                            Err(_) => Err(
-                                FieldSessionFailure::CaretReadbackUnavailable,
-                            ),
-                        };
+        {
+            match reply.outcome {
+                CaretChangeOutcome::Unresolved => {}
+                CaretChangeOutcome::Finished { readback } => {
+                    let verification = match readback {
+                        Ok(snapshot)
+                            if snapshot.text() == planning_text.as_slice()
+                                && snapshot.selection().start()
+                                    == expected_position.0
+                                && snapshot.selection().length() == 0 =>
+                        {
+                            Ok(())
+                        }
+                        Ok(_) => {
+                            // Usable readback, but we are not matching the
+                            // if booleans above (wrong result)
+                            Err(FieldSessionFailure::CaretReadbackMismatch)
+                        }
+                        Err(_) => {
+                            Err(FieldSessionFailure::CaretReadbackUnavailable)
+                        }
+                    };
 
-                        match verification {
-                            Ok(()) => {
-                                self.execution = FieldExecutionState::Idle
-                            }
-                            Err(reason) => {
-                                // TODO(VIM-40): Reconcile readback failures when safe
-                                self.retire();
-                                failure = Some(reason);
-                            }
+                    match verification {
+                        Ok(()) => self.execution = FieldExecutionState::Idle,
+                        Err(reason) => {
+                            // TODO(VIM-40): Reconcile readback failures when safe
+                            self.retire();
+                            failure = Some(reason);
                         }
                     }
+                }
 
-                    CaretChangeOutcome::RefusedBeforeChange => {
-                        self.execution = FieldExecutionState::Idle;
-                        failure = Some(FieldSessionFailure::CaretChangeRefused);
-                    }
+                CaretChangeOutcome::RefusedBeforeChange => {
+                    self.execution = FieldExecutionState::Idle;
+                    failure = Some(FieldSessionFailure::CaretChangeRefused);
                 }
             }
         }
@@ -419,6 +414,358 @@ impl FieldSession {
 mod tests {
     use super::*;
     use crate::field_session_protocol::Modifiers;
+
+    mod session_flow {
+        use super::*;
+        use crate::field_snapshot::FieldSnapshot;
+
+        // A plain-text fake adapter. It executes requests and reports its own
+        // modeled field state, rather than echoing a verification verdict.
+        struct FakeField {
+            text: Vec<u16>,
+            caret: u64,
+        }
+
+        impl FakeField {
+            fn fulfill(
+                &mut self,
+                session: &mut FieldSession,
+                request: PlatformRequest,
+            ) -> FieldSessionUpdate {
+                match request {
+                    PlatformRequest::ReadFieldSnapshot {
+                        session_id,
+                        operation_id,
+                    } => session.handle_snapshot_reply(FieldSnapshotReply {
+                        session_id,
+                        operation_id,
+                        result: Ok(FieldSnapshot::new(
+                            &self.text, self.caret, 0,
+                        )
+                        .unwrap()),
+                    }),
+                    PlatformRequest::SetCaret {
+                        session_id,
+                        operation_id,
+                        position,
+                    } => {
+                        self.caret = position.0;
+                        session.handle_caret_change_reply(CaretChangeReply {
+                            session_id,
+                            operation_id,
+                            outcome: CaretChangeOutcome::Finished {
+                                readback: Ok(FieldSnapshot::new(
+                                    &self.text, self.caret, 0,
+                                )
+                                .unwrap()),
+                            },
+                        })
+                    }
+                }
+            }
+        }
+
+        fn normal_session() -> FieldSession {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            // Explicit fake-harness precondition; native activation is VIM-36.
+            session.mode = Mode::Normal;
+            session
+        }
+
+        fn begin_find(session: &mut FieldSession, first_input: u64) {
+            session.handle_input_key(
+                InputId(first_input),
+                KeyInput::for_char('f'),
+            );
+            session.handle_input_key(
+                InputId(first_input + 1),
+                KeyInput::for_char('e'),
+            );
+        }
+
+        fn assert_unchanged_update(update: &FieldSessionUpdate) {
+            assert!(update.requests.is_empty());
+            assert_eq!(update.failure, None);
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+        }
+
+        #[test]
+        fn verifies_counted_unicode_finds_in_both_directions_with_fake_adapter()
+        {
+            // UTF-16 offsets: emoji 0..2, e at 3, e+accent at 5..7, e at 8.
+            for (command, origin) in [('f', 0), ('F', 9)] {
+                let mut session = normal_session();
+                let mut field = FakeField {
+                    text: "😀 e e\u{301} e".encode_utf16().collect(),
+                    caret: origin,
+                };
+                for (id, character, display) in [
+                    (1, '2', "2".to_string()),
+                    (2, command, format!("2{command}")),
+                ] {
+                    let response = session.handle_input_key(
+                        InputId(id),
+                        KeyInput::for_char(character),
+                    );
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(response.update.failure, None);
+                    assert!(response.update.requests.is_empty());
+                    assert_eq!(response.update.ui_state.pending_input, display);
+                }
+                let response = session
+                    .handle_input_key(InputId(3), KeyInput::for_char('e'));
+                assert_eq!(response.update.ui_state.pending_input, "");
+                assert!(matches!(
+                    response.update.requests.as_slice(),
+                    [PlatformRequest::ReadFieldSnapshot {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(0),
+                    }]
+                ));
+                let request =
+                    response.update.requests.into_iter().next().unwrap();
+                let update = field.fulfill(&mut session, request);
+                assert_eq!(update.failure, None);
+                assert_eq!(field.caret, origin);
+                // Independently expected position, not computed by the planner.
+                assert!(matches!(
+                    update.requests.as_slice(),
+                    [PlatformRequest::SetCaret {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(1),
+                        position: Utf16Offset(5),
+                    }]
+                ));
+                assert!(matches!(
+                    session.execution,
+                    FieldExecutionState::AwaitingCaretChange { .. }
+                ));
+                let update = field.fulfill(
+                    &mut session,
+                    update.requests.into_iter().next().unwrap(),
+                );
+                assert_eq!(field.caret, 5);
+                assert_unchanged_update(&update);
+                assert!(matches!(session.execution, FieldExecutionState::Idle));
+                assert!(!session.is_retired());
+            }
+        }
+
+        #[test]
+        fn ignores_snapshot_replies_with_wrong_session_or_operation() {
+            for (session_id, operation_id) in [
+                (FieldSessionId(2), OperationId(0)),
+                (FieldSessionId(1), OperationId(99)),
+            ] {
+                let mut session = normal_session();
+                begin_find(&mut session, 1);
+                let update =
+                    session.handle_snapshot_reply(FieldSnapshotReply {
+                        session_id,
+                        operation_id,
+                        // If incorrectly accepted, this retires the session.
+                        result: Err(FieldSnapshotFailure::TargetUnavailable),
+                    });
+                assert_unchanged_update(&update);
+                assert!(!session.is_retired());
+                assert!(matches!(
+                    &session.execution,
+                    FieldExecutionState::AwaitingFieldSnapshot {
+                        operation_id: OperationId(0),
+                        command: VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            target: 'e',
+                            ..
+                        }),
+                    }
+                ));
+            }
+        }
+
+        #[test]
+        fn ignores_caret_replies_with_wrong_session_or_operation() {
+            for (session_id, operation_id) in [
+                (FieldSessionId(2), OperationId(1)),
+                (FieldSessionId(1), OperationId(99)),
+            ] {
+                let mut session = normal_session();
+                begin_find(&mut session, 1);
+                let text: Vec<u16> = "hello".encode_utf16().collect();
+                session.handle_snapshot_reply(FieldSnapshotReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                    result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+                });
+                let update =
+                    session.handle_caret_change_reply(CaretChangeReply {
+                        session_id,
+                        operation_id,
+                        outcome: CaretChangeOutcome::RefusedBeforeChange,
+                    });
+                assert_unchanged_update(&update);
+                assert!(
+                    matches!(&session.execution, FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1), expected_position: Utf16Offset(1), planning_text,
+                } if planning_text == &text)
+                );
+            }
+        }
+
+        #[test]
+        fn duplicate_success_replies_cannot_repeat_or_complete_new_work() {
+            let mut session = normal_session();
+            begin_find(&mut session, 1);
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let snapshot_reply = || FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            };
+            let caret_reply = || CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            };
+            session.handle_snapshot_reply(snapshot_reply());
+            assert_unchanged_update(
+                &session.handle_snapshot_reply(snapshot_reply()),
+            );
+            assert!(matches!(
+                session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    ..
+                }
+            ));
+            session.handle_caret_change_reply(caret_reply());
+            assert_unchanged_update(
+                &session.handle_caret_change_reply(caret_reply()),
+            );
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+            begin_find(&mut session, 3);
+            assert_unchanged_update(
+                &session.handle_snapshot_reply(snapshot_reply()),
+            );
+            assert!(matches!(
+                session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    operation_id: OperationId(2),
+                    ..
+                }
+            ));
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(2),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert_unchanged_update(
+                &session.handle_caret_change_reply(caret_reply()),
+            );
+            assert!(matches!(
+                session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(3),
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn retired_session_ignores_matching_snapshot_reply() {
+            let mut session = normal_session();
+            begin_find(&mut session, 1);
+            session.retire();
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert!(update.requests.is_empty());
+            assert_eq!(update.failure, None);
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(session.is_retired());
+            assert!(matches!(
+                session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    operation_id: OperationId(0),
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn insufficient_matches_finish_normally_and_next_find_uses_fresh_snapshot()
+         {
+            let mut session = normal_session();
+            session.handle_input_key(InputId(1), KeyInput::for_char('2'));
+            begin_find(&mut session, 2);
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert_unchanged_update(&update);
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+            assert!(!session.is_retired());
+            session.handle_input_key(InputId(4), KeyInput::for_char('f'));
+            let response =
+                session.handle_input_key(InputId(5), KeyInput::for_char('e'));
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    operation_id: OperationId(1),
+                    ..
+                }]
+            ));
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    command: VimCommand::Move(VimMotion::FindCharacter {
+                        count: 1,
+                        ..
+                    }),
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn canceled_and_unsupported_prefixes_do_not_request_snapshots() {
+            for cancel in [Key::Escape, Key::Character('é')] {
+                let mut session = normal_session();
+                session.handle_input_key(InputId(1), KeyInput::for_char('3'));
+                session.handle_input_key(InputId(2), KeyInput::for_char('f'));
+                let response = session.handle_input_key(
+                    InputId(3),
+                    KeyInput {
+                        key: cancel,
+                        modifiers: Modifiers::default(),
+                    },
+                );
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert_unchanged_update(&response.update);
+                assert!(matches!(session.execution, FieldExecutionState::Idle));
+                begin_find(&mut session, 4);
+                assert!(matches!(
+                    &session.execution,
+                    FieldExecutionState::AwaitingFieldSnapshot {
+                        operation_id: OperationId(0),
+                        command: VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            ..
+                        }),
+                    }
+                ));
+            }
+        }
+    }
 
     mod handle_caret_change_reply {
         use super::*;
@@ -694,6 +1041,28 @@ mod tests {
             field_snapshot::FieldSnapshot, motion::FindDirection,
             pending_command::VimMotion,
         };
+
+        #[test]
+        fn finishes_without_movement_when_find_has_no_match() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('z'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+
+            assert!(update.requests.is_empty());
+            assert_eq!(update.failure, None);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+            assert!(!session.is_retired());
+        }
 
         #[test]
         fn retires_on_nonempty_selection_before_planning() {
