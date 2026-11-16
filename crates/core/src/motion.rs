@@ -7,7 +7,7 @@
 use icu_segmenter::GraphemeClusterSegmenter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Direction {
+pub(crate) enum FindDirection {
     Forward,
     Backward,
 }
@@ -46,7 +46,7 @@ pub(crate) fn find_char_position(
     text: &[u16],
     origin: Utf16Offset,
     target: char,
-    direction: Direction,
+    direction: FindDirection,
     occurrence: usize,
 ) -> Result<Option<Utf16Offset>, FindCharPositionError> {
     if occurrence == 0 {
@@ -91,8 +91,8 @@ pub(crate) fn find_char_position(
         // Found a single match
         let position = line_start + boundary;
         let in_direction = match direction {
-            Direction::Forward => position > origin,
-            Direction::Backward => position < origin,
+            FindDirection::Forward => position > origin,
+            FindDirection::Backward => position < origin,
         };
 
         if in_direction {
@@ -105,8 +105,8 @@ pub(crate) fn find_char_position(
     }
 
     let index = match direction {
-        Direction::Forward => occurrence - 1,
-        Direction::Backward => matches.len() - occurrence,
+        FindDirection::Forward => occurrence - 1,
+        FindDirection::Backward => matches.len() - occurrence,
     };
 
     Ok(Some(Utf16Offset(matches[index] as u64)))
@@ -147,7 +147,7 @@ mod tests {
                 &text,
                 Utf16Offset(4),
                 'e',
-                Direction::Backward,
+                FindDirection::Backward,
                 3,
             );
 
@@ -162,7 +162,7 @@ mod tests {
                 &text,
                 Utf16Offset(6),
                 'e',
-                Direction::Backward,
+                FindDirection::Backward,
                 3,
             );
 
@@ -177,7 +177,7 @@ mod tests {
                 &text,
                 Utf16Offset(0),
                 'e',
-                Direction::Forward,
+                FindDirection::Forward,
                 2,
             );
 
@@ -192,7 +192,7 @@ mod tests {
                 &text,
                 Utf16Offset(0),
                 'e',
-                Direction::Forward,
+                FindDirection::Forward,
                 1,
             );
 
@@ -207,7 +207,7 @@ mod tests {
                 &text,
                 Utf16Offset(0),
                 'e',
-                Direction::Forward,
+                FindDirection::Forward,
                 1,
             );
 
@@ -223,7 +223,7 @@ mod tests {
                 &text,
                 Utf16Offset(0),
                 'e',
-                Direction::Forward,
+                FindDirection::Forward,
                 1,
             );
 
@@ -240,7 +240,7 @@ mod tests {
                 &text,
                 Utf16Offset(0),
                 'e',
-                Direction::Forward,
+                FindDirection::Forward,
                 1,
             );
 
@@ -256,7 +256,7 @@ mod tests {
                 &text,
                 Utf16Offset(1),
                 'x',
-                Direction::Forward,
+                FindDirection::Forward,
                 1,
             );
 
@@ -271,7 +271,7 @@ mod tests {
                 &text,
                 Utf16Offset(3),
                 'e',
-                Direction::Forward,
+                FindDirection::Forward,
                 1,
             );
 
@@ -286,7 +286,7 @@ mod tests {
                     &text,
                     Utf16Offset(4),
                     'e',
-                    Direction::Backward,
+                    FindDirection::Backward,
                     2
                 ),
                 Ok(Some(Utf16Offset(0)))
@@ -296,7 +296,7 @@ mod tests {
         #[test]
         fn missing_or_insufficient_matches_return_none() {
             let text: Vec<u16> = "e x e".encode_utf16().collect();
-            for direction in [Direction::Forward, Direction::Backward] {
+            for direction in [FindDirection::Forward, FindDirection::Backward] {
                 for (target, occurrence) in
                     [('z', 1), ('e', 2), ('e', usize::MAX)]
                 {
@@ -321,7 +321,9 @@ mod tests {
                 let text: Vec<u16> =
                     format!("e{ending}x{ending}e").encode_utf16().collect();
                 let origin = Utf16Offset(1 + ending.len() as u64);
-                for direction in [Direction::Forward, Direction::Backward] {
+                for direction in
+                    [FindDirection::Forward, FindDirection::Backward]
+                {
                     assert_eq!(
                         find_char_position(&text, origin, 'e', direction, 1),
                         Ok(None),
@@ -335,7 +337,7 @@ mod tests {
         fn returns_document_offsets_on_later_lines() {
             let text: Vec<u16> = "😀\r\ne x e".encode_utf16().collect();
             for (direction, expected) in
-                [(Direction::Forward, 8), (Direction::Backward, 4)]
+                [(FindDirection::Forward, 8), (FindDirection::Backward, 4)]
             {
                 assert_eq!(
                     find_char_position(
@@ -356,7 +358,9 @@ mod tests {
                 [("", 0), ("\n", 0), ("\n", 1), ("e\n\ne", 2), ("e\r\n", 3)]
             {
                 let text: Vec<u16> = input.encode_utf16().collect();
-                for direction in [Direction::Forward, Direction::Backward] {
+                for direction in
+                    [FindDirection::Forward, FindDirection::Backward]
+                {
                     assert_eq!(
                         find_char_position(
                             &text,
@@ -380,7 +384,7 @@ mod tests {
                     &text,
                     Utf16Offset(3),
                     'e',
-                    Direction::Backward,
+                    FindDirection::Backward,
                     1
                 ),
                 Ok(Some(Utf16Offset(0)))
@@ -390,7 +394,7 @@ mod tests {
                     &text,
                     Utf16Offset(3),
                     'e',
-                    Direction::Forward,
+                    FindDirection::Forward,
                     1
                 ),
                 Ok(None)
@@ -406,7 +410,7 @@ mod tests {
                     &text,
                     Utf16Offset(5),
                     'e',
-                    Direction::Backward,
+                    FindDirection::Backward,
                     1
                 ),
                 Ok(Some(Utf16Offset(2)))
@@ -419,7 +423,7 @@ mod tests {
             // That e is ASCII, but is not a valid grapheme start.
             let text: Vec<u16> = "x \u{0600}e e x".encode_utf16().collect();
             for (origin, direction) in
-                [(0, Direction::Forward), (7, Direction::Backward)]
+                [(0, FindDirection::Forward), (7, FindDirection::Backward)]
             {
                 assert_eq!(
                     find_char_position(
@@ -458,7 +462,7 @@ mod tests {
                         &text,
                         Utf16Offset(origin),
                         'x',
-                        Direction::Forward,
+                        FindDirection::Forward,
                         1
                     ),
                     Err(FindCharPositionError::InvalidOrigin),
@@ -475,7 +479,7 @@ mod tests {
                         &[u16::from(b'x')],
                         Utf16Offset(origin),
                         'x',
-                        Direction::Forward,
+                        FindDirection::Forward,
                         1
                     ),
                     Err(FindCharPositionError::InvalidOrigin)
@@ -496,7 +500,7 @@ mod tests {
                         &text,
                         Utf16Offset(0),
                         'e',
-                        Direction::Forward,
+                        FindDirection::Forward,
                         1
                     ),
                     Err(FindCharPositionError::InvalidUtf16)
@@ -511,7 +515,7 @@ mod tests {
                     &[],
                     Utf16Offset(0),
                     'e',
-                    Direction::Forward,
+                    FindDirection::Forward,
                     0
                 ),
                 Err(FindCharPositionError::InvalidOccurrence)
@@ -528,7 +532,7 @@ mod tests {
                         &[],
                         Utf16Offset(0),
                         target,
-                        Direction::Forward,
+                        FindDirection::Forward,
                         1
                     ),
                     Err(FindCharPositionError::UnsupportedTarget),
@@ -546,7 +550,7 @@ mod tests {
                         &text,
                         Utf16Offset(0),
                         target,
-                        Direction::Forward,
+                        FindDirection::Forward,
                         1
                     ),
                     Ok(Some(Utf16Offset(expected)))
