@@ -1,5 +1,65 @@
 # Planning journal
 
+## 2026-11-11 — Save the session API handoff and align Linear
+
+Recorded the reviewed API-call diagram for `3feix`: named synchronous Rust
+handlers, `KeyResponse` and `SessionUpdate`, ordered `Vec<Effect>`, adapter-owned
+deferred input, and delivery acknowledgements. Input IDs are adapter-assigned
+per-session `u64` counters, replacing the briefly considered UUID representation;
+operation IDs are separate Rust-assigned `u64` counters. All references retain
+session identity. First-slice caret acceptance requires a finished attempt,
+full unchanged-text readback and the expected selection with valid identity and
+coverage. The effect reply distinguishes refusal, finished readback and
+unresolved work; finishing does not itself mean success.
+
+Aligned VIM-35 and downstream VIM-26/27/28/33 descriptions with those decisions,
+removing obsolete pending-display and optional-token wording. VIM-29 already
+records selection-aware Visual activation. Statuses, milestones and dependencies
+are unchanged. Preserved VIM-28's existing Tab/Shift-Tab host-navigation exception.
+Added a resume note to the design doc: user-authored Rust types are the next
+proposed step; exact recovery, delivery and caret-normalization details remain
+explicitly open. No production code was written. Documentation is saved locally
+but these updates have not been committed or published.
+
+## 2026-11-11 — Set first-slice session policies
+
+Consolidated the VIM-35 design discussion in
+[VIM_STATE_MACHINE.md](VIM_STATE_MACHINE.md). Pending input clears at parser
+completion; counts saturate at a named `999_999_999` limit and display their
+effective value. Escape stays in FIFO order; Ctrl-C interrupts queued and
+undispatched work while dispatched effects still require reconciliation.
+No-match and unsupported commands continue queued input; unsupported outcomes
+are silent in the UI. Confirmed platform refusal provisionally clears the queue.
+
+Initial limits are 64 queued keys and one second per outstanding request.
+Overflow/timeout recovery requires finished outstanding work and fresh usable
+field state before resuming; otherwise retire. Native input remains with the
+adapter, identified by opaque tokens; Rust requests ordered delivery with
+acknowledgements. VIM-35 uses fake input/replies, not a native replay mechanism.
+
+Blur, field switches and initially all left-clicks exit/reset the session.
+Command shortcuts provisionally do the same and pass through. Composition must
+be explicitly inactive before entering Normal. Same-field mouse semantics are
+deferred. VIM-29 retains selection-aware Visual activation; VIM-35 remains
+Insert/Normal. Exact receipt evidence, recovery bounds, deferred-input lifecycle
+and first-slice caret normalization remain protocol details to resolve.
+
+This records agreed and provisional design only. No production code, ticket
+status or dependency changes were made.
+
+## 2026-11-11 — Adopt native selections when activating Visual mode
+
+Updated [VIM-29](https://linear.app/vim-universal/issue/VIM-29) so the entry
+gesture activates Vim on the current field: an empty selection enters Normal;
+a nonempty selection enters characterwise Visual without changing the highlighted
+text. Escape from Visual collapses to its active endpoint, with the resulting
+caret verified before committing Normal entry. Rust adopts adapter-reported
+direction when available; the unknown-direction fallback remains to be settled.
+Acceptance covers adoption, directed finds and grapheme-safe range conversion.
+
+VIM-35's Insert/Normal first slice, ticket statuses, milestone and dependencies
+are unchanged. This is a planning update, not implementation.
+
 ## 2026-11-11 — Serialize sessions and separate input deferral
 
 Recorded an actor-style session without requiring an async runtime: one owner,

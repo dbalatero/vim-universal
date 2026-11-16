@@ -1,0 +1,549 @@
+use crate::key::Key;
+use crate::field_session_protocol::{
+    CaretChangeOutcome, CaretChangeReply, FieldSessionId, FieldSessionUpdate,
+    FieldSnapshotReply, InputId, KeyHandlingDecision, KeyInput,
+    KeyResponse, Mode, OperationId, PlatformRequest, UiState,
+};
+use crate::motion::{Utf16Offset, find_char_position};
+use crate::pending_command::{
+    PendingCommand, VimCommand, VimMotion, VimParseResult,
+};
+
+/// Owns Vim state for one interaction with a focused field
+pub struct FieldSession {
+    id: FieldSessionId,
+    mode: Mode,
+    pending_command: PendingCommand,
+    execution: FieldExecutionState,
+    next_operation_id: u64,
+}
+
+enum FieldExecutionState {
+    Idle,
+    AwaitingFieldSnapshot {
+        operation_id: OperationId,
+        command: VimCommand,
+    },
+    AwaitingCaretChange {
+        operation_id: OperationId,
+        expected_position: Utf16Offset,
+        planning_text: Vec<u16>,
+    },
+}
+
+impl FieldExecutionState {
+    pub fn operation_id(&self) -> Option<OperationId> {
+        match self {
+            Self::Idle => None,
+            Self::AwaitingFieldSnapshot { operation_id, .. }
+            | Self::AwaitingCaretChange { operation_id, .. } => {
+                Some(*operation_id)
+            }
+        }
+    }
+}
+
+impl FieldSession {
+    pub fn new(id: FieldSessionId) -> Self {
+        Self {
+            id,
+            mode: Mode::Insert,
+            pending_command: PendingCommand::new(),
+            execution: FieldExecutionState::Idle,
+            next_operation_id: 0,
+        }
+    }
+
+    pub fn ui_state(&self) -> UiState {
+        UiState {
+            mode: self.mode,
+            pending_input: self.pending_command.display_text(),
+        }
+    }
+
+    pub fn handle_input_key(
+        &mut self,
+        _input_id: InputId,
+        input: KeyInput,
+    ) -> KeyResponse {
+        match self.mode {
+            Mode::Insert => todo!("host typing and Normal entry"),
+            Mode::Normal => {
+                if input.modifiers.control
+                    || input.modifiers.alt
+                    || input.modifiers.meta
+                {
+                    todo!("shortcut and control-mod-key policies");
+                }
+
+                match &self.execution {
+                    FieldExecutionState::Idle => {
+                        self.handle_idle_normal_key(input.key)
+                    }
+                    _ => todo!("defer input while platform work is pending"),
+                }
+            }
+        }
+    }
+
+    pub fn handle_snapshot_reply(
+        &mut self,
+        reply: FieldSnapshotReply<'_>,
+    ) -> FieldSessionUpdate {
+        if !self.matches_snapshot_request(reply.session_id, reply.operation_id) {
+            return FieldSessionUpdate {
+                ui_state: self.ui_state(),
+                requests: Vec::new(),
+            };
+        }
+
+        let previous_execution =
+            std::mem::replace(&mut self.execution, FieldExecutionState::Idle);
+
+        let FieldExecutionState::AwaitingFieldSnapshot { command, .. } =
+            previous_execution
+        else {
+            unreachable!("snapshot reply already matched execution state");
+        };
+
+        match reply.result {
+            Ok(snapshot) => {
+                if snapshot.selection().length() != 0 {
+                    todo!("handle a non-empty selection")
+                }
+
+                let VimCommand::Move(VimMotion::FindCharacter {
+                    count,
+                    direction,
+                    target,
+                }) = command;
+
+                let destination = find_char_position(
+                    snapshot.text(),
+                    Utf16Offset(snapshot.selection().start()),
+                    target,
+                    direction,
+                    count as usize,
+                );
+
+                let requests =
+                    match destination {
+                        Ok(Some(position)) => {
+                            vec![self.request_caret_change(
+                                position,
+                                snapshot.text(),
+                            )]
+                        }
+                        Ok(None) => Vec::new(),
+                        Err(error) => {
+                            todo!("handle motion planning failure: {error:?}")
+                        }
+                    };
+
+                FieldSessionUpdate {
+                    requests,
+                    ui_state: self.ui_state(),
+                }
+            }
+            Err(_failure) => {
+                todo!("Handle snapshot acquisition failure")
+            }
+        }
+    }
+
+    pub fn handle_caret_change_reply(
+        &mut self,
+        reply: CaretChangeReply<'_>,
+    ) -> FieldSessionUpdate {
+        if self.matches_caret_change_request(reply.session_id, reply.operation_id) {
+            if let FieldExecutionState::AwaitingCaretChange {
+                expected_position,
+                planning_text,
+                ..
+            } = &self.execution
+            {
+                match reply.outcome {
+                    CaretChangeOutcome::Unresolved => {}
+                    CaretChangeOutcome::Finished { readback } => {
+                        let verified = match readback {
+                            Ok(snapshot) => {
+                                snapshot.text() == planning_text.as_slice()
+                                    && snapshot.selection().start()
+                                        == expected_position.0
+                                    && snapshot.selection().length() == 0
+                            }
+                            Err(_) => false,
+                        };
+
+                        if verified {
+                            self.execution = FieldExecutionState::Idle;
+                        } else {
+                            todo!(
+                                "reconcile mismatched or unavailable readback"
+                            );
+                        }
+                    }
+                    CaretChangeOutcome::RefusedBeforeChange => {
+                        todo!(
+                            "finished refused operation and clear queued input"
+                        )
+                    }
+                }
+            }
+        }
+
+        FieldSessionUpdate {
+            ui_state: self.ui_state(),
+            requests: Vec::new(),
+        }
+    }
+
+    fn matches_snapshot_request(
+        &self,
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+    ) -> bool {
+        session_id == self.id
+            && self.execution.operation_id() == Some(operation_id)
+            && matches!(
+                &self.execution,
+                FieldExecutionState::AwaitingFieldSnapshot { .. }
+            )
+    }
+
+    fn matches_caret_change_request(
+        &self,
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+    ) -> bool {
+        session_id == self.id
+            && self.execution.operation_id() == Some(operation_id)
+            && matches!(
+                &self.execution,
+                FieldExecutionState::AwaitingCaretChange { .. }
+            )
+    }
+
+    fn handle_idle_normal_key(&mut self, key: Key) -> KeyResponse {
+        let platform_requests = match self.pending_command.handle_key(key) {
+            VimParseResult::Complete(command) => {
+                vec![self.request_command_snapshot(command)]
+            }
+            VimParseResult::Pending
+            | VimParseResult::Canceled
+            | VimParseResult::Unsupported => Vec::new(),
+        };
+
+        KeyResponse {
+            decision: KeyHandlingDecision::Consume,
+            update: FieldSessionUpdate {
+                ui_state: self.ui_state(),
+                requests: platform_requests,
+            },
+        }
+    }
+
+    fn request_command_snapshot(
+        &mut self,
+        command: VimCommand,
+    ) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
+        self.execution = FieldExecutionState::AwaitingFieldSnapshot {
+            operation_id,
+            command,
+        };
+
+        PlatformRequest::ReadFieldSnapshot {
+            session_id: self.id,
+            operation_id,
+        }
+    }
+
+    fn allocate_operation_id(&mut self) -> OperationId {
+        let id = OperationId(self.next_operation_id);
+
+        self.next_operation_id = self
+            .next_operation_id
+            .checked_add(1)
+            .expect("operation ID counter exhausted");
+
+        id
+    }
+
+    fn request_caret_change(
+        &mut self,
+        position: Utf16Offset,
+        planning_text: &[u16],
+    ) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
+        self.execution = FieldExecutionState::AwaitingCaretChange {
+            operation_id,
+            expected_position: position,
+            planning_text: planning_text.to_vec(),
+        };
+
+        PlatformRequest::SetCaret {
+            session_id: self.id,
+            operation_id,
+            position,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field_session_protocol::Modifiers;
+
+    mod handle_caret_change_reply {
+        use super::*;
+        use crate::field_snapshot::FieldSnapshot;
+
+        #[test]
+        fn unresolved_preserves_caret_change_until_verified_completion() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Unresolved,
+            });
+
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    expected_position: Utf16Offset(1),
+                    planning_text,
+                } if planning_text == &text
+            ));
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            });
+
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+
+        #[test]
+        fn accepts_verified_caret_change() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    ..
+                }
+            ));
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            });
+
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+    }
+
+    mod handle_snapshot_reply {
+        use super::*;
+        use crate::{
+            field_snapshot::FieldSnapshot, motion::FindDirection,
+            pending_command::VimMotion,
+        };
+
+        #[test]
+        fn ignores_wrong_kind_replies_with_matching_ids() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                outcome: CaretChangeOutcome::RefusedBeforeChange,
+            });
+            assert!(update.requests.is_empty());
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    operation_id: OperationId(0),
+                    ..
+                }
+            ));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert!(update.requests.is_empty());
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    expected_position: Utf16Offset(1),
+                    planning_text,
+                } if planning_text == &text
+            ));
+        }
+
+        #[test]
+        fn requests_caret_change_for_matching_snapshot() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: session.id,
+                operation_id: OperationId(0),
+                result: Ok(snapshot),
+            });
+
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(
+                update.requests.as_slice(),
+                [PlatformRequest::SetCaret {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    position: Utf16Offset(1),
+                }]
+            ));
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingCaretChange {
+                    operation_id: OperationId(1),
+                    expected_position: Utf16Offset(1),
+                    planning_text,
+                } if planning_text == &text
+            ));
+        }
+
+        #[test]
+        fn ignores_reply_for_another_operation() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let text: Vec<u16> = "hello".encode_utf16().collect();
+            let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: session.id,
+                operation_id: OperationId(99),
+                result: Ok(snapshot),
+            });
+
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+
+            assert!(matches!(
+                &session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    operation_id: OperationId(0),
+                    command: VimCommand::Move(VimMotion::FindCharacter {
+                        count: 1,
+                        direction: FindDirection::Forward,
+                        target: 'e',
+                    }),
+                }
+            ));
+        }
+    }
+
+    mod handle_input_key {
+        use super::*;
+
+        #[test]
+        fn requests_snapshot_only_after_find_target() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+
+            let response = session.handle_input_key(
+                InputId(1),
+                KeyInput {
+                    key: Key::Character('f'),
+                    modifiers: Modifiers::default(),
+                },
+            );
+
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(response.update.ui_state.pending_input, "f");
+            assert!(response.update.requests.is_empty());
+
+            let response = session.handle_input_key(
+                InputId(2),
+                KeyInput {
+                    key: Key::Character('e'),
+                    modifiers: Modifiers::default(),
+                },
+            );
+
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(response.update.ui_state.pending_input, "");
+
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                }]
+            ));
+        }
+    }
+}
