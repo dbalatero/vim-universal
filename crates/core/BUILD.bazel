@@ -19,8 +19,10 @@ rust_library(
     srcs = [
         "src/ffi.rs",
         "src/field_snapshot.rs",
+        "src/key.rs",
         "src/lib.rs",
         "src/motion.rs",
+        "src/pending_command.rs",
     ],
     crate_name = "vim_universal_core",
     crate_root = "src/lib.rs",

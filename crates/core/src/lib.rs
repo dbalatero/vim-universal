@@ -5,10 +5,26 @@ mod field_snapshot;
     not(test),
     expect(
         dead_code,
+        reason = "VIM-35 session integration follows in the next PR"
+    )
+)]
+mod key;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
         reason = "Motion planning will be called by the VIM-33 ABI"
     )
 )]
 mod motion;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "VIM-35 session integration follows in the next PR"
+    )
+)]
+mod pending_command;
 
 use std::ffi::CStr;
 
