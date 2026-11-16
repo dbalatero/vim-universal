@@ -1,7 +1,8 @@
 use crate::field_session_protocol::{
     CaretChangeOutcome, CaretChangeReply, FieldSessionFailure, FieldSessionId,
-    FieldSessionUpdate, FieldSnapshotReply, InputId, KeyHandlingDecision,
-    KeyInput, KeyResponse, Mode, OperationId, PlatformRequest, UiState,
+    FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply, InputId,
+    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
+    PlatformRequest, UiState,
 };
 use crate::key::Key;
 use crate::motion::{Utf16Offset, find_char_position};
@@ -148,8 +149,17 @@ impl FieldSession {
                     failure: None,
                 }
             }
-            Err(_failure) => {
-                todo!("Handle snapshot acquisition failure")
+            Err(FieldSnapshotFailure::AcquisitionFailed) => {
+                FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(
+                        FieldSessionFailure::SnapshotAcquisitionFailed,
+                    ),
+                }
+            }
+            Err(FieldSnapshotFailure::TargetUnavailable) => {
+                todo!("Retire the unavailable field session")
             }
         }
     }
@@ -438,9 +448,43 @@ mod tests {
     mod handle_snapshot_reply {
         use super::*;
         use crate::{
+            field_session_protocol::FieldSnapshotFailure,
             field_snapshot::FieldSnapshot, motion::FindDirection,
             pending_command::VimMotion,
         };
+
+        #[test]
+        fn reports_snapshot_acquisition_failure_and_ignores_duplicate() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
+            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::SnapshotAcquisitionFailed)
+            );
+            assert!(update.requests.is_empty());
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.ui_state.pending_input, "");
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+            let duplicate = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(duplicate.failure, None);
+            assert!(duplicate.requests.is_empty());
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
 
         #[test]
         fn ignores_wrong_kind_replies_with_matching_ids() {

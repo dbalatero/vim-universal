@@ -137,5 +137,13 @@ pub enum CaretChangeOutcome<'text> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldSessionFailure {
+    /// The adapter refused the caret change before making any change,
+    /// for example because the field became read-only or no safe
+    /// selection-setting mechanism was available.
     CaretChangeRefused,
+
+    /// The adapter could not acquire usable field text and selection,
+    /// for example because a platform read failed or returned incomplete
+    /// or invalid data.
+    SnapshotAcquisitionFailed,
 }
