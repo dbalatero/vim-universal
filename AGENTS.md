@@ -43,6 +43,39 @@ When we're working together, I will often paste in a Linear ticket to start.
 - Put this behavior in dedicated test-support modules, fixtures, or test targets. Exercise the real implementation through appropriate boundaries rather than adding test-specific behavior to its API.
 - Rust unit tests may remain in separate `#[cfg(test)]` modules alongside the implementation; this guidance concerns test behavior on production types, not the location of test files.
 
+When writing tests, instead of cramming every line together:
+
+```rust
+#[test]
+fn foo_test() {
+  foo = Foo::new();
+  foo.send_key('e');
+  foo.send_key('e');
+  assert_eq!(foo.state, 1);
+  foo.send_key('x');
+  assert_eq!(foo.state, 2);
+  assert_eq!(foo.kind, 3);
+}
+```
+
+Break them into sections of setup, execute, assert:
+
+```rust
+#[test]
+fn foo_test() {
+  foo = Foo::new();
+  foo.send_key('e');
+  foo.send_key('e');
+
+  assert_eq!(foo.state, 1);
+
+  foo.send_key('x');
+
+  assert_eq!(foo.state, 2);
+  assert_eq!(foo.kind, 3);
+}
+```
+
 # Naming
 
 - Prefer names that identify the domain and purpose, rather than generic names
