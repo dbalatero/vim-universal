@@ -274,7 +274,12 @@ impl FieldSession {
                     count,
                     direction,
                     target,
-                }) = command;
+                }) = command
+                else {
+                    unreachable!(
+                        "only movement commands currently request a field snapshot"
+                    );
+                };
 
                 let destination = find_char_position(
                     snapshot.text(),
@@ -462,8 +467,18 @@ impl FieldSession {
     }
 
     fn handle_idle_normal_key(&mut self, key: Key) -> KeyResponse {
-        let platform_requests = match self.pending_command.handle_key(key) {
-            VimParseResult::Complete(command) => {
+        let parsed = self.pending_command.handle_key(key);
+
+        if matches!(
+            parsed,
+            VimParseResult::Complete(VimCommand::EnterInsertMode)
+        ) {
+            self.mode = Mode::Insert;
+        }
+
+        let platform_requests = match parsed {
+            VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
+            VimParseResult::Complete(command @ VimCommand::Move(_)) => {
                 vec![self.request_field_snapshot(
                     FieldOperationPurpose::ExecuteCommand(command),
                 )]
@@ -1142,6 +1157,103 @@ mod tests {
             assert_unchanged_update(&update);
             assert_eq!(session.ui_state().mode, Mode::Normal);
             assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+
+        #[test]
+        fn escape_find_i_then_insert_and_host_typing_complete_mode_loop() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut field = FakeField {
+                text: "abic".encode_utf16().collect(),
+                caret: 1,
+            };
+
+            let response = session.handle_input_key(
+                InputId(1),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            let update = field.fulfill(
+                &mut session,
+                response.update.requests.into_iter().next().unwrap(),
+            );
+            let update = field.fulfill(
+                &mut session,
+                update.requests.into_iter().next().unwrap(),
+            );
+
+            assert_unchanged_update(&update);
+            assert_eq!(field.caret, 0);
+
+            let prefix = session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(prefix.decision, KeyHandlingDecision::Consume);
+            assert_eq!(prefix.update.ui_state.mode, Mode::Normal);
+            assert_eq!(prefix.update.ui_state.pending_input, "f");
+            assert_eq!(prefix.update.failure, None);
+            assert!(prefix.update.requests.is_empty());
+
+            let find = session.handle_input_key(
+                InputId(3),
+                KeyInput::for_char('i'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(find.decision, KeyHandlingDecision::Consume);
+            assert_eq!(find.update.ui_state.mode, Mode::Normal);
+            assert!(matches!(
+                find.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+
+            let update = field.fulfill(
+                &mut session,
+                find.update.requests.into_iter().next().unwrap(),
+            );
+            let update = field.fulfill(
+                &mut session,
+                update.requests.into_iter().next().unwrap(),
+            );
+
+            assert_unchanged_update(&update);
+            assert_eq!(field.caret, 2);
+
+            let insert = session.handle_input_key(
+                InputId(4),
+                KeyInput::for_char('i'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(insert.decision, KeyHandlingDecision::Consume);
+            assert_eq!(insert.update.ui_state.mode, Mode::Insert);
+            assert!(insert.update.ui_state.pending_input.is_empty());
+            assert!(insert.update.requests.is_empty());
+            assert_eq!(insert.update.failure, None);
+            assert_eq!(session.ui_state().mode, Mode::Insert);
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+            assert_eq!(field.caret, 2);
+
+            // Rust passes typing through; the host performs text insertion.
+            for (index, character) in "fix".chars().enumerate() {
+                let response = session.handle_input_key(
+                    InputId(5 + index as u64),
+                    KeyInput::for_char(character),
+                    supported_field_facts(),
+                );
+
+                assert_eq!(response.decision, KeyHandlingDecision::PassThrough);
+                assert_eq!(response.update.ui_state.mode, Mode::Insert);
+                assert!(response.update.ui_state.pending_input.is_empty());
+                assert!(response.update.requests.is_empty());
+                assert_eq!(response.update.failure, None);
+            }
         }
 
         #[test]

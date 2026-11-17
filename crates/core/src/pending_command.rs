@@ -55,6 +55,12 @@ impl PendingCommand {
                 }
 
                 let direction = match key {
+                    Key::Character('i') => {
+                        *self = Self::new();
+                        return VimParseResult::Complete(
+                            VimCommand::EnterInsertMode,
+                        );
+                    }
                     Key::Character('f') => FindDirection::Forward,
                     Key::Character('F') => FindDirection::Backward,
                     _ => {
@@ -124,6 +130,8 @@ pub(crate) enum VimMotion {
 
 /// A complete Vim editing intent.
 pub(crate) enum VimCommand {
+    EnterInsertMode,
+
     /// Move the caret using a motion without an operator.
     Move(VimMotion),
 }
@@ -148,6 +156,47 @@ mod tests {
 
     mod handle_key {
         use super::*;
+
+        #[test]
+        fn idle_i_completes_enter_insert_mode() {
+            let mut pending = PendingCommand::new();
+
+            let result = pending.handle_key(Key::Character('i'));
+
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::EnterInsertMode)
+            ));
+            assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn i_after_find_is_a_target_not_a_mode_change() {
+            for (key, expected_direction) in [
+                ('f', FindDirection::Forward),
+                ('F', FindDirection::Backward),
+            ] {
+                let mut pending = PendingCommand::new();
+                assert!(matches!(
+                    pending.handle_key(Key::Character(key)),
+                    VimParseResult::Pending
+                ));
+
+                let result = pending.handle_key(Key::Character('i'));
+
+                assert!(matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::FindCharacter {
+                            count: 1,
+                            direction,
+                            target: 'i',
+                        }
+                    )) if direction == expected_direction
+                ));
+                assert!(pending.display_text().is_empty());
+            }
+        }
 
         #[test]
         fn completes_backward_find_with_multidigit_count_including_zero() {
