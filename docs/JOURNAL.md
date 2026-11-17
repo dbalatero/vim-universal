@@ -1,5 +1,14 @@
 # Planning journal
 
+## 2026-11-17 — Allow Normal entry with unknown composition
+
+Updated [VIM-36](https://linear.app/vim-universal/issue/VIM-36) and the state-machine
+policy at the user's request. Known active composition blocks entry and passes
+Escape to the host. Inactive or unknown composition permits entry, subject to
+field eligibility and caret verification. Unknown remains a distinct fact so
+native testing can inform a later policy change. Tests must cover all three
+states. This records a planning decision, not implemented mode-entry behavior.
+
 ## 2026-11-16 — Track slow direnv reloads separately
 
 Created [VIM-45](https://linear.app/vim-universal/issue/VIM-45) to move

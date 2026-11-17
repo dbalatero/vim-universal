@@ -210,9 +210,12 @@ implemented. See the scope and resume notes above.
 - Ctrl-C in Normal is a separate interrupt: bypass queued keys, discard queued
   input and unfinished syntax, prevent undispatched work, and reconcile any
   edit already dispatched. Stay in Normal for this case.
-- Entry requires adapter-reported eligibility and explicitly inactive
-  composition. If composition is active or unknown, remain in Insert and let
-  the host handle Escape.
+- Entry requires adapter-reported eligibility. If composition is known active,
+  remain in Insert and let the host handle Escape. Inactive or unknown
+  composition permits entry, subject to caret planning and verification.
+  Preserve unknown as a distinct fact so the policy can be revisited if native
+  testing reveals composition interference; missing composition information
+  alone must not disable Normal entry.
 - Provisionally, Command-modified shortcuts exit/reset Vim and pass through to
   the host. Other unsupported combinations are consumed silently in Normal;
   supported Vim control keys retain their explicit behavior. Ordinary Insert

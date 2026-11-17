@@ -183,3 +183,111 @@ pub enum FieldSessionFailure {
     /// No input was retained; the existing operation remains pending.
     SessionBusy,
 }
+
+/// Enum to describe what IME composition state we are in.
+///
+/// Composition can change between key strokes, so every key press is probably
+/// interested in whether we have IME composition active or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositionState {
+    /// IME composition is known to be inactive
+    Inactive,
+
+    /// IME composition is known to be active.
+    Active,
+
+    /// The adapter is not sure whether composition is active or not, because
+    /// the field is not properly reporting that through standard APIs.
+    Unknown,
+}
+
+/// Are we eligible to be editing right now?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldInputFacts {
+    /// Can we read the current text + selection range in this field?
+    pub can_read_text_and_selection: bool,
+
+    /// Does this field have APIs to set the selection?
+    pub can_set_selection: bool,
+
+    /// Are we in a invisible/password-protected field?
+    pub is_password: bool,
+
+    /// What is the IME composition state of this field?
+    pub composition: CompositionState,
+}
+
+impl FieldInputFacts {
+    pub fn permits_normal_entry(&self) -> bool {
+        self.can_read_text_and_selection
+            && self.can_set_selection
+            && !self.is_password
+            && self.composition != CompositionState::Active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod field_input_facts {
+        use super::*;
+
+        mod permits_normal_entry {
+            use super::*;
+
+            #[test]
+            fn unknown_composition_allows_otherwise_supported_entry() {
+                let facts = FieldInputFacts {
+                    can_read_text_and_selection: true,
+                    can_set_selection: true,
+                    is_password: false,
+                    composition: CompositionState::Unknown,
+                };
+
+                assert!(facts.permits_normal_entry());
+            }
+
+            #[test]
+            fn active_composition_blocks_normal_entry() {
+                let facts = FieldInputFacts {
+                    can_read_text_and_selection: true,
+                    can_set_selection: true,
+                    is_password: false,
+                    composition: CompositionState::Active,
+                };
+
+                assert!(!facts.permits_normal_entry());
+            }
+
+            #[test]
+            fn unsupported_field_facts_block_normal_entry() {
+                let supported = FieldInputFacts {
+                    can_read_text_and_selection: true,
+                    can_set_selection: true,
+                    is_password: false,
+                    composition: CompositionState::Inactive,
+                };
+
+                assert!(supported.permits_normal_entry());
+
+                for blocked in [
+                    FieldInputFacts {
+                        can_read_text_and_selection: false,
+                        ..supported
+                    },
+                    FieldInputFacts {
+                        can_set_selection: false,
+                        ..supported
+                    },
+                    FieldInputFacts {
+                        is_password: true,
+                        ..supported
+                    },
+                ] {
+                    assert!(!blocked.permits_normal_entry());
+                }
+            }
+        }
+    }
+}

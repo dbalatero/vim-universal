@@ -5,7 +5,10 @@ use std::ffi::c_char;
 
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
-    field_session_protocol::{InputId, KeyHandlingDecision, KeyResponse},
+    field_session_protocol::{
+        CompositionState, FieldInputFacts, InputId, KeyHandlingDecision,
+        KeyResponse,
+    },
     field_snapshot::FieldSnapshot,
 };
 
@@ -454,7 +457,18 @@ pub extern "C" fn vu_session_submit_key(
 
         let response = session_registry()
             .with_session(handle, |session| {
-                session.handle_input_key(InputId(input_id), decoded)
+                session.handle_input_key(
+                    InputId(input_id),
+                    decoded,
+                    // TODO: this placeholder will remain until we transport the
+                    // correct facts through the ABI
+                    FieldInputFacts {
+                        can_read_text_and_selection: false,
+                        can_set_selection: false,
+                        is_password: false,
+                        composition: CompositionState::Unknown,
+                    },
+                )
             })
             .map_err(session_registry_error_status)?;
 

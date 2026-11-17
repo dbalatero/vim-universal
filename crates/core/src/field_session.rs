@@ -1,8 +1,8 @@
 use crate::field_session_protocol::{
-    CaretChangeOutcome, CaretChangeReply, FieldSessionFailure, FieldSessionId,
-    FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply, InputId,
-    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
-    PlatformRequest, UiState,
+    CaretChangeOutcome, CaretChangeReply, FieldInputFacts, FieldSessionFailure,
+    FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
+    FieldSnapshotReply, InputId, KeyHandlingDecision, KeyInput, KeyResponse,
+    Mode, OperationId, PlatformRequest, UiState,
 };
 use crate::key::Key;
 use crate::motion::{Utf16Offset, find_char_position};
@@ -73,6 +73,7 @@ impl FieldSession {
         &mut self,
         _input_id: InputId,
         input: KeyInput,
+        _facts: FieldInputFacts,
     ) -> KeyResponse {
         if self.is_retired() {
             // If this session is retired, we should passthru keys to the OS
@@ -413,7 +414,16 @@ impl FieldSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field_session_protocol::Modifiers;
+    use crate::field_session_protocol::{CompositionState, Modifiers};
+
+    fn supported_field_facts() -> FieldInputFacts {
+        FieldInputFacts {
+            can_read_text_and_selection: true,
+            can_set_selection: true,
+            is_password: false,
+            composition: CompositionState::Inactive,
+        }
+    }
 
     mod session_flow {
         use super::*;
@@ -476,10 +486,12 @@ mod tests {
             session.handle_input_key(
                 InputId(first_input),
                 KeyInput::for_char('f'),
+                supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(first_input + 1),
                 KeyInput::for_char('e'),
+                supported_field_facts(),
             );
         }
 
@@ -507,14 +519,18 @@ mod tests {
                     let response = session.handle_input_key(
                         InputId(id),
                         KeyInput::for_char(character),
+                        supported_field_facts(),
                     );
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
                     assert_eq!(response.update.failure, None);
                     assert!(response.update.requests.is_empty());
                     assert_eq!(response.update.ui_state.pending_input, display);
                 }
-                let response = session
-                    .handle_input_key(InputId(3), KeyInput::for_char('e'));
+                let response = session.handle_input_key(
+                    InputId(3),
+                    KeyInput::for_char('e'),
+                    supported_field_facts(),
+                );
                 assert_eq!(response.update.ui_state.pending_input, "");
                 assert!(matches!(
                     response.update.requests.as_slice(),
@@ -703,7 +719,12 @@ mod tests {
         fn insufficient_matches_finish_normally_and_next_find_uses_fresh_snapshot()
          {
             let mut session = normal_session();
-            session.handle_input_key(InputId(1), KeyInput::for_char('2'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('2'),
+                supported_field_facts(),
+            );
+
             begin_find(&mut session, 2);
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
@@ -711,12 +732,23 @@ mod tests {
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
+
             assert_unchanged_update(&update);
             assert!(matches!(session.execution, FieldExecutionState::Idle));
             assert!(!session.is_retired());
-            session.handle_input_key(InputId(4), KeyInput::for_char('f'));
-            let response =
-                session.handle_input_key(InputId(5), KeyInput::for_char('e'));
+
+            session.handle_input_key(
+                InputId(4),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+
+            let response = session.handle_input_key(
+                InputId(5),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
+
             assert!(matches!(
                 response.update.requests.as_slice(),
                 [PlatformRequest::ReadFieldSnapshot {
@@ -740,19 +772,33 @@ mod tests {
         fn canceled_and_unsupported_prefixes_do_not_request_snapshots() {
             for cancel in [Key::Escape, Key::Character('é')] {
                 let mut session = normal_session();
-                session.handle_input_key(InputId(1), KeyInput::for_char('3'));
-                session.handle_input_key(InputId(2), KeyInput::for_char('f'));
+
+                session.handle_input_key(
+                    InputId(1),
+                    KeyInput::for_char('3'),
+                    supported_field_facts(),
+                );
+                session.handle_input_key(
+                    InputId(2),
+                    KeyInput::for_char('f'),
+                    supported_field_facts(),
+                );
+
                 let response = session.handle_input_key(
                     InputId(3),
                     KeyInput {
                         key: cancel,
                         modifiers: Modifiers::default(),
                     },
+                    supported_field_facts(),
                 );
+
                 assert_eq!(response.decision, KeyHandlingDecision::Consume);
                 assert_unchanged_update(&response.update);
                 assert!(matches!(session.execution, FieldExecutionState::Idle));
+
                 begin_find(&mut session, 4);
+
                 assert!(matches!(
                     &session.execution,
                     FieldExecutionState::AwaitingFieldSnapshot {
@@ -775,8 +821,16 @@ mod tests {
         fn retires_when_caret_readback_is_unavailable() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             session.handle_snapshot_reply(FieldSnapshotReply {
@@ -814,8 +868,16 @@ mod tests {
             for (name, observed_text, start, length) in cases {
                 let mut session = FieldSession::new(FieldSessionId(1));
                 session.mode = Mode::Normal;
-                session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-                session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+                session.handle_input_key(
+                    InputId(1),
+                    KeyInput::for_char('f'),
+                    supported_field_facts(),
+                );
+                session.handle_input_key(
+                    InputId(2),
+                    KeyInput::for_char('e'),
+                    supported_field_facts(),
+                );
 
                 let planning_text: Vec<u16> = "hello".encode_utf16().collect();
 
@@ -864,8 +926,16 @@ mod tests {
         fn ignores_matching_caret_completion_after_retirement() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             session.handle_snapshot_reply(FieldSnapshotReply {
@@ -912,8 +982,16 @@ mod tests {
         fn unresolved_preserves_caret_change_until_verified_completion() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             session.handle_snapshot_reply(FieldSnapshotReply {
@@ -959,8 +1037,16 @@ mod tests {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             session.handle_snapshot_reply(FieldSnapshotReply {
@@ -996,8 +1082,16 @@ mod tests {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             session.handle_snapshot_reply(FieldSnapshotReply {
@@ -1046,8 +1140,16 @@ mod tests {
         fn finishes_without_movement_when_find_has_no_match() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('z'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('z'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
@@ -1068,8 +1170,16 @@ mod tests {
         fn retires_on_nonempty_selection_before_planning() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
@@ -1092,8 +1202,16 @@ mod tests {
         fn retires_when_caret_splits_a_grapheme() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "e\u{301} hello".encode_utf16().collect();
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
@@ -1116,8 +1234,16 @@ mod tests {
         fn retires_unavailable_target_and_passes_through_new_keys() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
                 session_id: FieldSessionId(1),
@@ -1135,8 +1261,11 @@ mod tests {
             assert!(session.is_retired());
 
             // Try sending a key after retiring the session, it should passthru
-            let result =
-                session.handle_input_key(InputId(3), KeyInput::for_char('f'));
+            let result = session.handle_input_key(
+                InputId(3),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
 
             assert_eq!(result.decision, KeyHandlingDecision::PassThrough);
             assert!(result.update.requests.is_empty());
@@ -1147,8 +1276,16 @@ mod tests {
         fn reports_snapshot_acquisition_failure_and_ignores_duplicate() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
                 session_id: FieldSessionId(1),
@@ -1180,8 +1317,16 @@ mod tests {
         fn ignores_wrong_kind_replies_with_matching_ids() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let update = session.handle_caret_change_reply(CaretChangeReply {
                 session_id: FieldSessionId(1),
@@ -1224,8 +1369,16 @@ mod tests {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
@@ -1260,8 +1413,16 @@ mod tests {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
@@ -1310,6 +1471,7 @@ mod tests {
                         key,
                         modifiers: Modifiers::default(),
                     },
+                    supported_field_facts(),
                 );
 
                 assert_eq!(response.decision, KeyHandlingDecision::PassThrough);
@@ -1325,8 +1487,16 @@ mod tests {
         fn rejects_busy_input_without_replacing_pending_operation() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
-            session.handle_input_key(InputId(1), KeyInput::for_char('f'));
-            session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
 
             // Busy handling takes precedence even for a modified key.
             let response = session.handle_input_key(
@@ -1338,6 +1508,7 @@ mod tests {
                         ..Modifiers::default()
                     },
                 },
+                supported_field_facts(),
             );
             assert_eq!(response.decision, KeyHandlingDecision::Consume);
             assert_eq!(
@@ -1363,8 +1534,11 @@ mod tests {
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
-            let response =
-                session.handle_input_key(InputId(4), KeyInput::for_char('f'));
+            let response = session.handle_input_key(
+                InputId(4),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
             assert_eq!(response.decision, KeyHandlingDecision::Consume);
             assert_eq!(
                 response.update.failure,
@@ -1394,8 +1568,11 @@ mod tests {
             assert!(matches!(session.execution, FieldExecutionState::Idle));
 
             // The rejected f was not buffered for later interpretation.
-            let response =
-                session.handle_input_key(InputId(5), KeyInput::for_char('e'));
+            let response = session.handle_input_key(
+                InputId(5),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
             assert!(response.update.requests.is_empty());
             assert!(matches!(session.execution, FieldExecutionState::Idle));
         }
@@ -1418,8 +1595,16 @@ mod tests {
             ] {
                 let mut session = FieldSession::new(FieldSessionId(1));
                 session.mode = Mode::Normal;
-                session.handle_input_key(InputId(1), KeyInput::for_char('3'));
-                session.handle_input_key(InputId(2), KeyInput::for_char('f'));
+                session.handle_input_key(
+                    InputId(1),
+                    KeyInput::for_char('3'),
+                    supported_field_facts(),
+                );
+                session.handle_input_key(
+                    InputId(2),
+                    KeyInput::for_char('f'),
+                    supported_field_facts(),
+                );
 
                 let response = session.handle_input_key(
                     InputId(3),
@@ -1427,6 +1612,7 @@ mod tests {
                         key: Key::Character('e'),
                         modifiers,
                     },
+                    supported_field_facts(),
                 );
                 assert_eq!(response.decision, KeyHandlingDecision::Consume);
                 assert_eq!(
@@ -1438,8 +1624,16 @@ mod tests {
                 assert_eq!(response.update.ui_state.pending_input, "");
                 assert!(matches!(session.execution, FieldExecutionState::Idle));
 
-                session.handle_input_key(InputId(4), KeyInput::for_char('f'));
-                session.handle_input_key(InputId(5), KeyInput::for_char('e'));
+                session.handle_input_key(
+                    InputId(4),
+                    KeyInput::for_char('f'),
+                    supported_field_facts(),
+                );
+                session.handle_input_key(
+                    InputId(5),
+                    KeyInput::for_char('e'),
+                    supported_field_facts(),
+                );
                 assert!(matches!(
                     &session.execution,
                     FieldExecutionState::AwaitingFieldSnapshot {
@@ -1466,14 +1660,18 @@ mod tests {
                         ..Modifiers::default()
                     },
                 },
+                supported_field_facts(),
             );
             assert_eq!(response.decision, KeyHandlingDecision::Consume);
             assert_eq!(response.update.failure, None);
             assert_eq!(response.update.ui_state.pending_input, "F");
             assert!(response.update.requests.is_empty());
 
-            let response =
-                session.handle_input_key(InputId(2), KeyInput::for_char('e'));
+            let response = session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('e'),
+                supported_field_facts(),
+            );
             assert_eq!(response.update.failure, None);
             assert!(matches!(
                 response.update.requests.as_slice(),
@@ -1503,6 +1701,7 @@ mod tests {
                     key: Key::Character('f'),
                     modifiers: Modifiers::default(),
                 },
+                supported_field_facts(),
             );
 
             assert_eq!(response.decision, KeyHandlingDecision::Consume);
@@ -1515,6 +1714,7 @@ mod tests {
                     key: Key::Character('e'),
                     modifiers: Modifiers::default(),
                 },
+                supported_field_facts(),
             );
 
             assert_eq!(response.decision, KeyHandlingDecision::Consume);
