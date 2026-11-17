@@ -6,6 +6,7 @@ use crate::field_session_protocol::{
 };
 use crate::key::Key;
 use crate::motion::{Utf16Offset, find_char_position};
+use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
     PendingCommand, VimCommand, VimMotion, VimParseResult,
 };
@@ -25,14 +26,20 @@ enum FieldSessionLifecycle {
     Retired,
 }
 
+enum FieldOperationPurpose {
+    ExecuteCommand(VimCommand),
+    EnterNormalMode,
+}
+
 enum FieldExecutionState {
     Idle,
     AwaitingFieldSnapshot {
         operation_id: OperationId,
-        command: VimCommand,
+        purpose: FieldOperationPurpose,
     },
     AwaitingCaretChange {
         operation_id: OperationId,
+        purpose: FieldOperationPurpose,
         expected_position: Utf16Offset,
         planning_text: Vec<u16>,
     },
@@ -73,7 +80,7 @@ impl FieldSession {
         &mut self,
         _input_id: InputId,
         input: KeyInput,
-        _facts: FieldInputFacts,
+        facts: FieldInputFacts,
     ) -> KeyResponse {
         if self.is_retired() {
             // If this session is retired, we should passthru keys to the OS
@@ -87,11 +94,39 @@ impl FieldSession {
             };
         }
 
+        if !matches!(&self.execution, FieldExecutionState::Idle) {
+            // TODO(VIM-38): Defer and queue input while platform work
+            // is pending.
+            return KeyResponse {
+                decision: KeyHandlingDecision::Consume,
+                update: FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(FieldSessionFailure::SessionBusy),
+                },
+            };
+        }
+
         match self.mode {
             Mode::Insert => {
-                // TODO(VIM-36): Enter Normal entry through a configured
-                // gesture, subject to eligibility and composition facts. Until
-                // then, pass all Insert input through.
+                if matches!(input.key, Key::Escape)
+                    && !input.modifiers.has_non_shift_modifiers()
+                    && facts.permits_normal_entry()
+                {
+                    let request = self.request_field_snapshot(
+                        FieldOperationPurpose::EnterNormalMode,
+                    );
+
+                    return KeyResponse {
+                        decision: KeyHandlingDecision::Consume,
+                        update: FieldSessionUpdate {
+                            ui_state: self.ui_state(),
+                            requests: vec![request],
+                            failure: None,
+                        },
+                    };
+                }
+
                 KeyResponse {
                     decision: KeyHandlingDecision::PassThrough,
                     update: FieldSessionUpdate {
@@ -102,19 +137,6 @@ impl FieldSession {
                 }
             }
             Mode::Normal => {
-                if !matches!(&self.execution, FieldExecutionState::Idle) {
-                    // TODO(VIM-38): Defer and queue input while platform work
-                    // is pending.
-                    return KeyResponse {
-                        decision: KeyHandlingDecision::Consume,
-                        update: FieldSessionUpdate {
-                            ui_state: self.ui_state(),
-                            requests: Vec::new(),
-                            failure: Some(FieldSessionFailure::SessionBusy),
-                        },
-                    };
-                }
-
                 if input.modifiers.has_non_shift_modifiers() {
                     // TODO(VIM-41): Apply interrupt and host-shortcut policies
                     self.pending_command = PendingCommand::new();
@@ -154,18 +176,88 @@ impl FieldSession {
         let previous_execution =
             std::mem::replace(&mut self.execution, FieldExecutionState::Idle);
 
-        let FieldExecutionState::AwaitingFieldSnapshot { command, .. } =
+        let FieldExecutionState::AwaitingFieldSnapshot { purpose, .. } =
             previous_execution
         else {
             unreachable!("snapshot reply already matched execution state");
         };
 
+        match purpose {
+            FieldOperationPurpose::ExecuteCommand(command) => {
+                self.handle_command_snapshot(command, reply)
+            }
+            FieldOperationPurpose::EnterNormalMode => {
+                self.handle_normal_entry_snapshot(reply)
+            }
+        }
+    }
+
+    fn handle_normal_entry_snapshot(
+        &mut self,
+        reply: FieldSnapshotReply<'_>,
+    ) -> FieldSessionUpdate {
+        match reply.result {
+            Ok(snapshot) => {
+                let destination = plan_normal_entry_caret(&snapshot);
+
+                match destination {
+                    Ok(position) => {
+                        let request = self.request_caret_change(
+                            FieldOperationPurpose::EnterNormalMode,
+                            position,
+                            snapshot.text(),
+                        );
+
+                        FieldSessionUpdate {
+                            ui_state: self.ui_state(),
+                            requests: vec![request],
+                            failure: None,
+                        }
+                    }
+                    Err(_) => {
+                        self.retire();
+
+                        FieldSessionUpdate {
+                            ui_state: self.ui_state(),
+                            requests: Vec::new(),
+                            failure: Some(
+                                FieldSessionFailure::InvalidPlanningContext,
+                            ),
+                        }
+                    }
+                }
+            }
+            Err(FieldSnapshotFailure::AcquisitionFailed) => {
+                FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(
+                        FieldSessionFailure::SnapshotAcquisitionFailed,
+                    ),
+                }
+            }
+            Err(FieldSnapshotFailure::TargetUnavailable) => {
+                self.retire();
+
+                FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(FieldSessionFailure::FieldTargetUnavailable),
+                }
+            }
+        }
+    }
+
+    fn handle_command_snapshot(
+        &mut self,
+        command: VimCommand,
+        reply: FieldSnapshotReply<'_>,
+    ) -> FieldSessionUpdate {
         match reply.result {
             Ok(snapshot) => {
                 if snapshot.selection().length() != 0 {
                     // This Normal-mode find requires a collapsed caret.
                     //
-                    // TODO(VIM-36): Handle existing selections during mode entry.
                     // TODO(VIM-40): Reconcile invalid context when safe instead of retiring.
                     self.retire();
 
@@ -192,29 +284,29 @@ impl FieldSession {
                     count as usize,
                 );
 
-                let requests =
-                    match destination {
-                        Ok(Some(position)) => {
-                            vec![self.request_caret_change(
-                                position,
-                                snapshot.text(),
-                            )]
-                        }
-                        Ok(None) => Vec::new(),
-                        Err(_) => {
-                            // TODO(VIM-40): Reconcile invalid context when safe
-                            // instead of retiring it
-                            self.retire();
+                let requests = match destination {
+                    Ok(Some(position)) => {
+                        vec![self.request_caret_change(
+                            FieldOperationPurpose::ExecuteCommand(command),
+                            position,
+                            snapshot.text(),
+                        )]
+                    }
+                    Ok(None) => Vec::new(),
+                    Err(_) => {
+                        // TODO(VIM-40): Reconcile invalid context when safe
+                        // instead of retiring it
+                        self.retire();
 
-                            return FieldSessionUpdate {
-                                ui_state: self.ui_state(),
-                                requests: Vec::new(),
-                                failure: Some(
-                                    FieldSessionFailure::InvalidPlanningContext,
-                                ),
-                            };
-                        }
-                    };
+                        return FieldSessionUpdate {
+                            ui_state: self.ui_state(),
+                            requests: Vec::new(),
+                            failure: Some(
+                                FieldSessionFailure::InvalidPlanningContext,
+                            ),
+                        };
+                    }
+                };
 
                 FieldSessionUpdate {
                     requests,
@@ -243,6 +335,23 @@ impl FieldSession {
         }
     }
 
+    fn request_field_snapshot(
+        &mut self,
+        purpose: FieldOperationPurpose,
+    ) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
+        self.execution = FieldExecutionState::AwaitingFieldSnapshot {
+            operation_id,
+            purpose,
+        };
+
+        PlatformRequest::ReadFieldSnapshot {
+            session_id: self.id,
+            operation_id,
+        }
+    }
+
     pub fn handle_caret_change_reply(
         &mut self,
         reply: CaretChangeReply<'_>,
@@ -257,6 +366,7 @@ impl FieldSession {
             && let FieldExecutionState::AwaitingCaretChange {
                 expected_position,
                 planning_text,
+                purpose,
                 ..
             } = &self.execution
         {
@@ -283,7 +393,16 @@ impl FieldSession {
                     };
 
                     match verification {
-                        Ok(()) => self.execution = FieldExecutionState::Idle,
+                        Ok(()) => {
+                            if matches!(
+                                purpose,
+                                FieldOperationPurpose::EnterNormalMode
+                            ) {
+                                self.mode = Mode::Normal;
+                            }
+
+                            self.execution = FieldExecutionState::Idle
+                        }
                         Err(reason) => {
                             // TODO(VIM-40): Reconcile readback failures when safe
                             self.retire();
@@ -345,7 +464,9 @@ impl FieldSession {
     fn handle_idle_normal_key(&mut self, key: Key) -> KeyResponse {
         let platform_requests = match self.pending_command.handle_key(key) {
             VimParseResult::Complete(command) => {
-                vec![self.request_command_snapshot(command)]
+                vec![self.request_field_snapshot(
+                    FieldOperationPurpose::ExecuteCommand(command),
+                )]
             }
             VimParseResult::Pending
             | VimParseResult::Canceled
@@ -362,23 +483,6 @@ impl FieldSession {
         }
     }
 
-    fn request_command_snapshot(
-        &mut self,
-        command: VimCommand,
-    ) -> PlatformRequest {
-        let operation_id = self.allocate_operation_id();
-
-        self.execution = FieldExecutionState::AwaitingFieldSnapshot {
-            operation_id,
-            command,
-        };
-
-        PlatformRequest::ReadFieldSnapshot {
-            session_id: self.id,
-            operation_id,
-        }
-    }
-
     fn allocate_operation_id(&mut self) -> OperationId {
         let id = OperationId(self.next_operation_id);
 
@@ -392,6 +496,7 @@ impl FieldSession {
 
     fn request_caret_change(
         &mut self,
+        purpose: FieldOperationPurpose,
         position: Utf16Offset,
         planning_text: &[u16],
     ) -> PlatformRequest {
@@ -399,6 +504,7 @@ impl FieldSession {
 
         self.execution = FieldExecutionState::AwaitingCaretChange {
             operation_id,
+            purpose,
             expected_position: position,
             planning_text: planning_text.to_vec(),
         };
@@ -422,6 +528,482 @@ mod tests {
             can_set_selection: true,
             is_password: false,
             composition: CompositionState::Inactive,
+        }
+    }
+
+    mod normal_entry_flow {
+        use super::*;
+        use crate::field_snapshot::FieldSnapshot;
+
+        fn send_escape(session: &mut FieldSession) -> KeyResponse {
+            session.handle_input_key(
+                InputId(1),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            )
+        }
+
+        fn awaiting_entry_snapshot() -> FieldSession {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            let response = send_escape(&mut session);
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                }]
+            ));
+            session
+        }
+
+        fn awaiting_entry_caret(text: &[u16]) -> FieldSession {
+            let mut session = awaiting_entry_snapshot();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(text, 2, 0).unwrap()),
+            });
+            assert!(matches!(
+                update.requests.as_slice(),
+                [PlatformRequest::SetCaret {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    position: Utf16Offset(1),
+                }]
+            ));
+            session
+        }
+
+        fn assert_insert_update(
+            update: &FieldSessionUpdate,
+            failure: Option<FieldSessionFailure>,
+        ) {
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert!(update.ui_state.pending_input.is_empty());
+            assert!(update.requests.is_empty());
+            assert_eq!(update.failure, failure);
+        }
+
+        #[test]
+        fn escape_respects_field_capabilities_and_composition() {
+            let cases = [
+                ("inactive", supported_field_facts(), true),
+                (
+                    "unknown",
+                    FieldInputFacts {
+                        composition: CompositionState::Unknown,
+                        ..supported_field_facts()
+                    },
+                    true,
+                ),
+                (
+                    "active",
+                    FieldInputFacts {
+                        composition: CompositionState::Active,
+                        ..supported_field_facts()
+                    },
+                    false,
+                ),
+                (
+                    "cannot read",
+                    FieldInputFacts {
+                        can_read_text_and_selection: false,
+                        ..supported_field_facts()
+                    },
+                    false,
+                ),
+                (
+                    "cannot set selection",
+                    FieldInputFacts {
+                        can_set_selection: false,
+                        ..supported_field_facts()
+                    },
+                    false,
+                ),
+                (
+                    "password",
+                    FieldInputFacts {
+                        is_password: true,
+                        ..supported_field_facts()
+                    },
+                    false,
+                ),
+            ];
+
+            for (name, facts, eligible) in cases {
+                let mut session = FieldSession::new(FieldSessionId(1));
+
+                let response = session.handle_input_key(
+                    InputId(1),
+                    KeyInput {
+                        key: Key::Escape,
+                        modifiers: Modifiers::default(),
+                    },
+                    facts,
+                );
+
+                assert_eq!(
+                    response.update.ui_state.mode,
+                    Mode::Insert,
+                    "{name}"
+                );
+                assert!(
+                    response.update.ui_state.pending_input.is_empty(),
+                    "{name}"
+                );
+                assert_eq!(response.update.failure, None, "{name}");
+                if eligible {
+                    assert_eq!(
+                        response.decision,
+                        KeyHandlingDecision::Consume,
+                        "{name}"
+                    );
+                    assert!(
+                        matches!(
+                            response.update.requests.as_slice(),
+                            [PlatformRequest::ReadFieldSnapshot { .. }]
+                        ),
+                        "{name}"
+                    );
+                } else {
+                    assert_eq!(
+                        response.decision,
+                        KeyHandlingDecision::PassThrough,
+                        "{name}"
+                    );
+                    assert!(response.update.requests.is_empty(), "{name}");
+                    assert!(
+                        matches!(session.execution, FieldExecutionState::Idle),
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn modified_escape_passes_through_without_starting_entry() {
+            for modifiers in [
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+            ] {
+                let mut session = FieldSession::new(FieldSessionId(1));
+
+                let response = session.handle_input_key(
+                    InputId(1),
+                    KeyInput {
+                        key: Key::Escape,
+                        modifiers,
+                    },
+                    supported_field_facts(),
+                );
+
+                assert_eq!(response.decision, KeyHandlingDecision::PassThrough);
+                assert_insert_update(&response.update, None);
+                assert!(matches!(session.execution, FieldExecutionState::Idle));
+            }
+        }
+
+        #[test]
+        fn snapshot_failure_stays_insert_and_only_lost_target_retires() {
+            for (failure, expected, retired) in [
+                (
+                    FieldSnapshotFailure::AcquisitionFailed,
+                    FieldSessionFailure::SnapshotAcquisitionFailed,
+                    false,
+                ),
+                (
+                    FieldSnapshotFailure::TargetUnavailable,
+                    FieldSessionFailure::FieldTargetUnavailable,
+                    true,
+                ),
+            ] {
+                let mut session = awaiting_entry_snapshot();
+
+                let update =
+                    session.handle_snapshot_reply(FieldSnapshotReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(0),
+                        result: Err(failure),
+                    });
+
+                assert_insert_update(&update, Some(expected));
+                assert_eq!(session.is_retired(), retired);
+
+                let retry = send_escape(&mut session);
+
+                if retired {
+                    assert_eq!(
+                        retry.decision,
+                        KeyHandlingDecision::PassThrough
+                    );
+                    assert_insert_update(&retry.update, None);
+                } else {
+                    assert_eq!(retry.decision, KeyHandlingDecision::Consume);
+                    assert!(matches!(
+                        retry.update.requests.as_slice(),
+                        [PlatformRequest::ReadFieldSnapshot {
+                            operation_id: OperationId(1),
+                            ..
+                        }]
+                    ));
+                }
+            }
+        }
+
+        #[test]
+        fn selection_end_inside_grapheme_retires_without_entering_normal() {
+            let mut session = awaiting_entry_snapshot();
+            let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 1).unwrap()),
+            });
+
+            assert_insert_update(
+                &update,
+                Some(FieldSessionFailure::InvalidPlanningContext),
+            );
+            assert!(session.is_retired());
+        }
+
+        #[test]
+        fn refused_entry_can_retry_and_ignores_old_completion() {
+            let text: Vec<u16> = "abc".encode_utf16().collect();
+            let mut session = awaiting_entry_caret(&text);
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::RefusedBeforeChange,
+            });
+
+            assert_insert_update(
+                &update,
+                Some(FieldSessionFailure::CaretChangeRefused),
+            );
+            assert!(!session.is_retired());
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+            let retry = send_escape(&mut session);
+            assert!(matches!(
+                retry.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    operation_id: OperationId(2),
+                    ..
+                }]
+            ));
+
+            let stale = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            });
+
+            assert_insert_update(&stale, None);
+            assert_eq!(session.execution.operation_id(), Some(OperationId(2)));
+        }
+
+        #[test]
+        fn invalid_readback_never_enters_normal() {
+            let text: Vec<u16> = "abc".encode_utf16().collect();
+            let changed_text: Vec<u16> = "axc".encode_utf16().collect();
+            for (name, readback, expected) in [
+                (
+                    "wrong caret",
+                    Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
+                    FieldSessionFailure::CaretReadbackMismatch,
+                ),
+                (
+                    "changed text",
+                    Ok(FieldSnapshot::new(&changed_text, 1, 0).unwrap()),
+                    FieldSessionFailure::CaretReadbackMismatch,
+                ),
+                (
+                    "selection remains",
+                    Ok(FieldSnapshot::new(&text, 1, 1).unwrap()),
+                    FieldSessionFailure::CaretReadbackMismatch,
+                ),
+                (
+                    "unavailable",
+                    Err(FieldSnapshotFailure::AcquisitionFailed),
+                    FieldSessionFailure::CaretReadbackUnavailable,
+                ),
+            ] {
+                let mut session = awaiting_entry_caret(&text);
+
+                let update =
+                    session.handle_caret_change_reply(CaretChangeReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(1),
+                        outcome: CaretChangeOutcome::Finished { readback },
+                    });
+
+                assert_insert_update(&update, Some(expected));
+                assert!(session.is_retired(), "{name}");
+
+                let late_success =
+                    session.handle_caret_change_reply(CaretChangeReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(1),
+                        outcome: CaretChangeOutcome::Finished {
+                            readback: Ok(
+                                FieldSnapshot::new(&text, 1, 0).unwrap()
+                            ),
+                        },
+                    });
+
+                assert_insert_update(&late_success, None);
+            }
+        }
+
+        #[test]
+        fn unresolved_entry_and_busy_input_preserve_pending_work() {
+            let text: Vec<u16> = "abc".encode_utf16().collect();
+            for awaiting_caret in [false, true] {
+                let mut session = if awaiting_caret {
+                    awaiting_entry_caret(&text)
+                } else {
+                    awaiting_entry_snapshot()
+                };
+                let operation_id = session.execution.operation_id();
+                if awaiting_caret {
+                    let update =
+                        session.handle_caret_change_reply(CaretChangeReply {
+                            session_id: FieldSessionId(1),
+                            operation_id: OperationId(1),
+                            outcome: CaretChangeOutcome::Unresolved,
+                        });
+                    assert_insert_update(&update, None);
+                }
+
+                for key in [Key::Escape, Key::Character('x')] {
+                    let response = session.handle_input_key(
+                        InputId(2),
+                        KeyInput {
+                            key,
+                            modifiers: Modifiers::default(),
+                        },
+                        supported_field_facts(),
+                    );
+
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_insert_update(
+                        &response.update,
+                        Some(FieldSessionFailure::SessionBusy),
+                    );
+                    assert_eq!(session.execution.operation_id(), operation_id);
+                }
+
+                // The original operation can still complete after busy input.
+                if !awaiting_caret {
+                    session.handle_snapshot_reply(FieldSnapshotReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(0),
+                        result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
+                    });
+                }
+                let update =
+                    session.handle_caret_change_reply(CaretChangeReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(1),
+                        outcome: CaretChangeOutcome::Finished {
+                            readback: Ok(
+                                FieldSnapshot::new(&text, 1, 0).unwrap()
+                            ),
+                        },
+                    });
+
+                assert_eq!(update.ui_state.mode, Mode::Normal);
+                assert_eq!(update.failure, None);
+                assert!(update.requests.is_empty());
+            }
+        }
+
+        #[test]
+        fn wrong_session_and_operation_replies_cannot_advance_entry() {
+            let text: Vec<u16> = "abc".encode_utf16().collect();
+            let mut session = awaiting_entry_snapshot();
+            for (session_id, operation_id) in [
+                (FieldSessionId(99), OperationId(0)),
+                (FieldSessionId(1), OperationId(99)),
+            ] {
+                let update =
+                    session.handle_snapshot_reply(FieldSnapshotReply {
+                        session_id,
+                        operation_id,
+                        result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
+                    });
+
+                assert_insert_update(&update, None);
+                assert_eq!(
+                    session.execution.operation_id(),
+                    Some(OperationId(0))
+                );
+            }
+
+            session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
+            });
+            let duplicate = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(0),
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert_insert_update(&duplicate, None);
+
+            for (session_id, operation_id) in [
+                (FieldSessionId(99), OperationId(1)),
+                (FieldSessionId(1), OperationId(0)),
+            ] {
+                let update =
+                    session.handle_caret_change_reply(CaretChangeReply {
+                        session_id,
+                        operation_id,
+                        outcome: CaretChangeOutcome::Finished {
+                            readback: Ok(
+                                FieldSnapshot::new(&text, 1, 0).unwrap()
+                            ),
+                        },
+                    });
+
+                assert_insert_update(&update, None);
+                assert_eq!(
+                    session.execution.operation_id(),
+                    Some(OperationId(1))
+                );
+            }
+
+            let update = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: FieldSessionId(1),
+                operation_id: OperationId(1),
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                },
+            });
+
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+            assert_eq!(update.failure, None);
+            assert!(update.requests.is_empty());
         }
     }
 
@@ -503,6 +1085,66 @@ mod tests {
         }
 
         #[test]
+        fn escape_enters_normal_only_after_verified_caret_change() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut field = FakeField {
+                text: "abc".encode_utf16().collect(),
+                caret: 2,
+            };
+
+            let response = session.handle_input_key(
+                InputId(1),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(response.update.failure, None);
+            assert_eq!(response.update.ui_state.mode, Mode::Insert);
+            assert!(response.update.ui_state.pending_input.is_empty());
+            assert_eq!(session.ui_state().mode, Mode::Insert);
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                }]
+            ));
+
+            let update = field.fulfill(
+                &mut session,
+                response.update.requests.into_iter().next().unwrap(),
+            );
+
+            assert_eq!(update.failure, None);
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert!(update.ui_state.pending_input.is_empty());
+            assert_eq!(session.ui_state().mode, Mode::Insert);
+            assert_eq!(field.caret, 2);
+            assert!(matches!(
+                update.requests.as_slice(),
+                [PlatformRequest::SetCaret {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    position: Utf16Offset(1),
+                }]
+            ));
+
+            let update = field.fulfill(
+                &mut session,
+                update.requests.into_iter().next().unwrap(),
+            );
+
+            assert_eq!(field.caret, 1);
+            assert_unchanged_update(&update);
+            assert_eq!(session.ui_state().mode, Mode::Normal);
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+
+        #[test]
         fn verifies_counted_unicode_finds_in_both_directions_with_fake_adapter()
         {
             // UTF-16 offsets: emoji 0..2, e at 3, e+accent at 5..7, e at 8.
@@ -576,6 +1218,7 @@ mod tests {
             ] {
                 let mut session = normal_session();
                 begin_find(&mut session, 1);
+
                 let update =
                     session.handle_snapshot_reply(FieldSnapshotReply {
                         session_id,
@@ -583,17 +1226,20 @@ mod tests {
                         // If incorrectly accepted, this retires the session.
                         result: Err(FieldSnapshotFailure::TargetUnavailable),
                     });
+
                 assert_unchanged_update(&update);
                 assert!(!session.is_retired());
                 assert!(matches!(
                     &session.execution,
                     FieldExecutionState::AwaitingFieldSnapshot {
                         operation_id: OperationId(0),
-                        command: VimCommand::Move(VimMotion::FindCharacter {
-                            count: 1,
-                            target: 'e',
-                            ..
-                        }),
+                        purpose: FieldOperationPurpose::ExecuteCommand(
+                            VimCommand::Move(VimMotion::FindCharacter {
+                                count: 1,
+                                target: 'e',
+                                ..
+                            })
+                        ),
                     }
                 ));
             }
@@ -623,6 +1269,7 @@ mod tests {
                 assert!(
                     matches!(&session.execution, FieldExecutionState::AwaitingCaretChange {
                     operation_id: OperationId(1), expected_position: Utf16Offset(1), planning_text,
+                    purpose: FieldOperationPurpose::ExecuteCommand(_),
                 } if planning_text == &text)
                 );
             }
@@ -759,10 +1406,12 @@ mod tests {
             assert!(matches!(
                 &session.execution,
                 FieldExecutionState::AwaitingFieldSnapshot {
-                    command: VimCommand::Move(VimMotion::FindCharacter {
-                        count: 1,
-                        ..
-                    }),
+                    purpose: FieldOperationPurpose::ExecuteCommand(
+                        VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            ..
+                        })
+                    ),
                     ..
                 }
             ));
@@ -803,10 +1452,12 @@ mod tests {
                     &session.execution,
                     FieldExecutionState::AwaitingFieldSnapshot {
                         operation_id: OperationId(0),
-                        command: VimCommand::Move(VimMotion::FindCharacter {
-                            count: 1,
-                            ..
-                        }),
+                        purpose: FieldOperationPurpose::ExecuteCommand(
+                            VimCommand::Move(VimMotion::FindCharacter {
+                                count: 1,
+                                ..
+                            })
+                        ),
                     }
                 ));
             }
@@ -974,6 +1625,7 @@ mod tests {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
+                    purpose: FieldOperationPurpose::ExecuteCommand(_),
                 } if planning_text == &text
             ));
         }
@@ -1015,6 +1667,7 @@ mod tests {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
+                    purpose: FieldOperationPurpose::ExecuteCommand(_),
                 } if planning_text == &text
             ));
 
@@ -1360,6 +2013,7 @@ mod tests {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
+                    purpose: FieldOperationPurpose::ExecuteCommand(_),
                 } if planning_text == &text
             ));
         }
@@ -1404,6 +2058,7 @@ mod tests {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
+                    purpose: FieldOperationPurpose::ExecuteCommand(_),
                 } if planning_text == &text
             ));
         }
@@ -1441,11 +2096,13 @@ mod tests {
                 &session.execution,
                 FieldExecutionState::AwaitingFieldSnapshot {
                     operation_id: OperationId(0),
-                    command: VimCommand::Move(VimMotion::FindCharacter {
-                        count: 1,
-                        direction: FindDirection::Forward,
-                        target: 'e',
-                    }),
+                    purpose: FieldOperationPurpose::ExecuteCommand(
+                        VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            direction: FindDirection::Forward,
+                            target: 'e',
+                        })
+                    ),
                 }
             ));
         }
@@ -1457,10 +2114,35 @@ mod tests {
         use crate::motion::FindDirection;
 
         #[test]
+        fn eligible_escape_requests_snapshot_before_entering_normal() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+
+            let response = session.handle_input_key(
+                InputId(1),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+
+            assert_eq!(response.decision, KeyHandlingDecision::Consume);
+            assert_eq!(response.update.ui_state.mode, Mode::Insert);
+            assert!(response.update.ui_state.pending_input.is_empty());
+            assert_eq!(response.update.failure, None);
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                }]
+            ));
+        }
+
+        #[test]
         fn passes_through_insert_input_without_starting_work() {
             for key in [
                 Key::Character('f'),
-                Key::Escape,
                 Key::Character('j'),
                 Key::Character('k'),
             ] {
@@ -1520,11 +2202,13 @@ mod tests {
                 &session.execution,
                 FieldExecutionState::AwaitingFieldSnapshot {
                     operation_id: OperationId(0),
-                    command: VimCommand::Move(VimMotion::FindCharacter {
-                        count: 1,
-                        direction: FindDirection::Forward,
-                        target: 'e',
-                    }),
+                    purpose: FieldOperationPurpose::ExecuteCommand(
+                        VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            direction: FindDirection::Forward,
+                            target: 'e',
+                        })
+                    ),
                 }
             ));
 
@@ -1552,6 +2236,7 @@ mod tests {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
+                    purpose: FieldOperationPurpose::ExecuteCommand(_),
                 } if planning_text == &text
             ));
 
@@ -1637,10 +2322,12 @@ mod tests {
                 assert!(matches!(
                     &session.execution,
                     FieldExecutionState::AwaitingFieldSnapshot {
-                        command: VimCommand::Move(VimMotion::FindCharacter {
-                            count: 1,
-                            ..
-                        }),
+                        purpose: FieldOperationPurpose::ExecuteCommand(
+                            VimCommand::Move(VimMotion::FindCharacter {
+                                count: 1,
+                                ..
+                            })
+                        ),
                         ..
                     }
                 ));
@@ -1680,11 +2367,13 @@ mod tests {
             assert!(matches!(
                 &session.execution,
                 FieldExecutionState::AwaitingFieldSnapshot {
-                    command: VimCommand::Move(VimMotion::FindCharacter {
-                        count: 1,
-                        direction: FindDirection::Backward,
-                        target: 'e',
-                    }),
+                    purpose: FieldOperationPurpose::ExecuteCommand(
+                        VimCommand::Move(VimMotion::FindCharacter {
+                            count: 1,
+                            direction: FindDirection::Backward,
+                            target: 'e',
+                        })
+                    ),
                     ..
                 }
             ));
