@@ -37,6 +37,12 @@ When we're working together, I will often paste in a Linear ticket to start.
   - Revisit misconceptions later with a different example to check understanding, then finish with a short recap of any remaining weak spots. Do not require mastery of every subskill to end a ticket review.
 - Use the full `socratic-tutor` workflow when I explicitly request a structured tutoring or mastery session. A request to quiz me on a ticket alone means the lightweight review above.
 
+# Test support
+
+- Keep test-only factories, harness setup, and helpers off production implementation classes and types. For example, do not add `FieldSession.normalModeHarness()` to the production class.
+- Put this behavior in dedicated test-support modules, fixtures, or test targets. Exercise the real implementation through appropriate boundaries rather than adding test-specific behavior to its API.
+- Rust unit tests may remain in separate `#[cfg(test)]` modules alongside the implementation; this guidance concerns test behavior on production types, not the location of test files.
+
 # Naming
 
 - Prefer names that identify the domain and purpose, rather than generic names
