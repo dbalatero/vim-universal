@@ -15,11 +15,63 @@ public enum SessionError: Error {
     case apiFailure(UInt32)
     case invalidMode(UInt32)
     case invalidPendingText
+    case closedSession
+    case inputIdExhausted
+    case invalidKeyDecision(UInt32)
+}
+
+public enum FieldKey {
+    case character(Unicode.Scalar)
+    case escape
+}
+
+public struct KeyModifiers: OptionSet, Sendable {
+    public let rawValue: UInt32
+
+    public init(rawValue: UInt32) {
+        self.rawValue = rawValue
+    }
+
+    public static let shift = KeyModifiers(rawValue: VU_MODIFIER_SHIFT)
+    public static let control = KeyModifiers(rawValue: VU_MODIFIER_CONTROL)
+    public static let alt = KeyModifiers(rawValue: VU_MODIFIER_ALT)
+    public static let meta = KeyModifiers(rawValue: VU_MODIFIER_META)
+}
+
+extension FieldKey {
+    func ffiInput(modifiers: KeyModifiers = []) -> VUKeyInput {
+        switch self {
+        case .character(let character):
+            return VUKeyInput(
+                key_type: VU_KEY_CHARACTER,
+                character_code_point: character.value,
+                modifiers_held: modifiers.rawValue
+            )
+        case .escape:
+            return VUKeyInput(
+                key_type: VU_KEY_ESCAPE,
+                character_code_point: 0,
+                modifiers_held: modifiers.rawValue
+            )
+        }
+    }
+}
+
+public enum KeyHandlingDecision: Equatable {
+    case passThrough
+    case consume
+    case deferInput
+}
+
+public struct FieldKeyResponse {
+    public let decision: KeyHandlingDecision
+    public let uiState: SessionUiState
 }
 
 public final class FieldSession {
     private var handle: VUSessionHandle?
     public private(set) var uiState: SessionUiState
+    private var nextInputId: UInt64 = 1
 
     public init() throws {
         // We need to explicitly free the passed in ui_state here
@@ -53,6 +105,52 @@ public final class FieldSession {
         default:
             throw SessionError.apiFailure(status)
         }
+    }
+
+    public func submitKey(_ key: FieldKey, modifiers: KeyModifiers = []) throws
+        -> FieldKeyResponse
+    {
+        guard let handle else {
+            throw SessionError.closedSession
+        }
+
+        let (followingId, overflow) = nextInputId.addingReportingOverflow(1)
+        guard !overflow else {
+            throw SessionError.inputIdExhausted
+        }
+
+        let inputId = nextInputId
+        nextInputId = followingId
+
+        let raw = vu_session_submit_key(
+            handle, inputId, key.ffiInput(modifiers: modifiers)
+        )
+        defer { vu_owned_ui_state_free(raw.ui_state) }
+
+        // Check status and decode the response
+        guard raw.status == VU_STATUS_OK else {
+            if raw.status == VU_STATUS_INVALID_HANDLE {
+                self.handle = nil
+            }
+            throw SessionError.apiFailure(raw.status)
+        }
+
+        let decision: KeyHandlingDecision
+        switch raw.decision {
+        case VU_KEY_PASS_THROUGH:
+            decision = .passThrough
+        case VU_KEY_CONSUME:
+            decision = .consume
+        case VU_KEY_DEFER:
+            decision = .deferInput
+        default:
+            throw SessionError.invalidKeyDecision(raw.decision)
+        }
+
+        let updatedUiState = try decodeSessionUiState(raw.ui_state)
+        self.uiState = updatedUiState
+
+        return FieldKeyResponse(decision: decision, uiState: updatedUiState)
     }
 
     deinit {

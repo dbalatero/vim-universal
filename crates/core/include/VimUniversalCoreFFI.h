@@ -22,6 +22,8 @@ const char *vim_universal_hello_world(void);
 #define VU_STATUS_INVALID_HANDLE 2U
 #define VU_STATUS_HANDLE_EXHAUSTED 3U
 #define VU_STATUS_INTERNAL_ERROR 4U
+#define VU_STATUS_UNSUPPORTED_RESPONSE 5U
+#define VU_STATUS_INVALID_KEY_INPUT 6U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -155,7 +157,7 @@ VUValidationResult vu_validate_field_snapshot(VUFieldSnapshot input);
 
 /**
  * Frees the pending-text buffer owned by the ui_state returned from
- * vu_session_create. Does not release the session itself.
+ * vu_session_create or vu_session_submit_key. Does not release the session itself.
  *
  * Pass the unmodified state exactly once after copying any needed text into
  * caller-owned storage. Empty/error states with NULL text are safe to free.
@@ -164,6 +166,69 @@ VUValidationResult vu_validate_field_snapshot(VUFieldSnapshot input);
  * The buffer remains valid independently of the session until this call.
  */
 void vu_owned_ui_state_free(VUOwnedUiState state);
+
+#define VU_KEY_CHARACTER 0U
+#define VU_KEY_ESCAPE 1U
+
+#define VU_MODIFIER_SHIFT 1U
+#define VU_MODIFIER_CONTROL 2U
+#define VU_MODIFIER_ALT 4U
+#define VU_MODIFIER_META 8U
+
+typedef struct {
+  // One of the VU_KEY_* enum values
+  uint32_t key_type;
+
+  // Unicode scalar for VU_KEY_CHARACTER; zero for other key types
+  uint32_t character_code_point;
+
+  // Bitwise OR of VU_MODIFIER_* flags; zero == none held
+  uint32_t modifiers_held;
+} VUKeyInput;
+
+#define VU_KEY_PASS_THROUGH 0U
+#define VU_KEY_CONSUME 1U
+#define VU_KEY_DEFER 2U
+
+typedef struct {
+  // OK (0) vs error code
+  uint32_t status;
+
+  // What should the platform do with the key? This is ignored if we return an
+  // error code in status
+  uint32_t decision;
+
+  // Platform callers need to explicitly free ui_state with
+  // vu_owned_ui_state_free() on every result.
+  VUOwnedUiState ui_state;
+} VUKeyResponse;
+
+/**
+ * Submits one neutral key and returns its immediate decision and resulting UI.
+ * input_id is assigned by the caller and must be unique within this session,
+ * including across failed submissions. This slice does not validate uniqueness
+ * or retain/replay native events. Input is passed by value; no input is borrowed.
+ *
+ * On VU_STATUS_OK, decision is a VU_KEY_* decision constant and ui_state is an
+ * independent owned snapshot. Ignore decision and UI mode on any error. Always
+ * pass result.ui_state to vu_owned_ui_state_free, including on errors. Its status
+ * matches result.status; errors contain NULL text with length zero.
+ *
+ * VU_STATUS_INVALID_KEY_INPUT rejects unknown key types, invalid Unicode scalar
+ * values, nonzero Escape payloads, and unknown modifier bits before accessing
+ * the session. VU_STATUS_INVALID_HANDLE rejects zero, unknown, or released IDs.
+ * VU_STATUS_INTERNAL_ERROR reports lock poisoning or a caught unwinding panic;
+ * it does not guarantee that session state is unchanged. Aborting failures
+ * remain fatal. Registry access is synchronous and mutex-serialized; concurrent
+ * calls have no guaranteed order. Callers must serialize their event ordering.
+ *
+ * This slice exposes only Insert-mode sessions: valid keys pass through without
+ * platform requests. VU_STATUS_UNSUPPORTED_RESPONSE means Rust produced requests
+ * or a session failure that this ABI cannot yet encode. That check occurs after
+ * handling the key; it is not a rollback or a decision to pass the key through.
+ */
+VUKeyResponse vu_session_submit_key(VUSessionHandle handle, uint64_t input_id,
+                                    VUKeyInput input);
 
 #ifdef __cplusplus
 }

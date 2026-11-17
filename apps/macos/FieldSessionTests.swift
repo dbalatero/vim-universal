@@ -42,6 +42,20 @@ final class FieldSessionTests: XCTestCase {
         try session.close()
     }
 
+    func testInsertModePassesCharacterThrough() throws {
+        let session = try FieldSession()
+
+        let response = try session.submitKey(
+            .character("f")
+        )
+
+        XCTAssertEqual(response.decision, .passThrough)
+        XCTAssertEqual(response.uiState.mode, .insert)
+        XCTAssertEqual(response.uiState.pendingInput, "")
+        XCTAssertEqual(session.uiState.mode, .insert)
+        XCTAssertEqual(session.uiState.pendingInput, "")
+    }
+
     func testDecodesNonemptyUTF8IntoIndependentSwiftText() throws {
         // Include multibyte UTF-8 and an embedded NUL to verify byte-length
         // decoding rather than UTF-16 or NUL-terminated decoding.
@@ -61,6 +75,38 @@ final class FieldSessionTests: XCTestCase {
 
         XCTAssertEqual(state.mode, .normal)
         XCTAssertEqual(state.pendingInput, expected)
+    }
+
+    func testInsertModePassesEscapeAndModifiedKeysThrough() throws {
+        let session = try FieldSession()
+        let inputs: [(FieldKey, KeyModifiers)] = [
+            (.escape, []),
+            (.character("f"), [.shift]),
+            (.character("x"), [.control, .alt, .meta]),
+            (.escape, [.shift, .control, .alt, .meta]),
+            (.character("😀"), []),
+        ]
+
+        for (key, modifiers) in inputs {
+            let response = try session.submitKey(key, modifiers: modifiers)
+            XCTAssertEqual(response.decision, .passThrough)
+            XCTAssertEqual(response.uiState.mode, .insert)
+            XCTAssertEqual(response.uiState.pendingInput, "")
+            XCTAssertEqual(session.uiState.mode, .insert)
+            XCTAssertEqual(session.uiState.pendingInput, "")
+        }
+        try session.close()
+    }
+
+    func testSubmittingAfterCloseThrowsClosedSession() throws {
+        let session = try FieldSession()
+        try session.close()
+
+        XCTAssertThrowsError(try session.submitKey(.character("f"))) { error in
+            guard case SessionError.closedSession = error else {
+                return XCTFail("Expected closedSession, got \(error)")
+            }
+        }
     }
 
     func testRejectsInvalidUTF8() throws {
