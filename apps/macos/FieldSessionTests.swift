@@ -1,7 +1,7 @@
 import VimUniversalCoreFFI
 import XCTest
 
-@testable import FieldSession
+@testable import VimUniversalBridge
 
 final class FieldSessionTests: XCTestCase {
     func testCreateAndReleaseSession() {

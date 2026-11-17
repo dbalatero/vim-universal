@@ -1,4 +1,4 @@
-import RustMotion
+import VimUniversalBridge
 import XCTest
 
 final class RustMotionTests: XCTestCase {

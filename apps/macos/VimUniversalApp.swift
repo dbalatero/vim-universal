@@ -1,7 +1,6 @@
 import AppKit
-import RustGreeting
-import RustMotion
 import SwiftUI
+import VimUniversalBridge
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(

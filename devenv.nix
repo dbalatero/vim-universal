@@ -80,6 +80,8 @@ in
       "serve"
       "--target"
       "//apps/macos:macos_app"
+      "--target"
+      "//apps/macos:bridge_test"
       "--compile-top-level"
       "--index-flag"
       "experimental_convenience_symlinks=ignore"
