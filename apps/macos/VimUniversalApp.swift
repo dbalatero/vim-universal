@@ -1,12 +1,20 @@
 import AppKit
+import OSLog
 import SwiftUI
 import VimUniversalBridge
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let log = Logger(
+        subsystem: "com.balatero.VimUniversal", category: "focus")
+
     func applicationShouldTerminateAfterLastWindowClosed(
         _ sender: NSApplication
     ) -> Bool {
         true
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        log.notice("application start")
     }
 }
 
