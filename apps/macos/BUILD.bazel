@@ -4,6 +4,20 @@ load("//tools/style:defs.bzl", "package_style", "swift_style")
 load(":run.bzl", "macos_run")
 
 swift_library(
+    name = "rust_session_test_sources",
+    testonly = True,
+    srcs = ["RustSessionTests.swift"],
+    deps = ["//crates/core:ffi"],
+)
+
+macos_unit_test(
+    name = "rust_session_test",
+    size = "small",
+    minimum_os_version = "14.0",
+    deps = [":rust_session_test_sources"],
+)
+
+swift_library(
     name = "rust_motion",
     srcs = ["RustMotion.swift"],
     module_name = "RustMotion",
@@ -60,6 +74,7 @@ swift_style(
         "RustGreeting.swift",
         "RustMotion.swift",
         "RustMotionTests.swift",
+        "RustSessionTests.swift",
         "VimUniversalApp.swift",
     ],
     deps = [":app_sources"],

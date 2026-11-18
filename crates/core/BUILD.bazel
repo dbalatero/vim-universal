@@ -18,6 +18,7 @@ rust_library(
     name = "core",
     srcs = [
         "src/ffi.rs",
+        "src/ffi/session_registry.rs",
         "src/field_session.rs",
         "src/field_session_protocol.rs",
         "src/field_snapshot.rs",
