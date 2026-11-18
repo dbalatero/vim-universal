@@ -23,7 +23,7 @@ environment prepares the language servers' standard project files automatically:
   targets. Its flycheck helper supplies Bazel/rustc and Clippy diagnostics
   on save. rust-analyzer discovers this file without editor-specific settings.
 - **Swift:** devenv writes `.bsp/sourcekit.json`, pointing SourceKit-LSP at the
-  pinned `sourcekit-bazel-bsp` adapter and the macOS application target. The
+  pinned `sourcekit-bazel-bsp` adapter and the macOS application and bridge-test targets. The
   adapter discovers Swift compiler arguments and the C module from Bazel.
 
 Use your editor's usual rust-analyzer and SourceKit-LSP support (for example,
@@ -132,3 +132,15 @@ The run target opens the built app through macOS Launch Services, bringing its
 window forward. Each run launches a fresh instance and waits until it quits;
 closing the last sample window quits the app. The application bundle target is
 `//apps/macos:macos_app`, also used by the Swift language server.
+
+### Swift build organization
+
+The `VimUniversalBridge` module (`//apps/macos:bridge`) contains the Swift
+wrappers around the Rust C ABI. Add wrapper files to `BRIDGE_SOURCES` and tests
+to `BRIDGE_TEST_SOURCES` in `apps/macos/BUILD.bazel`; these lists also feed the
+style checks. Files share a module rather than requiring a library per file.
+The app depends on the bridge, and SourceKit covers both the app and its tests.
+
+Run all bridge tests with `bazel test //apps/macos:bridge_test`. After changing
+the generated SourceKit configuration, reload the dev environment and restart
+SourceKit-LSP so it reconnects with the new targets.
