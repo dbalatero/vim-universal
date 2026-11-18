@@ -140,6 +140,35 @@ impl VUValidationResult {
 mod tests {
     use super::*;
 
+    #[test]
+    fn owned_ui_state_preserves_nonempty_utf8_until_freed() {
+        use crate::field_session_protocol::{Mode, UiState};
+
+        for pending in ["3f", "3fé😀\0x"] {
+            let raw = VUOwnedUiState::from_ui_state(UiState {
+                mode: Mode::Normal,
+                pending_input: pending.to_owned(),
+            });
+            assert_eq!(raw.status, VU_STATUS_OK);
+            assert_eq!(raw.mode, VU_MODE_NORMAL);
+            assert!(!raw.pending_text.is_null());
+            assert_eq!(raw.pending_text_len, pending.len());
+
+            // SAFETY: conversion transferred a live allocation of this length.
+            let copied = unsafe {
+                std::slice::from_raw_parts(
+                    raw.pending_text,
+                    raw.pending_text_len,
+                )
+                .to_vec()
+            };
+            // SAFETY: same private conversion used by creation; original
+            // pointer and length, freed exactly once with no remaining borrow.
+            unsafe { vu_owned_ui_state_free(raw) };
+            assert_eq!(copied, pending.as_bytes());
+        }
+    }
+
     mod hello_world {
         use super::vim_universal_hello_world;
         use std::ffi::CStr;
@@ -273,12 +302,14 @@ mod tests {
 /// Opaque registry ID. Zero is invalid; released IDs are never reused.
 type VUSessionHandle = u64;
 
-/// C-owned value containing a status and a nonzero handle only on success.
-/// Contains no borrowed pointers or buffers requiring separate deallocation.
+/// C-compatible creation result with a nonzero handle only on success.
+/// The caller releases the session and frees `ui_state` separately. The nested
+/// UI status matches `status`; copying the result does not duplicate ownership.
 #[repr(C)]
 pub struct VUSessionCreateResult {
     status: u32,
     handle: VUSessionHandle,
+    ui_state: VUOwnedUiState,
 }
 
 /// Creates a Rust-owned session in Insert mode with empty pending input.
@@ -289,6 +320,11 @@ pub struct VUSessionCreateResult {
 /// or `VU_STATUS_INTERNAL_ERROR` for lock poisoning or a caught unwinding panic.
 /// Released IDs do not become available for reuse.
 ///
+/// The returned `ui_state` owns an independent initial snapshot. Pass it to
+/// `vu_owned_ui_state_free` on success or failure. Freeing the snapshot does not
+/// release the session, and releasing the session does not free the snapshot.
+/// On failure, UI mode is ignored and pending text is null with length zero.
+///
 /// Registry access is synchronous and mutex-serialized, with no ordering
 /// guarantee between concurrent callers. This does not acquire a native field.
 /// Unwinding panics are caught before crossing C; aborting failures remain fatal.
@@ -298,16 +334,22 @@ pub extern "C" fn vu_session_create() -> VUSessionCreateResult {
     let result = std::panic::catch_unwind(|| {
         session_registry()
             .create()
+            .map(|created| VUSessionCreateResult {
+                status: VU_STATUS_OK,
+                handle: created.handle,
+                ui_state: VUOwnedUiState::from_ui_state(created.ui_state),
+            })
             .map_err(session_registry_error_status)
     })
     .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
 
     match result {
-        Ok(handle) => VUSessionCreateResult {
-            status: VU_STATUS_OK,
-            handle,
+        Ok(created) => created,
+        Err(status) => VUSessionCreateResult {
+            status,
+            handle: 0,
+            ui_state: VUOwnedUiState::for_error(status),
         },
-        Err(status) => VUSessionCreateResult { status, handle: 0 },
     }
 }
 
@@ -324,6 +366,8 @@ pub extern "C" fn vu_session_create() -> VUSessionCreateResult {
 /// Callers must synchronize their own handle storage. Release cannot cancel
 /// dispatched host work: adapters retain their targets/resources until safe
 /// cleanup. Unwinding panics are caught before crossing C; aborts remain fatal.
+/// Previously returned UI snapshots remain valid and require separate cleanup
+/// with `vu_owned_ui_state_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vu_session_release(handle: VUSessionHandle) -> u32 {
     let result = std::panic::catch_unwind(|| {
@@ -336,5 +380,89 @@ pub extern "C" fn vu_session_release(handle: VUSessionHandle) -> u32 {
     match result {
         Ok(()) => VU_STATUS_OK,
         Err(status) => status,
+    }
+}
+
+const VU_MODE_INSERT: u32 = 0;
+const VU_MODE_NORMAL: u32 = 1;
+
+/// Owned UI snapshot independent of the session's lifetime and later changes.
+/// On success, mode is a `VU_MODE_*` tag and text is UTF-8 without a NUL
+/// terminator; length counts bytes. Empty text uses null and length zero.
+/// On failure, mode is ignored and text is null with length zero.
+/// The caller must use `vu_owned_ui_state_free` for cleanup. Copying this value
+/// does not duplicate ownership of its buffer.
+#[repr(C)]
+pub struct VUOwnedUiState {
+    status: u32,
+    mode: u32,
+    pending_text: *const u8,
+    pending_text_len: usize,
+}
+
+impl VUOwnedUiState {
+    fn for_error(status: u32) -> Self {
+        Self {
+            status,
+            mode: 0,
+            pending_text: std::ptr::null(),
+            pending_text_len: 0,
+        }
+    }
+
+    fn from_ui_state(ui: crate::field_session_protocol::UiState) -> Self {
+        use crate::field_session_protocol::Mode;
+
+        let mode = match ui.mode {
+            Mode::Insert => VU_MODE_INSERT,
+            Mode::Normal => VU_MODE_NORMAL,
+        };
+
+        let bytes = ui.pending_input.into_bytes().into_boxed_slice();
+        let pending_text_len = bytes.len();
+
+        let pending_text = if bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            // This gives us a pointer without freeing the allocation when this
+            // function returns.
+            //
+            // This allows the platform to free this pointer when it's done.
+            Box::into_raw(bytes) as *const u8
+        };
+
+        Self {
+            status: VU_STATUS_OK,
+            mode,
+            pending_text,
+            pending_text_len,
+        }
+    }
+}
+
+/// Releases the pending-text allocation in `vu_session_create`'s `ui_state`.
+/// Empty/error results are safe to free. Does not release the session itself.
+///
+/// # Safety
+///
+/// `state` must be the unmodified `ui_state` returned by `vu_session_create`.
+/// Return allocation ownership exactly once, even if the struct was copied.
+/// Its allocation must not have been freed already, including by another copy
+/// or a foreign allocator. No references to its text may be used after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_owned_ui_state_free(state: VUOwnedUiState) {
+    if state.pending_text.is_null() {
+        return;
+    }
+
+    let slice = std::ptr::slice_from_raw_parts_mut(
+        state.pending_text as *mut u8,
+        state.pending_text_len,
+    );
+
+    // SAFETY: the caller supplies the original pointer + length from
+    // Box::into_raw, with ownership returned exactly once.
+    unsafe {
+        drop(Box::from_raw(slice));
     }
 }

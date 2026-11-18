@@ -4,8 +4,9 @@ use std::{
 };
 
 use crate::{
-    ffi::VUSessionHandle, field_session::FieldSession,
-    field_session_protocol::FieldSessionId,
+    ffi::VUSessionHandle,
+    field_session::FieldSession,
+    field_session_protocol::{FieldSessionId, UiState},
 };
 
 static SESSION_REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
@@ -29,6 +30,11 @@ pub(super) enum SessionRegistryError {
     LockPoisoned,
 }
 
+pub(super) struct CreatedSession {
+    pub(super) handle: VUSessionHandle,
+    pub(super) ui_state: UiState,
+}
+
 impl SessionRegistry {
     fn new() -> Self {
         let state = SessionRegistryState {
@@ -43,7 +49,7 @@ impl SessionRegistry {
 
     pub(super) fn create(
         &self,
-    ) -> Result<VUSessionHandle, SessionRegistryError> {
+    ) -> Result<CreatedSession, SessionRegistryError> {
         let mut state = self
             .state
             .lock()
@@ -56,9 +62,13 @@ impl SessionRegistry {
             .ok_or(SessionRegistryError::HandleExhausted)?;
 
         let session = FieldSession::new(FieldSessionId(id));
+        let ui_state = session.ui_state();
         state.sessions.insert(id, session);
 
-        Ok(id)
+        Ok(CreatedSession {
+            handle: id,
+            ui_state,
+        })
     }
 
     pub(super) fn release(
@@ -89,30 +99,41 @@ mod tests {
         let first = registry.create().ok().expect("create first session");
         let second = registry.create().ok().expect("create second session");
 
-        assert_ne!(first, 0);
-        assert_ne!(second, 0);
-        assert_ne!(first, second);
+        assert_ne!(first.handle, 0);
+        assert_ne!(second.handle, 0);
+        assert_ne!(first.handle, second.handle);
 
         let state = registry.state.lock().unwrap();
-        for handle in [first, second] {
-            let ui = state.sessions.get(&handle).unwrap().ui_state();
-            assert_eq!(ui.mode, Mode::Insert);
-            assert!(ui.pending_input.is_empty());
+        for created in [first, second] {
+            assert_eq!(created.ui_state.mode, Mode::Insert);
+            assert!(created.ui_state.pending_input.is_empty());
+            let stored_ui =
+                state.sessions.get(&created.handle).unwrap().ui_state();
+            assert_eq!(created.ui_state, stored_ui);
         }
     }
 
     #[test]
     fn releasing_one_session_preserves_another_and_does_not_reuse_handle() {
         let registry = SessionRegistry::new();
-        let first = registry.create().ok().expect("create first session");
-        let second = registry.create().ok().expect("create second session");
+        let first =
+            registry.create().ok().expect("create first session").handle;
+        let second = registry
+            .create()
+            .ok()
+            .expect("create second session")
+            .handle;
 
         assert!(registry.release(first).is_ok());
         assert!(matches!(
             registry.release(first),
             Err(SessionRegistryError::InvalidHandle)
         ));
-        let third = registry.create().ok().expect("create replacement session");
+        let third = registry
+            .create()
+            .ok()
+            .expect("create replacement session")
+            .handle;
         assert_ne!(third, first);
         assert_ne!(third, second);
         assert!(registry.release(second).is_ok());
@@ -123,7 +144,7 @@ mod tests {
     #[test]
     fn rejects_zero_and_unknown_handles_without_removing_live_sessions() {
         let registry = SessionRegistry::new();
-        let live = registry.create().ok().expect("create session");
+        let live = registry.create().ok().expect("create session").handle;
 
         for handle in [0, u64::MAX] {
             assert!(matches!(
@@ -138,7 +159,11 @@ mod tests {
     fn exhaustion_does_not_wrap_or_remove_existing_sessions() {
         let registry = SessionRegistry::new();
         registry.state.lock().unwrap().next_handle = u64::MAX - 1;
-        let last = registry.create().ok().expect("create final usable handle");
+        let last = registry
+            .create()
+            .ok()
+            .expect("create final usable handle")
+            .handle;
         assert_eq!(last, u64::MAX - 1);
 
         // Repeated failures must not advance or wrap the counter.
@@ -163,7 +188,7 @@ mod tests {
     #[test]
     fn poisoned_registry_rejects_creation_and_release() {
         let registry = SessionRegistry::new();
-        let live = registry.create().ok().expect("create session");
+        let live = registry.create().ok().expect("create session").handle;
 
         let panic = std::panic::catch_unwind(|| {
             let _guard = registry.state.lock().unwrap();
