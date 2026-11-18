@@ -6,8 +6,10 @@ use std::ffi::c_char;
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
     field_session_protocol::{
-        CompositionState, FieldInputFacts, InputId, KeyHandlingDecision,
-        KeyResponse,
+        CaretChangeOutcome, CaretChangeReply, CompositionState,
+        FieldInputFacts, FieldSessionFailure, FieldSessionId,
+        FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply, InputId,
+        KeyHandlingDecision, KeyResponse, OperationId, PlatformRequest,
     },
     field_snapshot::FieldSnapshot,
 };
@@ -47,30 +49,9 @@ pub extern "C" fn vim_universal_hello_world() -> *const c_char {
 pub unsafe extern "C" fn vu_validate_field_snapshot(
     input: VUFieldSnapshot,
 ) -> VUValidationResult {
-    let missing_text_pointer = input.text.is_null() && input.text_len != 0;
-
-    // Rust slices cannot occupy more than isize::MAX bytes, so we calculate that
-    // based off the size of UTF-16 units (u16)
-    let text_too_large = input.text_len > MAX_UTF16_UNITS;
-
-    if missing_text_pointer || text_too_large {
-        return VUValidationResult::invalid_snapshot();
-    }
-
-    let text: &[u16] = if input.text_len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller guarantees align, initialized storage for text_len
-        // units in one allocation, valid and unchanged during this call.
-        // We checked null and size limits above.
-        unsafe { std::slice::from_raw_parts(input.text, input.text_len) }
-    };
-
-    match FieldSnapshot::new(
-        text,
-        input.selection.start,
-        input.selection.length,
-    ) {
+    // SAFETY: the FFI caller guarantees the text buffer stays readable and
+    // unchanged for the duration of the borrow.
+    match unsafe { input.decode() } {
         Ok(_) => VUValidationResult {
             status: VU_STATUS_OK,
             selection: input.selection,
@@ -84,8 +65,10 @@ const VU_STATUS_INVALID_SNAPSHOT: u32 = 1;
 const VU_STATUS_INVALID_HANDLE: u32 = 2;
 const VU_STATUS_HANDLE_EXHAUSTED: u32 = 3;
 const VU_STATUS_INTERNAL_ERROR: u32 = 4;
-const VU_STATUS_UNSUPPORTED_RESPONSE: u32 = 5;
 const VU_STATUS_INVALID_KEY_INPUT: u32 = 6;
+const VU_STATUS_INVALID_FIELD_INPUT_FACTS: u32 = 7;
+const VU_STATUS_INVALID_SNAPSHOT_REPLY: u32 = 8;
+const VU_STATUS_INVALID_CARET_CHANGE_REPLY: u32 = 9;
 
 fn session_registry_error_status(error: SessionRegistryError) -> u32 {
     match error {
@@ -117,6 +100,151 @@ pub struct VUFieldSnapshot {
 
     // Current selection within text, measured from its beginning.
     selection: VUSelection,
+}
+
+impl VUFieldSnapshot {
+    /// Validates the selection and borrows the caller's UTF-16 text.
+    ///
+    /// # Safety
+    ///
+    /// For a non-null pointer and a nonzero length within the slice size
+    /// limit, the pointer must be aligned and readable for `text_len`
+    /// initialized UTF-16 units in one allocation. Keep that storage alive
+    /// and unchanged for the lifetime of the returned snapshot.
+    unsafe fn decode(&self) -> Result<FieldSnapshot<'_>, u32> {
+        let missing_text_pointer = self.text.is_null() && self.text_len != 0;
+
+        // Rust slices cannot occupy more than isize::MAX bytes, so we calculate that
+        // based off the size of UTF-16 units (u16)
+        let text_too_large = self.text_len > MAX_UTF16_UNITS;
+
+        if missing_text_pointer || text_too_large {
+            return Err(VU_STATUS_INVALID_SNAPSHOT);
+        }
+
+        let text: &[u16] = if self.text_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Null and size checks passed. The caller guarantees
+            // alignment, initialization, and validity for the returned borrow.
+            unsafe { std::slice::from_raw_parts(self.text, self.text_len) }
+        };
+
+        FieldSnapshot::new(text, self.selection.start, self.selection.length)
+            .map_err(|_| VU_STATUS_INVALID_SNAPSHOT)
+    }
+}
+
+const VU_SNAPSHOT_OUTCOME_AVAILABLE: u32 = 0;
+const VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED: u32 = 1;
+const VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE: u32 = 2;
+
+#[repr(C)]
+pub struct VUFieldSnapshotReply {
+    session_id: u64,
+    operation_id: u64,
+    outcome: u32,
+    snapshot: VUFieldSnapshot,
+}
+
+impl VUFieldSnapshotReply {
+    /// Preserves the request IDs and the adapter's reported outcome.
+    /// An unknown outcome returns `VU_STATUS_INVALID_SNAPSHOT_REPLY`.
+    ///
+    /// # Safety
+    ///
+    /// Only `AVAILABLE` reads the snapshot. Its buffer must satisfy
+    /// [`VUFieldSnapshot::decode`]'s contract until the returned reply is
+    /// consumed and the session finishes using the borrowed text.
+    unsafe fn decode(&self) -> Result<FieldSnapshotReply<'_>, u32> {
+        match self.outcome {
+            VU_SNAPSHOT_OUTCOME_AVAILABLE => {
+                // SAFETY: The reply caller guarantees the snapshot borrow above.
+                let snapshot = unsafe { self.snapshot.decode() };
+                match snapshot {
+                    Ok(snapshot) => Ok(FieldSnapshotReply {
+                        session_id: FieldSessionId(self.session_id),
+                        operation_id: OperationId(self.operation_id),
+                        result: Ok(snapshot),
+                    }),
+                    Err(error_code) => Err(error_code),
+                }
+            }
+            VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED => Ok(FieldSnapshotReply {
+                session_id: FieldSessionId(self.session_id),
+                operation_id: OperationId(self.operation_id),
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            }),
+            VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE => Ok(FieldSnapshotReply {
+                session_id: FieldSessionId(self.session_id),
+                operation_id: OperationId(self.operation_id),
+                result: Err(FieldSnapshotFailure::TargetUnavailable),
+            }),
+            _ => Err(VU_STATUS_INVALID_SNAPSHOT_REPLY),
+        }
+    }
+}
+
+const VU_CARET_CHANGE_OUTCOME_FINISHED: u32 = 0;
+const VU_CARET_CHANGE_OUTCOME_UNRESOLVED: u32 = 1;
+const VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE: u32 = 2;
+
+#[repr(C)]
+pub struct VUCaretChangeReply {
+    session_id: u64,
+    operation_id: u64,
+    outcome: u32,
+
+    /// Read this field only for VU_CARET_CHANGE_OUTCOME_FINISHED. One of VU_SNAPSHOT_OUTCOME_*
+    readback_outcome: u32,
+
+    /// Read only for VU_CARET_CHANGE_OUTCOME_FINISHED with an AVAILABLE
+    /// `readback_outcome`
+    readback: VUFieldSnapshot,
+}
+
+impl VUCaretChangeReply {
+    /// # Safety
+    /// For FINISHED with AVAILABLE readback, the caller must uphold
+    /// `VUFieldSnapshot::decode`'s buffer contract for the lifetime of the
+    /// returned reply.
+    unsafe fn decode(&self) -> Result<CaretChangeReply<'_>, u32> {
+        match self.outcome {
+            VU_CARET_CHANGE_OUTCOME_UNRESOLVED => Ok(CaretChangeReply {
+                session_id: FieldSessionId(self.session_id),
+                operation_id: OperationId(self.operation_id),
+                outcome: CaretChangeOutcome::Unresolved,
+            }),
+            VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE => {
+                Ok(CaretChangeReply {
+                    session_id: FieldSessionId(self.session_id),
+                    operation_id: OperationId(self.operation_id),
+                    outcome: CaretChangeOutcome::RefusedBeforeChange,
+                })
+            }
+            VU_CARET_CHANGE_OUTCOME_FINISHED => {
+                let readback = match self.readback_outcome {
+                    VU_SNAPSHOT_OUTCOME_AVAILABLE => {
+                        Ok(unsafe { self.readback.decode()? })
+                    }
+                    VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED => {
+                        Err(FieldSnapshotFailure::AcquisitionFailed)
+                    }
+                    VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE => {
+                        Err(FieldSnapshotFailure::TargetUnavailable)
+                    }
+                    _ => return Err(VU_STATUS_INVALID_SNAPSHOT_REPLY),
+                };
+
+                Ok(CaretChangeReply {
+                    session_id: FieldSessionId(self.session_id),
+                    operation_id: OperationId(self.operation_id),
+                    outcome: CaretChangeOutcome::Finished { readback },
+                })
+            }
+            _ => Err(VU_STATUS_INVALID_CARET_CHANGE_REPLY),
+        }
+    }
 }
 
 #[repr(C)]
@@ -284,13 +412,13 @@ impl VUOwnedUiState {
 }
 
 /// Releases the pending-text allocation in the `ui_state` returned by
-/// `vu_session_create` or `vu_session_submit_key`.
+/// `vu_session_create`. For key responses, free the entire update.
 /// Empty/error results are safe to free. Does not release the session itself.
 ///
 /// # Safety
 ///
-/// `state` must be the unmodified `ui_state` returned by `vu_session_create`
-/// or `vu_session_submit_key`.
+/// `state` must be an original Rust-owned UI state. For nested states,
+/// only the enclosing update destructor may transfer ownership here.
 /// Return allocation ownership exactly once, even if the struct was copied.
 /// Its allocation must not have been freed already, including by another copy
 /// or a foreign allocator. No references to its text may be used after this call.
@@ -325,6 +453,49 @@ pub struct VUKeyInput {
     key_type: u32,
     character_code_point: u32,
     modifiers_held: u32,
+}
+
+#[repr(C)]
+pub struct VUFieldInputFacts {
+    pub can_read_text_and_selection: u32,
+    pub can_set_selection: u32,
+    pub is_password: u32,
+    pub composition: u32,
+}
+
+fn decode_abi_bool(value: u32) -> Result<bool, ()> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(()),
+    }
+}
+
+const VU_COMPOSITION_INACTIVE: u32 = 0;
+const VU_COMPOSITION_ACTIVE: u32 = 1;
+const VU_COMPOSITION_UNKNOWN: u32 = 2;
+
+impl VUFieldInputFacts {
+    fn decode(self) -> Result<FieldInputFacts, u32> {
+        let facts = FieldInputFacts {
+            can_read_text_and_selection: decode_abi_bool(
+                self.can_read_text_and_selection,
+            )
+            .map_err(|_| VU_STATUS_INVALID_FIELD_INPUT_FACTS)?,
+            can_set_selection: decode_abi_bool(self.can_set_selection)
+                .map_err(|_| VU_STATUS_INVALID_FIELD_INPUT_FACTS)?,
+            is_password: decode_abi_bool(self.is_password)
+                .map_err(|_| VU_STATUS_INVALID_FIELD_INPUT_FACTS)?,
+            composition: match self.composition {
+                VU_COMPOSITION_INACTIVE => CompositionState::Inactive,
+                VU_COMPOSITION_ACTIVE => CompositionState::Active,
+                VU_COMPOSITION_UNKNOWN => CompositionState::Unknown,
+                _ => return Err(VU_STATUS_INVALID_FIELD_INPUT_FACTS),
+            },
+        };
+
+        Ok(facts)
+    }
 }
 
 enum KeyInputDecodeError {
@@ -386,15 +557,13 @@ const VU_KEY_PASS_THROUGH: u32 = 0;
 const VU_KEY_CONSUME: u32 = 1;
 const VU_KEY_DEFER: u32 = 2;
 
-/// Immediate key decision and independent owned UI snapshot.
-/// On error, ignore the decision and UI mode. Always free `ui_state`, including
-/// on failure; its status matches the enclosing status. Copying this struct
-/// does not duplicate ownership of the UI buffer.
+/// Immediate key decision and owned session update. Free the entire update
+/// once with `vu_owned_session_update_free`, including on ABI errors.
 #[repr(C)]
 pub struct VUKeyResponse {
     status: u32,
     decision: u32,
-    ui_state: VUOwnedUiState,
+    update: VUOwnedSessionUpdate,
 }
 
 impl VUKeyResponse {
@@ -402,17 +571,16 @@ impl VUKeyResponse {
         Self {
             status,
             decision: VU_KEY_PASS_THROUGH,
-            ui_state: VUOwnedUiState::for_error(status),
+            update: VUOwnedSessionUpdate {
+                ui_state: VUOwnedUiState::for_error(status),
+                requests: std::ptr::null(),
+                requests_len: 0,
+                failure: VU_SESSION_FAILURE_NONE,
+            },
         }
     }
 
     fn from_key_response(response: KeyResponse) -> Result<Self, u32> {
-        if !response.update.requests.is_empty()
-            || response.update.failure.is_some()
-        {
-            return Err(VU_STATUS_UNSUPPORTED_RESPONSE);
-        }
-
         let decision = match response.decision {
             KeyHandlingDecision::PassThrough => VU_KEY_PASS_THROUGH,
             KeyHandlingDecision::Consume => VU_KEY_CONSUME,
@@ -422,53 +590,123 @@ impl VUKeyResponse {
         Ok(Self {
             status: VU_STATUS_OK,
             decision,
-            ui_state: VUOwnedUiState::from_ui_state(response.update.ui_state),
+            update: VUOwnedSessionUpdate::from_update(response.update),
         })
     }
 }
 
-/// Submits a neutral key to the session and returns its decision and UI state.
+#[repr(C)]
+pub struct VUSessionUpdateResult {
+    status: u32,
+    update: VUOwnedSessionUpdate,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_session_reply_to_snapshot(
+    handle: VUSessionHandle,
+    reply: VUFieldSnapshotReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: For AVAILABLE, the caller keeps the UTF-16 buffer readable
+        // and unchanged until this call returns
+        let reply = unsafe { reply.decode()? };
+
+        let update = session_registry()
+            .with_session(handle, |session| {
+                session.handle_snapshot_reply(reply)
+            })
+            .map_err(session_registry_error_status)?;
+
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
+/// Reports the outcome of a requested caret change. Release the returned
+/// update with `vu_owned_session_update_free` on both success and error.
+///
+/// # Safety
+///
+/// Only `FINISHED` with an `AVAILABLE` readback borrows text. For a non-null
+/// pointer and a nonzero length within the slice size limit, the caller must
+/// provide aligned storage for `readback.text_len` initialized UTF-16 code
+/// units in one allocation. Keep it readable and unchanged until this call
+/// returns. All other outcomes skip the text buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_session_reply_to_caret_change(
+    handle: VUSessionHandle,
+    reply: VUCaretChangeReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: The caller guarantees the readback buffer remains valid
+        // while the session handles this decoded reply below.
+        let reply = unsafe { reply.decode()? };
+
+        let update = session_registry()
+            .with_session(handle, |session| {
+                session.handle_caret_change_reply(reply)
+            })
+            .map_err(session_registry_error_status)?;
+
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
+/// Submits a neutral key to the session and returns its decision and owned session update.
 ///
 /// The caller assigns an input ID unique within the session, including failed
 /// submissions. This slice does not validate uniqueness or retain native events.
-/// Input is passed by value. Free the returned `ui_state` on success or failure
-/// with `vu_owned_ui_state_free`; ignore decision and UI mode on non-OK status.
+/// Free the returned update with `vu_owned_session_update_free` on every result.
+/// Ignore the decision and mode on non-OK status.
 ///
 /// Malformed keys return `VU_STATUS_INVALID_KEY_INPUT` before registry access.
+/// Malformed field facts return `VU_STATUS_INVALID_FIELD_INPUT_FACTS`.
 /// Zero, unknown, or released handles return `VU_STATUS_INVALID_HANDLE`.
 /// Lock poisoning or a caught unwinding panic returns `VU_STATUS_INTERNAL_ERROR`,
 /// which does not guarantee unchanged session state. Aborting failures are fatal.
 /// Registry access is mutex-serialized; callers must serialize event ordering
 /// because concurrent calls have no guaranteed order.
 ///
-/// Currently exposed sessions stay in Insert mode and pass valid keys through
-/// without requests. Requests or session failures yield
-/// `VU_STATUS_UNSUPPORTED_RESPONSE` after key handling; this does not roll back
-/// the operation or authorize passing the key through.
+/// On success the update carries UI state, ordered requests, and any session failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn vu_session_submit_key(
     handle: VUSessionHandle,
     input_id: u64,
     input: VUKeyInput,
+    facts: VUFieldInputFacts,
 ) -> VUKeyResponse {
     let result = std::panic::catch_unwind(|| {
         let decoded =
             input.decode().map_err(|_| VU_STATUS_INVALID_KEY_INPUT)?;
 
+        let facts = facts.decode()?;
+
         let response = session_registry()
             .with_session(handle, |session| {
-                session.handle_input_key(
-                    InputId(input_id),
-                    decoded,
-                    // TODO: this placeholder will remain until we transport the
-                    // correct facts through the ABI
-                    FieldInputFacts {
-                        can_read_text_and_selection: false,
-                        can_set_selection: false,
-                        is_password: false,
-                        composition: CompositionState::Unknown,
-                    },
-                )
+                session.handle_input_key(InputId(input_id), decoded, facts)
             })
             .map_err(session_registry_error_status)?;
 
@@ -482,20 +720,260 @@ pub extern "C" fn vu_session_submit_key(
     }
 }
 
+const VU_SESSION_FAILURE_NONE: u32 = 0;
+const VU_SESSION_FAILURE_CARET_CHANGE_REFUSED: u32 = 1;
+const VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED: u32 = 2;
+const VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE: u32 = 3;
+const VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT: u32 = 4;
+const VU_SESSION_FAILURE_CARET_READBACK_MISMATCH: u32 = 5;
+const VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE: u32 = 6;
+const VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT: u32 = 7;
+const VU_SESSION_FAILURE_SESSION_BUSY: u32 = 8;
+
+impl FieldSessionFailure {
+    fn ffi_code(self) -> u32 {
+        match self {
+            Self::CaretChangeRefused => VU_SESSION_FAILURE_CARET_CHANGE_REFUSED,
+            Self::SnapshotAcquisitionFailed => {
+                VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED
+            }
+            Self::FieldTargetUnavailable => {
+                VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE
+            }
+            Self::InvalidPlanningContext => {
+                VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT
+            }
+            Self::CaretReadbackMismatch => {
+                VU_SESSION_FAILURE_CARET_READBACK_MISMATCH
+            }
+            Self::CaretReadbackUnavailable => {
+                VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE
+            }
+            Self::UnsupportedModifiedInput => {
+                VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT
+            }
+            Self::SessionBusy => VU_SESSION_FAILURE_SESSION_BUSY,
+        }
+    }
+}
+
+const VU_REQUEST_READ_FIELD_SNAPSHOT: u32 = 0;
+const VU_REQUEST_SET_CARET: u32 = 1;
+
+#[repr(C)]
+pub struct VUPlatformRequest {
+    pub request_type: u32,
+    pub session_id: u64,
+    pub operation_id: u64,
+    pub caret_position: u64,
+}
+
+impl VUPlatformRequest {
+    fn from_request(request: PlatformRequest) -> Self {
+        match request {
+            PlatformRequest::ReadFieldSnapshot {
+                session_id,
+                operation_id,
+            } => VUPlatformRequest {
+                request_type: VU_REQUEST_READ_FIELD_SNAPSHOT,
+                session_id: session_id.0,
+                operation_id: operation_id.0,
+                caret_position: 0,
+            },
+            PlatformRequest::SetCaret {
+                session_id,
+                operation_id,
+                position,
+            } => VUPlatformRequest {
+                request_type: VU_REQUEST_SET_CARET,
+                session_id: session_id.0,
+                operation_id: operation_id.0,
+                caret_position: position.0,
+            },
+        }
+    }
+}
+
+#[repr(C)]
+pub struct VUOwnedSessionUpdate {
+    pub ui_state: VUOwnedUiState,
+    pub requests: *const VUPlatformRequest,
+    pub requests_len: usize,
+    pub failure: u32,
+}
+
+impl VUOwnedSessionUpdate {
+    fn for_error(status: u32) -> Self {
+        Self {
+            ui_state: VUOwnedUiState::for_error(status),
+            requests: std::ptr::null(),
+            requests_len: 0,
+            failure: VU_SESSION_FAILURE_NONE,
+        }
+    }
+
+    fn from_update(update: FieldSessionUpdate) -> Self {
+        // A boxed slice has exactly its length, no separate capacity to
+        // preserve across C.
+        let requests = update
+            .requests
+            .into_iter()
+            .map(VUPlatformRequest::from_request)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        let requests_len = requests.len();
+        let requests = if requests.is_empty() {
+            std::ptr::null()
+        } else {
+            Box::into_raw(requests) as *const VUPlatformRequest
+        };
+
+        Self {
+            ui_state: VUOwnedUiState::from_ui_state(update.ui_state),
+            requests,
+            requests_len,
+            failure: update
+                .failure
+                .map_or(VU_SESSION_FAILURE_NONE, FieldSessionFailure::ffi_code),
+        }
+    }
+}
+
+/// Releases the UI text and platform request array owned by a session update.
+/// Copy any data you need to keep before calling this function.
+///
+/// # Safety
+///
+/// Pass a Rust-returned update exactly once, with its original pointers and
+/// lengths. Copies of the struct share the same allocations. Finish all reads
+/// before freeing the update, and never free its nested UI state separately.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_owned_session_update_free(
+    update: VUOwnedSessionUpdate,
+) {
+    // SAFETY: The caller transfers the original, still-owned UI state.
+    unsafe { vu_owned_ui_state_free(update.ui_state) };
+
+    if !update.requests.is_null() {
+        let requests = std::ptr::slice_from_raw_parts_mut(
+            update.requests as *mut VUPlatformRequest,
+            update.requests_len,
+        );
+
+        // SAFETY: from_update transferred a boxed slice with this pointer
+        // and element count. The caller relinquishes ownership here.
+        unsafe { drop(Box::from_raw(requests)) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn invalid_field_facts() -> Vec<VUFieldInputFacts> {
+        let mut cases = Vec::new();
+        for invalid in [2, u32::MAX] {
+            cases.push(VUFieldInputFacts {
+                can_read_text_and_selection: invalid,
+                can_set_selection: 1,
+                is_password: 0,
+                composition: VU_COMPOSITION_INACTIVE,
+            });
+            cases.push(VUFieldInputFacts {
+                can_read_text_and_selection: 1,
+                can_set_selection: invalid,
+                is_password: 0,
+                composition: VU_COMPOSITION_INACTIVE,
+            });
+            cases.push(VUFieldInputFacts {
+                can_read_text_and_selection: 1,
+                can_set_selection: 1,
+                is_password: invalid,
+                composition: VU_COMPOSITION_INACTIVE,
+            });
+        }
+        for invalid in [3, u32::MAX] {
+            cases.push(VUFieldInputFacts {
+                can_read_text_and_selection: 1,
+                can_set_selection: 1,
+                is_password: 0,
+                composition: invalid,
+            });
+        }
+        cases
+    }
+
+    mod field_input_facts_decode {
+        use super::*;
+
+        #[test]
+        fn preserves_each_boolean_and_all_composition_states() {
+            for bits in 0_u32..8 {
+                for (raw_composition, composition) in [
+                    (VU_COMPOSITION_INACTIVE, CompositionState::Inactive),
+                    (VU_COMPOSITION_ACTIVE, CompositionState::Active),
+                    (VU_COMPOSITION_UNKNOWN, CompositionState::Unknown),
+                ] {
+                    let raw = VUFieldInputFacts {
+                        can_read_text_and_selection: bits & 1,
+                        can_set_selection: (bits >> 1) & 1,
+                        is_password: (bits >> 2) & 1,
+                        composition: raw_composition,
+                    };
+
+                    let decoded = raw.decode();
+
+                    assert_eq!(
+                        decoded,
+                        Ok(FieldInputFacts {
+                            can_read_text_and_selection: bits & 1 != 0,
+                            can_set_selection: bits & 2 != 0,
+                            is_password: bits & 4 != 0,
+                            composition,
+                        })
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn rejects_non_boolean_values_and_unknown_composition_numbers() {
+            for (index, facts) in invalid_field_facts().into_iter().enumerate()
+            {
+                let decoded = facts.decode();
+
+                assert_eq!(
+                    decoded,
+                    Err(VU_STATUS_INVALID_FIELD_INPUT_FACTS),
+                    "invalid facts case {index}"
+                );
+            }
+        }
+    }
+
     mod submit_key_abi {
         use super::*;
 
+        fn supported_field_facts() -> VUFieldInputFacts {
+            VUFieldInputFacts {
+                can_read_text_and_selection: 1,
+                can_set_selection: 1,
+                is_password: 0,
+                composition: VU_COMPOSITION_INACTIVE,
+            }
+        }
+
         fn assert_error_and_free(response: VUKeyResponse, status: u32) {
             assert_eq!(response.status, status);
-            assert_eq!(response.ui_state.status, status);
-            assert!(response.ui_state.pending_text.is_null());
-            assert_eq!(response.ui_state.pending_text_len, 0);
+            assert_eq!(response.update.ui_state.status, status);
+            assert!(response.update.requests.is_null());
+            assert_eq!(response.update.requests_len, 0);
+            assert_eq!(response.update.failure, VU_SESSION_FAILURE_NONE);
+            assert!(response.update.ui_state.pending_text.is_null());
+            assert_eq!(response.update.ui_state.pending_text_len, 0);
             // SAFETY: original ABI result, freed exactly once.
-            unsafe { vu_owned_ui_state_free(response.ui_state) };
+            unsafe { vu_owned_session_update_free(response.update) };
         }
 
         #[test]
@@ -523,6 +1001,7 @@ mod tests {
                         character_code_point,
                         modifiers_held,
                     },
+                    supported_field_facts(),
                 );
                 assert_error_and_free(response, VU_STATUS_INVALID_KEY_INPUT);
             }
@@ -535,14 +1014,97 @@ mod tests {
                     character_code_point: 'f' as u32,
                     modifiers_held: 0,
                 },
+                supported_field_facts(),
             );
             assert_eq!(response.status, VU_STATUS_OK);
             assert_eq!(response.decision, VU_KEY_PASS_THROUGH);
-            assert_eq!(response.ui_state.mode, VU_MODE_INSERT);
-            assert_eq!(response.ui_state.pending_text_len, 0);
+            assert_eq!(response.update.ui_state.mode, VU_MODE_INSERT);
+            assert_eq!(response.update.ui_state.pending_text_len, 0);
             // SAFETY: original ABI result, freed exactly once.
-            unsafe { vu_owned_ui_state_free(response.ui_state) };
+            unsafe { vu_owned_session_update_free(response.update) };
             assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+        }
+
+        #[test]
+        fn malformed_facts_return_freeable_errors_without_starting_entry() {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+            // SAFETY: original ABI result, freed exactly once.
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+            for (index, facts) in invalid_field_facts().into_iter().enumerate()
+            {
+                // Escape would start an operation if malformed facts were
+                // accidentally accepted as an eligible field.
+                let response = vu_session_submit_key(
+                    created.handle,
+                    index as u64 * 2 + 1,
+                    VUKeyInput {
+                        key_type: VU_KEY_ESCAPE,
+                        character_code_point: 0,
+                        modifiers_held: 0,
+                    },
+                    facts,
+                );
+
+                assert_error_and_free(
+                    response,
+                    VU_STATUS_INVALID_FIELD_INPUT_FACTS,
+                );
+
+                let response = vu_session_submit_key(
+                    created.handle,
+                    index as u64 * 2 + 2,
+                    VUKeyInput {
+                        key_type: VU_KEY_CHARACTER,
+                        character_code_point: 'f' as u32,
+                        modifiers_held: 0,
+                    },
+                    supported_field_facts(),
+                );
+
+                assert_eq!(response.status, VU_STATUS_OK);
+                assert_eq!(response.decision, VU_KEY_PASS_THROUGH);
+                assert_eq!(response.update.ui_state.mode, VU_MODE_INSERT);
+                assert_eq!(response.update.ui_state.pending_text_len, 0);
+                // SAFETY: original ABI result, freed exactly once.
+                unsafe { vu_owned_session_update_free(response.update) };
+            }
+
+            assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+        }
+
+        #[test]
+        fn eligible_escape_returns_an_owned_snapshot_request() {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+            // SAFETY: original create result, freed once.
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+            let response = vu_session_submit_key(
+                created.handle,
+                1,
+                VUKeyInput {
+                    key_type: VU_KEY_ESCAPE,
+                    character_code_point: 0,
+                    modifiers_held: 0,
+                },
+                supported_field_facts(),
+            );
+
+            assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+            assert_eq!(response.status, VU_STATUS_OK);
+            assert_eq!(response.decision, VU_KEY_CONSUME);
+            assert_eq!(response.update.ui_state.mode, VU_MODE_INSERT);
+            assert_eq!(response.update.failure, VU_SESSION_FAILURE_NONE);
+            assert_eq!(response.update.requests_len, 1);
+            assert!(!response.update.requests.is_null());
+            // SAFETY: the live update owns this one-element request array.
+            let request = unsafe { &*response.update.requests };
+            assert_eq!(request.request_type, VU_REQUEST_READ_FIELD_SNAPSHOT);
+            assert_eq!(request.operation_id, 0);
+            // SAFETY: all reads are finished and the update is freed once.
+            unsafe { vu_owned_session_update_free(response.update) };
         }
 
         #[test]
@@ -562,6 +1124,7 @@ mod tests {
                         character_code_point: 0,
                         modifiers_held: 0,
                     },
+                    supported_field_facts(),
                 );
                 assert_error_and_free(response, VU_STATUS_INVALID_HANDLE);
             }
