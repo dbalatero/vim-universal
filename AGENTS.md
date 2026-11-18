@@ -40,6 +40,10 @@ When we're working together, I will often paste in a Linear ticket to start.
   - Revisit misconceptions later with a different example to check understanding, then finish with a short recap of any remaining weak spots. Do not require mastery of every subskill to end a ticket review.
 - Use the full `socratic-tutor` workflow when I explicitly request a structured tutoring or mastery session. A request to quiz me on a ticket alone means the lightweight review above.
 
+# Code conventions
+
+- Don't slam every line together without line breaks. Break up sections of code logically, so they read like paragraphs instead of a wall of text.
+
 # Test support
 
 - Keep test-only factories, harness setup, and helpers off production implementation classes and types. For example, do not add `FieldSession.normalModeHarness()` to the production class.
