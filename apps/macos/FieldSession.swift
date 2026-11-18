@@ -1,6 +1,55 @@
 import Foundation
 import VimUniversalCoreFFI
 
+public enum CompositionState {
+    case inactive
+    case active
+    case unknown
+}
+
+extension CompositionState {
+    func ffiState() -> UInt32 {
+        switch self {
+        case .inactive:
+            return UInt32(VU_COMPOSITION_INACTIVE)
+        case .active:
+            return UInt32(VU_COMPOSITION_ACTIVE)
+        case .unknown:
+            return UInt32(VU_COMPOSITION_UNKNOWN)
+        }
+    }
+}
+
+public struct FieldInputFacts {
+    public let canReadTextAndSelection: Bool
+    public let canSetSelection: Bool
+    public let isPassword: Bool
+    public let composition: CompositionState
+
+    public init(
+        canReadTextAndSelection: Bool,
+        canSetSelection: Bool,
+        isPassword: Bool,
+        composition: CompositionState
+    ) {
+        self.canReadTextAndSelection = canReadTextAndSelection
+        self.canSetSelection = canSetSelection
+        self.isPassword = isPassword
+        self.composition = composition
+    }
+}
+
+extension FieldInputFacts {
+    func ffiFacts() -> VUFieldInputFacts {
+        return VUFieldInputFacts(
+            can_read_text_and_selection: canReadTextAndSelection ? 1 : 0,
+            can_set_selection: canSetSelection ? 1 : 0,
+            is_password: isPassword ? 1 : 0,
+            composition: composition.ffiState(),
+        )
+    }
+}
+
 public enum SessionMode: Equatable {
     case insert
     case normal
@@ -18,6 +67,8 @@ public enum SessionError: Error {
     case closedSession
     case inputIdExhausted
     case invalidKeyDecision(UInt32)
+    case invalidRequestType(UInt32)
+    case invalidSessionFailure(UInt32)
 }
 
 public enum FieldKey {
@@ -63,15 +114,96 @@ public enum KeyHandlingDecision: Equatable {
     case deferInput
 }
 
+public enum FieldSessionFailure: Equatable {
+    case caretChangeRefused
+    case snapshotAcquisitionFailed
+    case fieldTargetUnavailable
+    case invalidPlanningContext
+    case caretReadbackMismatch
+    case caretReadbackUnavailable
+    case unsupportedModifiedInput
+    case sessionBusy
+}
+
+extension FieldSessionFailure {
+    static func decode(_ code: UInt32) throws -> Self? {
+        switch code {
+        case VU_SESSION_FAILURE_NONE:
+            return nil
+        case VU_SESSION_FAILURE_CARET_CHANGE_REFUSED:
+            return .caretChangeRefused
+        case VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED:
+            return .snapshotAcquisitionFailed
+        case VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE:
+            return .fieldTargetUnavailable
+        case VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT:
+            return .invalidPlanningContext
+        case VU_SESSION_FAILURE_CARET_READBACK_MISMATCH:
+            return .caretReadbackMismatch
+        case VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE:
+            return .caretReadbackUnavailable
+        case VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT:
+            return .unsupportedModifiedInput
+        case VU_SESSION_FAILURE_SESSION_BUSY:
+            return .sessionBusy
+        default:
+            throw SessionError.invalidSessionFailure(code)
+        }
+    }
+}
+
+public struct FieldSessionUpdate {
+    public let uiState: SessionUiState
+    public let requests: [PlatformRequest]
+    public let failure: FieldSessionFailure?
+}
+
 public struct FieldKeyResponse {
     public let decision: KeyHandlingDecision
-    public let uiState: SessionUiState
+    public let update: FieldSessionUpdate
+}
+
+public enum PlatformRequest {
+    case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
+    case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
+}
+
+extension PlatformRequest {
+    init(_ raw: VUPlatformRequest) throws {
+        switch raw.request_type {
+        case VU_REQUEST_READ_FIELD_SNAPSHOT:
+            self = .readFieldSnapshot(
+                sessionId: raw.session_id, operationId: raw.operation_id)
+        case VU_REQUEST_SET_CARET:
+            self = .setCaret(
+                sessionId: raw.session_id, operationId: raw.operation_id,
+                utf16Offset: raw.caret_position)
+        default:
+            throw SessionError.invalidRequestType(raw.request_type)
+        }
+    }
+}
+
+public enum FieldSnapshotOutcome {
+    case available(text: String, selection: NSRange)
+    case acquisitionFailed
+    case targetUnavailable
+}
+
+public enum CaretChangeOutcome {
+    case unresolved
+    case refusedBeforeChange
+    case finished(readback: FieldSnapshotOutcome)
 }
 
 public final class FieldSession {
     private var handle: VUSessionHandle?
     public private(set) var uiState: SessionUiState
     private var nextInputId: UInt64 = 1
+
+    deinit {
+        try? close()
+    }
 
     public init() throws {
         // We need to explicitly free the passed in ui_state here
@@ -107,7 +239,11 @@ public final class FieldSession {
         }
     }
 
-    public func submitKey(_ key: FieldKey, modifiers: KeyModifiers = []) throws
+    public func submitKey(
+        _ key: FieldKey,
+        modifiers: KeyModifiers = [],
+        facts: FieldInputFacts
+    ) throws
         -> FieldKeyResponse
     {
         guard let handle else {
@@ -123,9 +259,12 @@ public final class FieldSession {
         nextInputId = followingId
 
         let raw = vu_session_submit_key(
-            handle, inputId, key.ffiInput(modifiers: modifiers)
+            handle,
+            inputId,
+            key.ffiInput(modifiers: modifiers),
+            facts.ffiFacts()
         )
-        defer { vu_owned_ui_state_free(raw.ui_state) }
+        defer { vu_owned_session_update_free(raw.update) }
 
         // Check status and decode the response
         guard raw.status == VU_STATUS_OK else {
@@ -147,14 +286,159 @@ public final class FieldSession {
             throw SessionError.invalidKeyDecision(raw.decision)
         }
 
-        let updatedUiState = try decodeSessionUiState(raw.ui_state)
-        self.uiState = updatedUiState
+        let update = try decodeSessionUpdate(raw.update)
+        self.uiState = update.uiState
 
-        return FieldKeyResponse(decision: decision, uiState: updatedUiState)
+        return FieldKeyResponse(decision: decision, update: update)
     }
 
-    deinit {
-        try? close()
+    func replyToSnapshot(
+        sessionId: UInt64,
+        operationId: UInt64,
+        outcome: FieldSnapshotOutcome
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
+
+        var reply = VUFieldSnapshotReply()
+        reply.session_id = sessionId
+        reply.operation_id = operationId
+
+        let raw: VUSessionUpdateResult
+        switch outcome {
+        case .available(let text, let selection):
+            guard let start = UInt64(exactly: selection.location),
+                let length = UInt64(exactly: selection.length)
+            else {
+                return try replyToSnapshot(
+                    sessionId: sessionId, operationId: operationId,
+                    outcome: .acquisitionFailed)
+            }
+
+            reply.outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
+
+            let units = Array(text.utf16)
+            raw = units.withUnsafeBufferPointer { buffer in
+                reply.snapshot = VUFieldSnapshot(
+                    text: buffer.baseAddress,
+                    text_len: buffer.count,
+                    selection: VUSelection(start: start, length: length)
+                )
+                return vu_session_reply_to_snapshot(handle, reply)
+            }
+        case .acquisitionFailed:
+            reply.outcome = VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED
+            raw = vu_session_reply_to_snapshot(handle, reply)
+        case .targetUnavailable:
+            reply.outcome = VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE
+            raw = vu_session_reply_to_snapshot(handle, reply)
+        }
+        defer { vu_owned_session_update_free(raw.update) }
+
+        // A rejected payload leaves this operation waiting for a valid reply.
+        if raw.status == VU_STATUS_INVALID_SNAPSHOT, case .available = outcome {
+            return try replyToSnapshot(
+                sessionId: sessionId, operationId: operationId,
+                outcome: .acquisitionFailed)
+        }
+
+        guard raw.status == VU_STATUS_OK else {
+            if raw.status == VU_STATUS_INVALID_HANDLE {
+                self.handle = nil
+            }
+            throw SessionError.apiFailure(raw.status)
+        }
+
+        let update = try decodeSessionUpdate(raw.update)
+        self.uiState = update.uiState
+        return update
+    }
+
+    func replyToCaretChange(
+        sessionId: UInt64, operationId: UInt64, outcome: CaretChangeOutcome
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
+
+        var reply = VUCaretChangeReply()
+        reply.session_id = sessionId
+        reply.operation_id = operationId
+
+        let raw: VUSessionUpdateResult
+        switch outcome {
+        case .unresolved:
+            reply.outcome = VU_CARET_CHANGE_OUTCOME_UNRESOLVED
+            raw = vu_session_reply_to_caret_change(handle, reply)
+        case .refusedBeforeChange:
+            reply.outcome = VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE
+            raw = vu_session_reply_to_caret_change(handle, reply)
+        case .finished(let readback):
+            reply.outcome = VU_CARET_CHANGE_OUTCOME_FINISHED
+
+            switch readback {
+            case .acquisitionFailed:
+                reply.readback_outcome = VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED
+                raw = vu_session_reply_to_caret_change(handle, reply)
+            case .targetUnavailable:
+                reply.readback_outcome = VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE
+                raw = vu_session_reply_to_caret_change(handle, reply)
+            case .available(let text, let selection):
+                guard let start = UInt64(exactly: selection.location),
+                    let length = UInt64(exactly: selection.length)
+                else {
+                    return try replyToCaretChange(
+                        sessionId: sessionId, operationId: operationId,
+                        outcome: .finished(readback: .acquisitionFailed))
+                }
+
+                reply.readback_outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
+
+                raw = Array(text.utf16).withUnsafeBufferPointer { buffer in
+                    reply.readback = VUFieldSnapshot(
+                        text: buffer.baseAddress,
+                        text_len: buffer.count,
+                        selection: VUSelection(start: start, length: length)
+                    )
+                    return vu_session_reply_to_caret_change(handle, reply)
+                }
+            }
+        }
+        defer { vu_owned_session_update_free(raw.update) }
+
+        // A rejected payload leaves this operation waiting for a valid reply.
+        if raw.status == VU_STATUS_INVALID_SNAPSHOT,
+            case .finished(readback: .available) = outcome
+        {
+            return try replyToCaretChange(
+                sessionId: sessionId, operationId: operationId,
+                outcome: .finished(readback: .acquisitionFailed))
+        }
+
+        guard raw.status == VU_STATUS_OK else {
+            if raw.status == VU_STATUS_INVALID_HANDLE {
+                self.handle = nil
+            }
+            throw SessionError.apiFailure(raw.status)
+        }
+
+        let update = try decodeSessionUpdate(raw.update)
+        self.uiState = update.uiState
+        return update
+    }
+
+    func decodeSessionUpdate(_ update: VUOwnedSessionUpdate) throws
+        -> FieldSessionUpdate
+    {
+        let failure = try FieldSessionFailure.decode(update.failure)
+
+        let buffer = UnsafeBufferPointer(
+            start: update.requests, count: update.requests_len)
+        let requests = try buffer.map { try PlatformRequest($0) }
+
+        let updatedUiState = try decodeSessionUiState(update.ui_state)
+
+        return FieldSessionUpdate(
+            uiState: updatedUiState, requests: requests,
+            failure: failure
+        )
     }
 }
 

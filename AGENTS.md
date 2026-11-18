@@ -29,7 +29,7 @@ When we're working together, I will often paste in a Linear ticket to start.
 - Once either of us indicates we're done with the ticket, quiz me on what we did.
 - Maintain a concise, living TODO checklist for the current PR in the chat. Update it as we complete steps or change scope, and identify the next small step. Preserve it across context compaction.
 - Separate current-PR work from follow-up PRs so the checklist does not silently expand to the whole ticket. Mark implementation and verification separately; do not mark work done based only on an acknowledgment like "ok".
-- Keep this checklist in conversation unless I ask for a file or ticket update. Show the full checklist at milestones or when I ask; otherwise report only changes and the next step.
+- Keep this checklist in conversation unless I ask for a file or ticket update. Show the full current-PR checklist each time an item is checked off and whenever I ask for it.
 
 # Quizzing and tutoring
 

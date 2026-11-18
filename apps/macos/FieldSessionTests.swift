@@ -3,6 +3,17 @@ import XCTest
 
 @testable import VimUniversalBridge
 
+private func supportedFieldFacts(
+    composition: CompositionState = .inactive
+) -> FieldInputFacts {
+    FieldInputFacts(
+        canReadTextAndSelection: true,
+        canSetSelection: true,
+        isPassword: false,
+        composition: composition
+    )
+}
+
 final class FieldSessionTests: XCTestCase {
     func testCreateAndReleaseSession() {
         let result = vu_session_create()
@@ -46,14 +57,179 @@ final class FieldSessionTests: XCTestCase {
         let session = try FieldSession()
 
         let response = try session.submitKey(
-            .character("f")
+            .character("f"), facts: supportedFieldFacts()
         )
 
         XCTAssertEqual(response.decision, .passThrough)
-        XCTAssertEqual(response.uiState.mode, .insert)
-        XCTAssertEqual(response.uiState.pendingInput, "")
+        XCTAssertEqual(response.update.uiState.mode, .insert)
+        XCTAssertEqual(response.update.uiState.pendingInput, "")
         XCTAssertEqual(session.uiState.mode, .insert)
         XCTAssertEqual(session.uiState.pendingInput, "")
+    }
+
+    func testEscapeEntersNormalAfterVerifiedCaretReadback() throws {
+        let session = try FieldSession()
+        let response = try session.submitKey(
+            .escape, facts: supportedFieldFacts())
+
+        XCTAssertEqual(response.decision, .consume)
+        XCTAssertEqual(response.update.requests.count, 1)
+        guard
+            case .readFieldSnapshot(let sessionId, let operationId)? =
+                response.update.requests.first
+        else { return XCTFail("Expected a snapshot request") }
+
+        let update = try session.replyToSnapshot(
+            sessionId: sessionId, operationId: operationId,
+            outcome: .available(
+                text: "a😀", selection: NSRange(location: 3, length: 0))
+        )
+
+        XCTAssertNil(update.failure)
+        XCTAssertEqual(update.uiState.mode, .insert)
+        XCTAssertEqual(update.requests.count, 1)
+        guard
+            case .setCaret(let targetSession, let caretOperation, let offset)? =
+                update.requests.first
+        else { return XCTFail("Expected a caret request") }
+        XCTAssertEqual(targetSession, sessionId)
+        XCTAssertEqual(offset, 1)
+        XCTAssertEqual(session.uiState.mode, .insert)
+
+        let completed = try session.replyToCaretChange(
+            sessionId: targetSession, operationId: caretOperation,
+            outcome: .finished(
+                readback: .available(
+                    text: "a😀", selection: NSRange(location: 1, length: 0)))
+        )
+
+        XCTAssertNil(completed.failure)
+        XCTAssertTrue(completed.requests.isEmpty)
+        XCTAssertEqual(completed.uiState.mode, .normal)
+        XCTAssertEqual(session.uiState.mode, .normal)
+    }
+
+    func testFindThenReturnToHostTypingThroughBridge() throws {
+        let session = try FieldSession()
+        let text = "a😀i"
+        var caret = 1
+
+        func fulfill(_ request: PlatformRequest) throws -> FieldSessionUpdate {
+            switch request {
+            case .readFieldSnapshot(let sessionId, let operationId):
+                return try session.replyToSnapshot(
+                    sessionId: sessionId, operationId: operationId,
+                    outcome: .available(
+                        text: text,
+                        selection: NSRange(location: caret, length: 0)))
+            case .setCaret(let sessionId, let operationId, let offset):
+                caret = Int(offset)
+                return try session.replyToCaretChange(
+                    sessionId: sessionId, operationId: operationId,
+                    outcome: .finished(
+                        readback: .available(
+                            text: text,
+                            selection: NSRange(location: caret, length: 0))))
+            }
+        }
+
+        func finishMotion(_ response: FieldKeyResponse) throws {
+            XCTAssertEqual(response.decision, .consume)
+            XCTAssertNil(response.update.failure)
+            XCTAssertEqual(response.update.requests.count, 1)
+            let planned = try fulfill(XCTUnwrap(response.update.requests.first))
+            XCTAssertNil(planned.failure)
+            XCTAssertEqual(planned.requests.count, 1)
+            let verified = try fulfill(XCTUnwrap(planned.requests.first))
+            XCTAssertNil(verified.failure)
+            XCTAssertEqual(verified.uiState.mode, .normal)
+            XCTAssertTrue(verified.requests.isEmpty)
+        }
+
+        try finishMotion(
+            session.submitKey(.escape, facts: supportedFieldFacts()))
+        XCTAssertEqual(caret, 0)
+
+        let prefix = try session.submitKey(
+            .character("f"), facts: supportedFieldFacts())
+        XCTAssertEqual(prefix.decision, .consume)
+        XCTAssertEqual(prefix.update.uiState.pendingInput, "f")
+        XCTAssertTrue(prefix.update.requests.isEmpty)
+
+        try finishMotion(
+            session.submitKey(.character("i"), facts: supportedFieldFacts()))
+        XCTAssertEqual(caret, 3)
+
+        let insert = try session.submitKey(
+            .character("i"), facts: supportedFieldFacts())
+        XCTAssertEqual(insert.decision, .consume)
+        XCTAssertEqual(insert.update.uiState.mode, .insert)
+        XCTAssertTrue(insert.update.requests.isEmpty)
+        XCTAssertNil(insert.update.failure)
+
+        let typing = try session.submitKey(
+            .character("x"), facts: supportedFieldFacts())
+        XCTAssertEqual(typing.decision, .passThrough)
+        XCTAssertEqual(session.uiState.mode, .insert)
+        XCTAssertNil(typing.update.failure)
+        XCTAssertTrue(typing.update.requests.isEmpty)
+    }
+
+    func testInvalidSnapshotCompletesAcquisitionAndAllowsTyping() throws {
+        for location in [-1, 4] {
+            let session = try FieldSession()
+            let escape = try session.submitKey(
+                .escape, facts: supportedFieldFacts())
+            guard
+                case .readFieldSnapshot(let id, let op)? = escape.update
+                    .requests.first
+            else { return XCTFail("Expected a snapshot request") }
+
+            let update = try session.replyToSnapshot(
+                sessionId: id, operationId: op,
+                outcome: .available(
+                    text: "abc",
+                    selection: NSRange(location: location, length: 0)))
+
+            XCTAssertEqual(update.failure, .snapshotAcquisitionFailed)
+            XCTAssertEqual(update.uiState.mode, .insert)
+            XCTAssertTrue(update.requests.isEmpty)
+            let typing = try session.submitKey(
+                .character("x"), facts: supportedFieldFacts())
+            XCTAssertEqual(typing.decision, .passThrough)
+            XCTAssertNil(typing.update.failure)
+        }
+    }
+
+    func testInvalidCaretReadbackReportsUnavailableAndStaysInInsert() throws {
+        for location in [-1, 4] {
+            let session = try FieldSession()
+            let escape = try session.submitKey(
+                .escape, facts: supportedFieldFacts())
+            guard
+                case .readFieldSnapshot(let id, let op)? = escape.update
+                    .requests.first
+            else { return XCTFail("Expected a snapshot request") }
+            let plan = try session.replyToSnapshot(
+                sessionId: id, operationId: op,
+                outcome: .available(
+                    text: "abc", selection: NSRange(location: 2, length: 0)))
+            guard
+                case .setCaret(let caretSession, let caretOp, _)? = plan
+                    .requests.first
+            else { return XCTFail("Expected a caret request") }
+
+            let update = try session.replyToCaretChange(
+                sessionId: caretSession, operationId: caretOp,
+                outcome: .finished(
+                    readback: .available(
+                        text: "abc",
+                        selection: NSRange(location: location, length: 0))))
+
+            XCTAssertEqual(update.failure, .caretReadbackUnavailable)
+            XCTAssertEqual(session.uiState.mode, .insert)
+            XCTAssertTrue(update.requests.isEmpty)
+        }
     }
 
     func testDecodesNonemptyUTF8IntoIndependentSwiftText() throws {
@@ -77,7 +253,7 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertEqual(state.pendingInput, expected)
     }
 
-    func testInsertModePassesEscapeAndModifiedKeysThrough() throws {
+    func testActiveCompositionPassesEscapeAndModifiedKeysThrough() throws {
         let session = try FieldSession()
         let inputs: [(FieldKey, KeyModifiers)] = [
             (.escape, []),
@@ -88,10 +264,13 @@ final class FieldSessionTests: XCTestCase {
         ]
 
         for (key, modifiers) in inputs {
-            let response = try session.submitKey(key, modifiers: modifiers)
+            let response = try session.submitKey(
+                key, modifiers: modifiers,
+                facts: supportedFieldFacts(composition: .active)
+            )
             XCTAssertEqual(response.decision, .passThrough)
-            XCTAssertEqual(response.uiState.mode, .insert)
-            XCTAssertEqual(response.uiState.pendingInput, "")
+            XCTAssertEqual(response.update.uiState.mode, .insert)
+            XCTAssertEqual(response.update.uiState.pendingInput, "")
             XCTAssertEqual(session.uiState.mode, .insert)
             XCTAssertEqual(session.uiState.pendingInput, "")
         }
@@ -102,7 +281,9 @@ final class FieldSessionTests: XCTestCase {
         let session = try FieldSession()
         try session.close()
 
-        XCTAssertThrowsError(try session.submitKey(.character("f"))) { error in
+        XCTAssertThrowsError(
+            try session.submitKey(.character("f"), facts: supportedFieldFacts())
+        ) { error in
             guard case SessionError.closedSession = error else {
                 return XCTFail("Expected closedSession, got \(error)")
             }

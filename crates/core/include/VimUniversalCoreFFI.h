@@ -24,6 +24,9 @@ const char *vim_universal_hello_world(void);
 #define VU_STATUS_INTERNAL_ERROR 4U
 #define VU_STATUS_UNSUPPORTED_RESPONSE 5U
 #define VU_STATUS_INVALID_KEY_INPUT 6U
+#define VU_STATUS_INVALID_FIELD_INPUT_FACTS 7U
+#define VU_STATUS_INVALID_SNAPSHOT_REPLY 8U
+#define VU_STATUS_INVALID_CARET_CHANGE_REPLY 9U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -50,7 +53,8 @@ typedef uint64_t VUSessionHandle;
  * On success, mode is a VU_MODE_* tag and pending_text contains UTF-8 bytes
  * without a NUL terminator; pending_text_len counts bytes. Empty text uses NULL
  * and length zero. On failure, ignore mode; text is NULL with length zero.
- * Release with vu_owned_ui_state_free after copying any needed data. Copying
+ * Release standalone states with vu_owned_ui_state_free. When embedded in a
+ * VUOwnedSessionUpdate, release the enclosing update instead. Copying
  * this struct does not duplicate the allocation or its cleanup obligation.
  */
 typedef struct {
@@ -60,13 +64,56 @@ typedef struct {
   size_t pending_text_len;
 } VUOwnedUiState;
 
+#define VU_REQUEST_READ_FIELD_SNAPSHOT 0U
+#define VU_REQUEST_SET_CARET 1U
+
+typedef struct {
+  uint32_t request_type; // VU_REQUEST_*
+  // Return both IDs with the reply to this request.
+  uint64_t session_id;
+  uint64_t operation_id;
+  // UTF-16 offset for SET_CARET. Zero for READ_FIELD_SNAPSHOT.
+  uint64_t caret_position;
+} VUPlatformRequest;
+
+#define VU_SESSION_FAILURE_NONE 0U
+#define VU_SESSION_FAILURE_CARET_CHANGE_REFUSED 1U
+#define VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED 2U
+#define VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE 3U
+#define VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT 4U
+#define VU_SESSION_FAILURE_CARET_READBACK_MISMATCH 5U
+#define VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE 6U
+#define VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT 7U
+#define VU_SESSION_FAILURE_SESSION_BUSY 8U
+
+typedef struct {
+  VUOwnedUiState ui_state;
+  // Ordered requests. Empty updates use NULL with a count of zero.
+  const VUPlatformRequest *requests;
+  size_t requests_len; // Element count.
+  uint32_t failure;    // VU_SESSION_FAILURE_* for this session operation.
+} VUOwnedSessionUpdate;
+
+/**
+ * Releases the nested UI text and request array. Pass the original Rust-owned
+ * update exactly once with its pointers and lengths intact. Finish reading
+ * both buffers before calling. Struct copies share the same allocations.
+ * Do not free the nested UI state or request array separately.
+ */
+void vu_owned_session_update_free(VUOwnedSessionUpdate update);
+
+#define VU_SNAPSHOT_OUTCOME_AVAILABLE 0U
+#define VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED 1U
+#define VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE 2U
+
 typedef struct {
   // VU_STATUS_OK, VU_STATUS_HANDLE_EXHAUSTED, or VU_STATUS_INTERNAL_ERROR.
   uint32_t status;
+
   // Nonzero on success; zero on failure. Release separately from ui_state.
   VUSessionHandle handle;
-  // Initial UI snapshot; its status matches the enclosing result's status.
-  // Pass to vu_owned_ui_state_free, including on failure.
+
+  // Free once with vu_owned_ui_state_free, including on error.
   VUOwnedUiState ui_state;
 } VUSessionCreateResult;
 
@@ -85,23 +132,21 @@ typedef struct {
  * Rust panic was caught. No usable handle is returned in either failure case.
  */
 VUSessionCreateResult vu_session_create(void);
-
 /**
- * Removes the session and drops its Rust-owned state before returning success.
- * Returns VU_STATUS_OK on success, or
- * VU_STATUS_INVALID_HANDLE if the handle is zero, unknown, or already released.
- * Returns VU_STATUS_INTERNAL_ERROR for a poisoned lock or caught unwinding
- * panic; this status does not confirm cleanup. A poisoned registry is not
+ * Removes the session and drops its Rust-owned state before returning
+ * success. Returns VU_STATUS_OK on success, or VU_STATUS_INVALID_HANDLE if
+ * the handle is zero, unknown, or already released. Returns
+ * VU_STATUS_INTERNAL_ERROR for a poisoned lock or caught unwinding panic;
+ * this status does not confirm cleanup. A poisoned registry is not
  * recovered. Clear the caller's stored handle after OK or INVALID_HANDLE.
- * Concurrent releases of a live handle yield one OK and then INVALID_HANDLE,
- * provided no internal error occurs. Repeated release is not a successful
- * no-op.
+ * Concurrent releases of a live handle yield one OK and then
+ * INVALID_HANDLE, provided no internal error occurs. Repeated release is
+ * not a successful no-op.
  *
- * Release only owns Rust cleanup. It cannot cancel dispatched host work or free
- * adapter-owned targets/resources; the adapter retains those until safe
- * cleanup.
- * Previously returned UI snapshots remain valid and require separate cleanup
- * with vu_owned_ui_state_free.
+ * Release only owns Rust cleanup. It cannot cancel dispatched host work or
+ * free adapter-owned targets/resources; the adapter retains those until
+ * safe cleanup. Previously returned snapshots and updates remain valid
+ * until freed.
  */
 uint32_t vu_session_release(VUSessionHandle handle);
 
@@ -127,6 +172,51 @@ typedef struct {
   // Current selection within text, measured from its beginning.
   VUSelection selection;
 } VUFieldSnapshot;
+
+/**
+ * Echo both IDs from the read-field-snapshot request. For
+ * VU_SNAPSHOT_OUTCOME_AVAILABLE, the caller owns snapshot.text and must keep
+ * its UTF-16 storage readable and unchanged until the reply call returns.
+ * For ACQUISITION_FAILED or TARGET_UNAVAILABLE, pass a zero-initialized
+ * snapshot. Rust forwards the reported failure without reading the payload.
+ * An unknown outcome yields VU_STATUS_INVALID_SNAPSHOT_REPLY.
+ */
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  uint32_t outcome;
+  VUFieldSnapshot snapshot;
+} VUFieldSnapshotReply;
+
+#define VU_CARET_CHANGE_OUTCOME_FINISHED 0U
+#define VU_CARET_CHANGE_OUTCOME_UNRESOLVED 1U
+#define VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE 2U
+
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  uint32_t outcome;
+  uint32_t readback_outcome;
+  VUFieldSnapshot readback;
+} VUCaretChangeReply;
+
+typedef struct {
+  uint32_t status;
+  VUOwnedSessionUpdate update;
+} VUSessionUpdateResult;
+
+VUSessionUpdateResult vu_session_reply_to_snapshot(VUSessionHandle handle,
+                                                   VUFieldSnapshotReply reply);
+
+/**
+ * Echo the session and operation IDs from the SET_CARET request.
+ * Only FINISHED with AVAILABLE readback borrows the snapshot text. Keep its
+ * UTF-16 storage readable and unchanged until this call returns.
+ * Free result.update once with vu_owned_session_update_free on every result.
+ */
+VUSessionUpdateResult
+vu_session_reply_to_caret_change(VUSessionHandle handle,
+                                 VUCaretChangeReply reply);
 
 typedef struct {
   // Integer status code indicating success or a validation error.
@@ -157,7 +247,8 @@ VUValidationResult vu_validate_field_snapshot(VUFieldSnapshot input);
 
 /**
  * Frees the pending-text buffer owned by the ui_state returned from
- * vu_session_create or vu_session_submit_key. Does not release the session itself.
+ * vu_session_create. For key responses, free the entire update with
+ * vu_owned_session_update_free.
  *
  * Pass the unmodified state exactly once after copying any needed text into
  * caller-owned storage. Empty/error states with NULL text are safe to free.
@@ -198,22 +289,34 @@ typedef struct {
   // error code in status
   uint32_t decision;
 
-  // Platform callers need to explicitly free ui_state with
-  // vu_owned_ui_state_free() on every result.
-  VUOwnedUiState ui_state;
+  // Free once with vu_owned_session_update_free, including on error.
+  VUOwnedSessionUpdate update;
 } VUKeyResponse;
 
+#define VU_COMPOSITION_INACTIVE 0
+#define VU_COMPOSITION_ACTIVE 1
+#define VU_COMPOSITION_UNKNOWN 2
+
+typedef struct {
+  uint32_t can_read_text_and_selection;
+  uint32_t can_set_selection;
+  uint32_t is_password;
+  uint32_t composition;
+} VUFieldInputFacts;
+
 /**
- * Submits one neutral key and returns its immediate decision and resulting UI.
- * input_id is assigned by the caller and must be unique within this session,
- * including across failed submissions. This slice does not validate uniqueness
- * or retain/replay native events. Input is passed by value; no input is borrowed.
+ * Submits one neutral key and returns its immediate decision and owned session
+ * update. input_id is assigned by the caller and must be unique within this
+ * session, including across failed submissions. This slice does not validate
+ * uniqueness or retain/replay native events. Input is passed by value; no input
+ * is borrowed.
  *
- * On VU_STATUS_OK, decision is a VU_KEY_* decision constant and ui_state is an
- * independent owned snapshot. Ignore decision and UI mode on any error. Always
- * pass result.ui_state to vu_owned_ui_state_free, including on errors. Its status
- * matches result.status; errors contain NULL text with length zero.
+ * On VU_STATUS_OK, decision gives the immediate key disposition. The update
+ * contains the UI state, ordered platform requests, and any session failure.
+ * On ABI errors, ignore decision and mode. On every result, free
+ * result.update exactly once with vu_owned_session_update_free.
  *
+ * VU_STATUS_INVALID_FIELD_INPUT_FACTS rejects invalid booleans or composition.
  * VU_STATUS_INVALID_KEY_INPUT rejects unknown key types, invalid Unicode scalar
  * values, nonzero Escape payloads, and unknown modifier bits before accessing
  * the session. VU_STATUS_INVALID_HANDLE rejects zero, unknown, or released IDs.
@@ -221,14 +324,9 @@ typedef struct {
  * it does not guarantee that session state is unchanged. Aborting failures
  * remain fatal. Registry access is synchronous and mutex-serialized; concurrent
  * calls have no guaranteed order. Callers must serialize their event ordering.
- *
- * This slice exposes only Insert-mode sessions: valid keys pass through without
- * platform requests. VU_STATUS_UNSUPPORTED_RESPONSE means Rust produced requests
- * or a session failure that this ABI cannot yet encode. That check occurs after
- * handling the key; it is not a rollback or a decision to pass the key through.
  */
 VUKeyResponse vu_session_submit_key(VUSessionHandle handle, uint64_t input_id,
-                                    VUKeyInput input);
+                                    VUKeyInput input, VUFieldInputFacts facts);
 
 #ifdef __cplusplus
 }
