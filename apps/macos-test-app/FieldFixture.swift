@@ -3,6 +3,7 @@ import AppKit
 @main
 @MainActor
 final class FieldFixture: NSObject, NSApplicationDelegate {
+    private let fieldFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
     private let single = NSTextField()
     private let second = NSTextField()
     private let password = NSSecureTextField()
@@ -52,6 +53,9 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
             stack.setCustomSpacing(12, after: view)
         }
 
+        for field in [single, second, password] {
+            field.font = fieldFont
+        }
         readOnly.isEditable = false
         add("Single line", control: single)
         add(
@@ -83,6 +87,9 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         scroll.hasVerticalScroller = true
         scroll.documentView = text
         text.isRichText = false
+        text.font = fieldFont
+        text.textContainerInset = NSSize(width: 8, height: 8)
+        text.textContainer?.lineFragmentPadding = 0
         text.isSelectable = true
         text.allowsUndo = text.isEditable
         text.isVerticallyResizable = true
