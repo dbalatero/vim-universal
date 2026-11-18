@@ -1,0 +1,37 @@
+load("@rules_apple//apple:macos.bzl", "macos_application")
+load("@rules_swift//swift:swift_library.bzl", "swift_library")
+load("//apps/macos:run.bzl", "macos_run")
+load("//tools/style:defs.bzl", "package_style", "swift_style")
+
+APP_SOURCES = ["FieldFixture.swift"]
+
+swift_library(
+    name = "app_sources",
+    srcs = APP_SOURCES,
+    module_name = "FieldFixture",
+)
+
+macos_application(
+    name = "fixture_app",
+    bundle_id = "com.balatero.VimUniversal.FieldFixture",
+    bundle_name = "FieldFixture",
+    infoplists = ["Info.plist"],
+    minimum_os_version = "14.0",
+    deps = [":app_sources"],
+)
+
+macos_run(
+    name = "macos-test-app",
+    app = ":fixture_app",
+)
+
+swift_style(
+    name = "swift",
+    srcs = APP_SOURCES,
+    deps = [":app_sources"],
+)
+
+package_style(
+    checks = [":swift_check"],
+    formatters = [":format_swift"],
+)
