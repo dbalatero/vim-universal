@@ -14,7 +14,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        log.notice("application start")
+        log.notice("VimUniversal started OK")
+
+        let fixtures = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.balatero.VimUniversal.FieldFixture")
+
+        guard let fixture = fixtures.first else {
+            log.notice("Field fixture is not running")
+            return
+        }
+
+        log.notice("Found field fixture with PID \(fixture.processIdentifier)")
     }
 }
 
