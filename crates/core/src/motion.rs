@@ -114,7 +114,10 @@ pub(crate) fn find_char_position(
 
 /// Returns the logical line containing an already-validated origin.
 /// Excludes CR/LF line endings.
-fn logical_line_range(text: &[u16], origin: usize) -> std::ops::Range<usize> {
+pub(crate) fn logical_line_range(
+    text: &[u16],
+    origin: usize,
+) -> std::ops::Range<usize> {
     // Match function for line break
     let is_line_break =
         |unit: &u16| *unit == u16::from(b'\n') || *unit == u16::from(b'\r');

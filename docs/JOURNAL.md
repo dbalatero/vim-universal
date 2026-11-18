@@ -1,5 +1,16 @@
 # Planning journal
 
+## 2026-11-17 — Defer direction-aware selection entry
+
+Narrowed [VIM-36](https://linear.app/vim-universal/issue/VIM-36) at the user's
+request: use a nonempty selection's exclusive end as the insertion-caret origin,
+then apply grapheme-safe Normal entry without crossing the line start. Selection
+direction is not needed for this slice; nonempty ranges and invalid grapheme
+positions still need tests. Reused [VIM-29](https://linear.app/vim-universal/issue/VIM-29)
+as the existing enhancement ticket for direction-aware Visual adoption and
+collapse, and clarified the boundary there rather than creating a duplicate.
+Updated the state-machine policy. This is planning, not completed implementation.
+
 ## 2026-11-17 — Allow Normal entry with unknown composition
 
 Updated [VIM-36](https://linear.app/vim-universal/issue/VIM-36) and the state-machine

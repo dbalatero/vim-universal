@@ -227,8 +227,12 @@ Neovim is the default reference for ordinary Vim semantics. Native selection
 adoption, host shortcut ownership and external-effect recovery require product
 policies. Use its ordinary Insert-to-Normal caret behavior as the reference while
 respecting the project's grapheme boundaries. The first slice still collapses
-an existing selection on entry: prefer a reported active endpoint; the fallback
-for unknown direction and exact boundary conversion remain to be specified.
+an existing selection on entry: use its exclusive range end as the insertion-caret
+origin, then move back one grapheme without crossing the current line start.
+At line start or in empty text, stay at the origin. Reject an origin inside a
+grapheme. This VIM-36 policy does not require selection-direction metadata.
+VIM-29 owns the later Visual-adoption behavior, active-endpoint preference, and
+an explicit unknown-direction fallback for that behavior.
 
 ### Session invalidation
 

@@ -25,6 +25,7 @@ rust_library(
         "src/key.rs",
         "src/lib.rs",
         "src/motion.rs",
+        "src/normal_entry.rs",
         "src/pending_command.rs",
     ],
     crate_name = "vim_universal_core",

@@ -20,6 +20,7 @@ mod field_session_protocol;
 mod field_snapshot;
 
 mod key;
+mod normal_entry;
 
 #[cfg_attr(
     not(test),
