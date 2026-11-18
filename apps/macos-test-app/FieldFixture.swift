@@ -4,11 +4,13 @@ import AppKit
 @MainActor
 final class FieldFixture: NSObject, NSApplicationDelegate {
     private let fieldFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+
     private let single = NSTextField()
     private let second = NSTextField()
     private let password = NSSecureTextField()
     private let multiline = NSTextView()
     private let readOnly = NSTextView()
+
     private let witness = NSTextField(wrappingLabelWithString: "")
     private let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 520, height: 580),
@@ -20,6 +22,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         let delegate = FieldFixture()
         app.delegate = delegate
         app.setActivationPolicy(.regular)
+
         withExtendedLifetime(delegate) { app.run() }
     }
 
@@ -27,10 +30,12 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         installMenu()
         window.title = "Vim Universal Field Fixture"
         window.isReleasedWhenClosed = false
+
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
+
         guard let content = window.contentView else { return }
         content.addSubview(stack)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -46,6 +51,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         func add(_ title: String, control: NSView, container: NSView? = nil) {
             let view = container ?? control
             control.setAccessibilityLabel(title)
+
             stack.addArrangedSubview(NSTextField(labelWithString: title))
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive =
@@ -57,6 +63,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
             field.font = fieldFont
         }
         readOnly.isEditable = false
+
         add("Single line", control: single)
         add(
             "Multiline", control: multiline,
@@ -66,6 +73,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
             "Read only", control: readOnly,
             container: scrollView(for: readOnly, height: 48))
         add("Password", control: password)
+
         stack.addArrangedSubview(
             NSButton(
                 title: "Reset fields", target: self, action: #selector(reset)))
@@ -73,6 +81,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         witness.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive =
             true
         witness.maximumNumberOfLines = 3
+
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -86,30 +95,36 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         scroll.borderType = .bezelBorder
         scroll.hasVerticalScroller = true
         scroll.documentView = text
+
         text.isRichText = false
         text.font = fieldFont
         text.textContainerInset = NSSize(width: 8, height: 8)
         text.textContainer?.lineFragmentPadding = 0
         text.isSelectable = true
         text.allowsUndo = text.isEditable
+
         text.isVerticallyResizable = true
         text.autoresizingMask = [.width]
         text.textContainer?.widthTracksTextView = true
         scroll.heightAnchor.constraint(equalToConstant: height).isActive = true
+
         return scroll
     }
 
     @objc private func reset() {
         window.makeFirstResponder(nil)
+
         single.stringValue = "a😀i"
         multiline.string = "First line\nFind another i here.\nLast line."
         second.stringValue = "Another focus target"
         readOnly.string = "Select and copy this text."
         password.stringValue = "fixture"
+
         for text in [multiline, readOnly] {
             text.setSelectedRange(NSRange(location: 0, length: 0))
         }
         window.undoManager?.removeAllActions()
+
         window.makeFirstResponder(single)
         (single.currentEditor() as? NSTextView)?.setSelectedRange(
             NSRange(location: 1, length: 0))
@@ -130,6 +145,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         } else {
             report = "No fixture field focused"
         }
+
         if witness.stringValue != report { witness.stringValue = report }
     }
 
@@ -143,6 +159,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
 
     private func installMenu() {
         let bar = NSMenu()
+
         func submenu(_ title: String) -> NSMenu {
             let item = NSMenuItem()
             bar.addItem(item)
@@ -150,9 +167,11 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
             item.submenu = menu
             return menu
         }
+
         submenu("Field Fixture").addItem(
             withTitle: "Quit Field Fixture",
             action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
         let edit = submenu("Edit")
         for (title, action, key) in [
             ("Undo", "undo:", "z"), ("Redo", "redo:", "Z"),
@@ -163,6 +182,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
             edit.addItem(
                 withTitle: title, action: Selector(action), keyEquivalent: key)
         }
+
         NSApp.mainMenu = bar
     }
 
