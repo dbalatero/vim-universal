@@ -86,6 +86,27 @@ impl SessionRegistry {
             .map(|_| ())
             .ok_or(SessionRegistryError::InvalidHandle)
     }
+
+    /// Runs one synchronous operation while holding the registry lock.
+    /// The result cannot borrow the session. Do not reenter this registry from
+    /// the closure: its mutex remains locked until the closure returns.
+    pub(super) fn with_session<T>(
+        &self,
+        handle: VUSessionHandle,
+        operation: impl FnOnce(&mut FieldSession) -> T,
+    ) -> Result<T, SessionRegistryError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SessionRegistryError::LockPoisoned)?;
+
+        let session = state
+            .sessions
+            .get_mut(&handle)
+            .ok_or(SessionRegistryError::InvalidHandle)?;
+
+        Ok(operation(session))
+    }
 }
 
 #[cfg(test)]
