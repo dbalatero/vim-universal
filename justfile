@@ -10,6 +10,9 @@ build:
 run:
     bazel run //apps/macos
 
+tail:
+    log stream --style compact --predicate 'subsystem == "com.balatero.VimUniversal"'
+
 # Run tests, excluding package lint suites and standalone formatting checks.
 test:
     #!/usr/bin/env bash
