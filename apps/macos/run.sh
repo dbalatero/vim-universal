@@ -15,6 +15,6 @@ if [[ "$bundle_name" == "VimUniversal" && -n "${VIM_UNIVERSAL_SIGNING_IDENTITY:-
   /usr/bin/codesign --force --sign "$VIM_UNIVERSAL_SIGNING_IDENTITY" "$app"
 fi
 
-# Use Launch Services to focus the app. Wait before removing its bundle.
-# A fresh instance runs this build, even if an older build is still open.
-/usr/bin/open -n -W "$app" --args "$@"
+# Launch in the terminal's foreground process group so Ctrl-C reaches the app.
+executable=$(/usr/bin/plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+"$app/Contents/MacOS/$executable" "$@"
