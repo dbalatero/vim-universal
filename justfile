@@ -14,7 +14,8 @@ fixture:
     bazel run //apps/macos-test-app
 
 tail:
-    log stream --style compact --predicate 'subsystem == "com.balatero.VimUniversal"'
+    log stream --style ndjson --predicate 'subsystem == "com.balatero.VimUniversal"' | \
+        jq --unbuffered -Rr 'fromjson? | select(.eventMessage != null) | "\(.timestamp) \(.processImagePath | split("/") | last)[\(.processID)] [\(.category)] \(.eventMessage)"'
 
 # Run tests, excluding package lint suites and standalone formatting checks.
 test:
