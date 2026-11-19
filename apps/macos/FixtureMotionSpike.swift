@@ -104,9 +104,9 @@ extension FieldSession {
             switch request {
             case .readFieldSnapshot(let sessionId, let operationId):
                 let snapshot = FieldSnapshotOutcome.read(from: element)
-                if case .available(_, let selection) = snapshot {
+                if case .available(let text, let selection) = snapshot {
                     log.notice(
-                        "Field snapshot: (\(selection.location), \(selection.length))"
+                        "Field snapshot: (\(selection.location), \(selection.length)) text=\(text.debugDescription, privacy: .public)"
                     )
                 }
                 update = try replyToSnapshot(
