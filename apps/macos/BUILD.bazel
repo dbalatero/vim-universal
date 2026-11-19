@@ -5,6 +5,7 @@ load(":run.bzl", "macos_run")
 
 BRIDGE_SOURCES = [
     "FieldSession.swift",
+    "FixtureMotionSpike.swift",
     "RustGreeting.swift",
     "RustMotion.swift",
 ]

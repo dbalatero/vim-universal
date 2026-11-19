@@ -11,68 +11,6 @@ private struct FocusedElementReadError: Error {
     let status: AXError
 }
 
-extension FieldSnapshotOutcome {
-    static func read(from element: AXUIElement) -> Self {
-        // Ensure we aren't trying to read from a secure field
-        var subroleValue: CFTypeRef?
-        let subroleStatus = AXUIElementCopyAttributeValue(
-            element, kAXSubroleAttribute as CFString, &subroleValue)
-
-        switch subroleStatus {
-        case .success:
-            guard let subrole = subroleValue as? String,
-                subrole != kAXSecureTextFieldSubrole
-            else {
-                return .acquisitionFailed
-            }
-        case .attributeUnsupported, .noValue:
-            break
-        case .invalidUIElement:
-            return .targetUnavailable
-        default:
-            return .acquisitionFailed
-        }
-
-        // Read the text contents
-        var textValue: CFTypeRef?
-        let textStatus = AXUIElementCopyAttributeValue(
-            element, kAXValueAttribute as CFString, &textValue)
-
-        if textStatus == .invalidUIElement { return .targetUnavailable }
-        guard textStatus == .success, let text = textValue as? String else {
-            return .acquisitionFailed
-        }
-
-        // Read the selection (position, length) range
-        var selectionValue: CFTypeRef?
-        let selectionValueStatus = AXUIElementCopyAttributeValue(
-            element, kAXSelectedTextRangeAttribute as CFString, &selectionValue)
-
-        if selectionValueStatus == .invalidUIElement {
-            return .targetUnavailable
-        }
-        guard
-            selectionValueStatus == .success,
-            let selectionValue,
-            CFGetTypeID(selectionValue) == AXValueGetTypeID()
-        else {
-            return .acquisitionFailed
-        }
-
-        let axValue = selectionValue as! AXValue
-        var range = CFRange()
-
-        guard AXValueGetValue(axValue, .cfRange, &range) else {
-            return .acquisitionFailed
-        }
-
-        return .available(
-            text: text,
-            selection: NSRange(location: range.location, length: range.length),
-        )
-    }
-}
-
 private func readFocusedElement(in fixtureApp: AXUIElement)
     throws(FocusedElementReadError)
     -> AXUIElement?
@@ -217,6 +155,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .commonModes)
 
         updateFocusedElement(in: fixtureApp)
+        guard let currentFocusedElement else {
+            log.notice(
+                "Motion spike: focus an editable fixture field, then relaunch")
+            return
+        }
+
+        do {
+            try runFixtureMotionSpike(on: currentFocusedElement)
+        } catch {
+            log.error(
+                "Motion spike failed: \(String(describing: error), privacy: .public)"
+            )
+        }
     }
 }
 
