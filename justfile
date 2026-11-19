@@ -10,6 +10,9 @@ build:
 run:
     bazel run //apps/macos
 
+fixture:
+    bazel run //apps/macos-test-app
+
 tail:
     log stream --style compact --predicate 'subsystem == "com.balatero.VimUniversal"'
 
