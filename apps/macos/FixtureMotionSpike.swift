@@ -93,15 +93,10 @@ private func setFixtureCaret(on element: AXUIElement, offset: UInt64)
     return .finished(readback: readback)
 }
 
-/// Runs Escape followed by a forward find against the startup fixture field.
-public func runFixtureMotionSpike(on element: AXUIElement) throws {
-    let session = try FieldSession()
-    // The spike targets the fixture's editable fields. The snapshot reader rejects secure fields.
-    let facts = FieldInputFacts(
-        canReadTextAndSelection: true, canSetSelection: true, isPassword: false,
-        composition: .unknown)
-
-    func fulfillRequests(_ initial: FieldSessionUpdate) throws
+extension FieldSession {
+    public func fulfillRequests(
+        _ initial: FieldSessionUpdate, on element: AXUIElement
+    ) throws
         -> FieldSessionUpdate
     {
         var update = initial
@@ -114,24 +109,33 @@ public func runFixtureMotionSpike(on element: AXUIElement) throws {
                         "Field snapshot: (\(selection.location), \(selection.length))"
                     )
                 }
-                update = try session.replyToSnapshot(
+                update = try replyToSnapshot(
                     sessionId: sessionId, operationId: operationId,
                     outcome: snapshot)
 
             case .setCaret(let sessionId, let operationId, let offset):
                 log.notice("Rust requested caret at \(offset)")
-                update = try session.replyToCaretChange(
+                update = try replyToCaretChange(
                     sessionId: sessionId, operationId: operationId,
                     outcome: setFixtureCaret(on: element, offset: offset))
             }
         }
         return update
     }
+}
+
+/// Runs Escape followed by a forward find against the startup fixture field.
+public func runFixtureMotionSpike(on element: AXUIElement) throws {
+    let session = try FieldSession()
+    // The spike targets the fixture's editable fields. The snapshot reader rejects secure fields.
+    let facts = FieldInputFacts(
+        canReadTextAndSelection: true, canSetSelection: true, isPassword: false,
+        composition: .unknown)
 
     let keys: [FieldKey] = [.escape, .character("f"), .character("i")]
     for key in keys {
         let response = try session.submitKey(key, facts: facts)
-        let update = try fulfillRequests(response.update)
+        let update = try session.fulfillRequests(response.update, on: element)
         if let failure = update.failure {
             log.error(
                 "Motion spike failed after \(String(describing: key), privacy: .public): \(String(describing: failure), privacy: .public)"
