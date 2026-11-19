@@ -6,3 +6,4 @@ nvim.log
 /.bsp/
 /.rules_rust_analyzer/
 /rust-project.json
+/.envrc.local
