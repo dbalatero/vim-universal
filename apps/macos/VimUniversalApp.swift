@@ -123,21 +123,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func handleFixtureEscape() {
+    private func handleFixtureKey(_ key: FieldKey) -> KeyHandlingDecision {
         guard let session = currentFieldSession,
             let element = currentFocusedElement
         else {
-            return
+            return KeyHandlingDecision.passThrough
         }
 
         guard let focusedElementFacts = currentFieldFacts
         else {
-            return
+            return KeyHandlingDecision.passThrough
         }
 
         do {
             let response = try session.submitKey(
-                .escape,
+                key,
                 facts: focusedElementFacts
             )
 
@@ -151,9 +151,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         response.update, on: element)
                     if let failure = update.failure {
                         log.error(
-                            "Escape failed: \(String(describing: failure), privacy: .public)"
+                            "\(String(describing: key)) failed: \(String(describing: failure), privacy: .public)"
                         )
-                    } else {
+                    } else if case .escape = key {
                         log.notice(
                             "After Escape: mode=\(String(describing: update.uiState.mode), privacy: .public)"
                         )
@@ -164,9 +164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 }
             }
+
+            return response.decision
         } catch {
             log.error("Could not submit Escape: \(error)")
         }
+
+        return KeyHandlingDecision.passThrough
     }
 
     private func installKeyListener(for pid: pid_t) {
@@ -175,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tap = CGEvent.tapCreateForPid(
             pid: pid,
             place: .headInsertEventTap,
-            options: .listenOnly,
+            options: .defaultTap,
             eventsOfInterest: keyDownMask,
             callback: { _, type, event, context in
                 guard let context else {
@@ -188,12 +192,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     .takeUnretainedValue()
 
                 if type == .keyDown,
-                    event.getIntegerValueField(.keyboardEventKeycode)
-                        == Int64(kVK_Escape),
                     event.getIntegerValueField(.keyboardEventAutorepeat) == 0
                 {
+                    let keyCode = event.getIntegerValueField(
+                        .keyboardEventKeycode)
+
+                    let fieldKey: FieldKey
+                    if keyCode == Int64(kVK_Escape) {
+                        fieldKey = .escape
+                    } else {
+                        guard let keyEvent = NSEvent(cgEvent: event),
+                            keyEvent.specialKey == nil,
+                            keyEvent.modifierFlags.intersection([
+                                .command, .control, .option, .shift,
+                            ]).isEmpty,
+                            let scalars = keyEvent.characters?.unicodeScalars,
+                            scalars.count == 1,
+                            let scalar = scalars.first
+                        else {
+                            return Unmanaged.passUnretained(event)
+                        }
+
+                        fieldKey = .character(scalar)
+                    }
+
                     // The tap source is installed on the main run loop.
-                    MainActor.assumeIsolated { delegate.handleFixtureEscape() }
+                    let decision = MainActor.assumeIsolated {
+                        delegate.handleFixtureKey(fieldKey)
+                    }
+
+                    // If we decide to consume the key, don't allow the key press
+                    // through to macOS
+                    if decision == .consume { return nil }
                 }
 
                 return Unmanaged.passUnretained(event)
