@@ -135,6 +135,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return KeyHandlingDecision.passThrough
         }
 
+        let keyKind: String
+        switch key {
+        case .escape: keyKind = "Escape"
+        case .character: keyKind = "Character"
+        }
+
         do {
             let response = try session.submitKey(
                 key,
@@ -143,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let decision = String(describing: response.decision)
             log.notice(
-                "Escape: \(decision, privacy: .public), requests: \(response.update.requests.count)"
+                "\(keyKind, privacy: .public): \(decision, privacy: .public), requests: \(response.update.requests.count)"
             )
             DispatchQueue.main.async {
                 do {
@@ -151,23 +157,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         response.update, on: element)
                     if let failure = update.failure {
                         log.error(
-                            "\(String(describing: key)) failed: \(String(describing: failure), privacy: .public)"
+                            "\(keyKind, privacy: .public) failed: \(String(describing: failure), privacy: .public)"
                         )
-                    } else if case .escape = key {
+                    } else {
                         log.notice(
-                            "After Escape: mode=\(String(describing: update.uiState.mode), privacy: .public)"
+                            "After \(keyKind, privacy: .public): mode=\(String(describing: update.uiState.mode), privacy: .public)"
                         )
                     }
                 } catch {
                     log.error(
-                        "Could not fulfill Escape requests: \(error)"
+                        "Could not fulfill \(keyKind, privacy: .public) requests: \(error)"
                     )
                 }
             }
 
             return response.decision
         } catch {
-            log.error("Could not submit Escape: \(error)")
+            log.error("Could not submit \(keyKind, privacy: .public): \(error)")
         }
 
         return KeyHandlingDecision.passThrough
