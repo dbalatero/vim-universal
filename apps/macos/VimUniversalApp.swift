@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import OSLog
 import SwiftUI
 import VimUniversalBridge
@@ -14,7 +15,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        log.notice("VimUniversal started OK")
+        log.notice("started OK")
+
+        let promptKey =
+            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let options = [promptKey: true] as CFDictionary
+
+        guard AXIsProcessTrustedWithOptions(options) else {
+            log.notice("Waiting for Accessibility permission")
+            return
+        }
+
+        log.notice("Accessibility trusted: \(AXIsProcessTrusted())")
 
         let fixtures = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.balatero.VimUniversal.FieldFixture")
