@@ -4,9 +4,81 @@ import OSLog
 import SwiftUI
 import VimUniversalBridge
 
+private let log = Logger(
+    subsystem: "com.balatero.VimUniversal", category: "focus")
+
+private struct FocusedElementReadError: Error {
+    let status: AXError
+}
+
+private func readFocusedElement(in fixtureApp: AXUIElement)
+    throws(FocusedElementReadError)
+    -> AXUIElement?
+{
+    var value: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(
+        fixtureApp, kAXFocusedUIElementAttribute as CFString, &value)
+
+    if status == .noValue { return nil }
+    guard status == .success else {
+        throw FocusedElementReadError(status: status)
+    }
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        throw FocusedElementReadError(status: .failure)
+    }
+
+    return (value as! AXUIElement)
+}
+
+private func logFocusedElement(_ focusedElement: AXUIElement?) {
+    guard let focusedElement else {
+        log.notice("Fixture focus cleared")
+        return
+    }
+
+    var roleValue: CFTypeRef?
+    let roleStatus = AXUIElementCopyAttributeValue(
+        focusedElement, kAXRoleAttribute as CFString, &roleValue)
+
+    guard roleStatus == .success, let role = roleValue as? String else {
+        log.notice(
+            "Could not read focused element role: \(roleStatus.rawValue)")
+        return
+    }
+
+    var labelValue: CFTypeRef?
+    let labelStatus = AXUIElementCopyAttributeValue(
+        focusedElement, kAXDescriptionAttribute as CFString, &labelValue)
+
+    if labelStatus == .success, let label = labelValue as? String {
+        log.notice(
+            "Focused element: \(role, privacy: .public) (\(label, privacy: .public))"
+        )
+    } else {
+        log.notice("Focused element: \(role, privacy: .public)")
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let log = Logger(
-        subsystem: "com.balatero.VimUniversal", category: "focus")
+    private var fixtureFocusObserver: AXObserver?
+    private var currentFocusedElement: AXUIElement?
+
+    private func updateFocusedElement(in fixtureApp: AXUIElement) {
+        do {
+            let focused = try readFocusedElement(in: fixtureApp)
+            if let currentFocusedElement, let focused {
+                guard !CFEqual(currentFocusedElement, focused) else { return }
+            } else if currentFocusedElement == nil && focused == nil {
+                return
+            }
+
+            currentFocusedElement = focused
+            logFocusedElement(focused)
+        } catch {
+            log.error(
+                "Could not read focused element: \(error.status.rawValue)")
+        }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(
         _ sender: NSApplication
@@ -40,6 +112,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         log.notice("Found field fixture with PID \(fixture.processIdentifier)")
+
+        let status = AXObserverCreate(
+            fixture.processIdentifier,
+            { _, element, _, context in
+                guard let context else { return }
+                var pid: pid_t = 0
+                let pidStatus = AXUIElementGetPid(element, &pid)
+                guard pidStatus == .success else {
+                    log.error(
+                        "Could not read fixture PID: \(pidStatus.rawValue)")
+                    return
+                }
+
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(context)
+                    .takeUnretainedValue()
+                delegate.updateFocusedElement(
+                    in: AXUIElementCreateApplication(pid))
+            }, &fixtureFocusObserver)
+
+        guard status == .success, let observer = fixtureFocusObserver else {
+            log.error(
+                "Could not create fixture focus observer: \(status.rawValue)")
+            return
+        }
+
+        let fixtureApp = AXUIElementCreateApplication(fixture.processIdentifier)
+        let subscription = AXObserverAddNotification(
+            observer, fixtureApp,
+            kAXFocusedUIElementChangedNotification as CFString,
+            Unmanaged.passUnretained(self).toOpaque())
+
+        guard subscription == .success else {
+            log.error(
+                "Could not subscribe to focus changes: \(subscription.rawValue)"
+            )
+            return
+        }
+
+        CFRunLoopAddSource(
+            CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer),
+            .commonModes)
+
+        updateFocusedElement(in: fixtureApp)
     }
 }
 
