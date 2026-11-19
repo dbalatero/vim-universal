@@ -108,7 +108,7 @@ extension FieldKey {
     }
 }
 
-public enum KeyHandlingDecision: Equatable {
+public enum KeyHandlingDecision: Equatable, Sendable {
     case passThrough
     case consume
     case deferInput
