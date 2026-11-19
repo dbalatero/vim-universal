@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import Carbon.HIToolbox
 import OSLog
 import SwiftUI
 import VimUniversalBridge
@@ -59,9 +60,156 @@ private func logFocusedElement(_ focusedElement: AXUIElement?) {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fixtureFocusObserver: AXObserver?
+
+    // TODO: clean up all this focus / keytap stuff and organize it somewhere
     private var currentFocusedElement: AXUIElement?
+    private var fixtureKeyTap: CFMachPort?
+    private var currentFieldSession: FieldSession?
+    private var currentFieldFacts: FieldInputFacts?
+
+    private func readFieldInputFacts(from element: AXUIElement)
+        -> FieldInputFacts?
+    {
+        // isPassword
+        var subroleValue: CFTypeRef?
+        let subroleStatus = AXUIElementCopyAttributeValue(
+            element, kAXSubroleAttribute as CFString, &subroleValue)
+
+        let isPassword: Bool
+        switch subroleStatus {
+        case .success:
+            guard let subrole = subroleValue as? String else { return nil }
+            isPassword = subrole == kAXSecureTextFieldSubrole
+        case .noValue, .attributeUnsupported:
+            isPassword = false
+        default:
+            return nil  // failed to inspect this element :(
+        }
+
+        if isPassword {
+            return FieldInputFacts(
+                canReadTextAndSelection: false, canSetSelection: false,
+                isPassword: true, composition: .unknown)
+        }
+
+        var names: CFArray?
+        let namesStatus = AXUIElementCopyAttributeNames(element, &names)
+        guard namesStatus == .success, let attributes = names as? [String]
+        else { return nil }
+
+        let hasSelection = attributes.contains(kAXSelectedTextRangeAttribute)
+        let canReadTextAndSelection =
+            hasSelection && attributes.contains(kAXValueAttribute)
+
+        var settable = DarwinBoolean(false)
+        if hasSelection {
+            let status = AXUIElementIsAttributeSettable(
+                element, kAXSelectedTextRangeAttribute as CFString, &settable)
+            switch status {
+            case .success: break
+            case .attributeUnsupported, .noValue: settable = false
+            default: return nil
+            }
+        }
+
+        return FieldInputFacts(
+            canReadTextAndSelection: canReadTextAndSelection,
+            canSetSelection: settable.boolValue,
+            isPassword: false,
+            composition: .unknown
+        )
+    }
+
+    private func handleFixtureEscape() {
+        guard let session = currentFieldSession,
+            let element = currentFocusedElement
+        else {
+            return
+        }
+
+        guard let focusedElementFacts = currentFieldFacts
+        else {
+            return
+        }
+
+        do {
+            let response = try session.submitKey(
+                .escape,
+                facts: focusedElementFacts
+            )
+
+            let decision = String(describing: response.decision)
+            log.notice(
+                "Escape: \(decision, privacy: .public), requests: \(response.update.requests.count)"
+            )
+            DispatchQueue.main.async {
+                do {
+                    let update = try session.fulfillRequests(
+                        response.update, on: element)
+                    if let failure = update.failure {
+                        log.error(
+                            "Escape failed: \(String(describing: failure), privacy: .public)"
+                        )
+                    } else {
+                        log.notice(
+                            "After Escape: mode=\(String(describing: update.uiState.mode), privacy: .public)"
+                        )
+                    }
+                } catch {
+                    log.error(
+                        "Could not fulfill Escape requests: \(error)"
+                    )
+                }
+            }
+        } catch {
+            log.error("Could not submit Escape: \(error)")
+        }
+    }
+
+    private func installKeyListener(for pid: pid_t) {
+        let keyDownMask = CGEventMask(1) << CGEventType.keyDown.rawValue
+
+        let tap = CGEvent.tapCreateForPid(
+            pid: pid,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: keyDownMask,
+            callback: { _, type, event, context in
+                guard let context else {
+                    return Unmanaged.passUnretained(event)
+                }
+
+                // We have to sneak AppDelegate into this callback function via
+                // userInfo, because it cannot directly access `self` from here.
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(context)
+                    .takeUnretainedValue()
+
+                if type == .keyDown,
+                    event.getIntegerValueField(.keyboardEventKeycode)
+                        == Int64(kVK_Escape),
+                    event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+                {
+                    // The tap source is installed on the main run loop.
+                    MainActor.assumeIsolated { delegate.handleFixtureEscape() }
+                }
+
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque(),
+        )
+
+        guard let tap else {
+            log.error("Could not create fixture key tap")
+            return
+        }
+
+        fixtureKeyTap = tap
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
 
     private func updateFocusedElement(in fixtureApp: AXUIElement) {
         do {
@@ -73,11 +221,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             currentFocusedElement = focused
+            currentFieldSession = nil
+            currentFieldFacts = nil
             logFocusedElement(focused)
+
+            guard let focused else { return }
+
+            var roleValue: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(
+                focused, kAXRoleAttribute as CFString, &roleValue)
+
+            guard status == .success, let role = roleValue as? String,
+                role == kAXTextFieldRole || role == kAXTextAreaRole
+            else { return }
+
+            guard let facts = readFieldInputFacts(from: focused)
+            else { return }
+
+            do {
+                currentFieldSession = try FieldSession()
+                currentFieldFacts = facts
+            } catch {
+                log.error("error initializing FieldSession")
+            }
         } catch {
             log.error(
                 "Could not read focused element: \(error.status.rawValue)")
         }
+
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(
@@ -127,9 +298,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let delegate = Unmanaged<AppDelegate>.fromOpaque(context)
                     .takeUnretainedValue()
-                delegate.updateFocusedElement(
-                    in: AXUIElementCreateApplication(pid))
+                MainActor.assumeIsolated {
+                    delegate.updateFocusedElement(
+                        in: AXUIElementCreateApplication(pid))
+                }
             }, &fixtureFocusObserver)
+
+        installKeyListener(for: fixture.processIdentifier)
 
         guard status == .success, let observer = fixtureFocusObserver else {
             log.error(
@@ -155,19 +330,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .commonModes)
 
         updateFocusedElement(in: fixtureApp)
-        guard let currentFocusedElement else {
-            log.notice(
-                "Motion spike: focus an editable fixture field, then relaunch")
-            return
-        }
+        // guard let currentFocusedElement else {
+        //     log.notice(
+        //         "Motion spike: focus an editable fixture field, then relaunch")
+        //     return
+        // }
 
-        do {
-            try runFixtureMotionSpike(on: currentFocusedElement)
-        } catch {
-            log.error(
-                "Motion spike failed: \(String(describing: error), privacy: .public)"
-            )
-        }
+        // do {
+        //     try runFixtureMotionSpike(on: currentFocusedElement)
+        // } catch {
+        //     log.error(
+        //         "Motion spike failed: \(String(describing: error), privacy: .public)"
+        //     )
+        // }
     }
 }
 
