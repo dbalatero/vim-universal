@@ -65,9 +65,11 @@ final class FieldSessionController {
 }
 ```
 
-- **On focus change**, re-read the focused element. The spike sometimes
-  received a window notification and a field notification for one click.
-  Use `CFEqual` to recognize the same AX element and keep its session.
+- **On focus change**, the AX observer re-reads focus and forwards the
+  observed field to the controller. The controller asks the adapter
+  whether it represents the same field and keeps the session if so.
+  AX adapters compare elements with `CFEqual`; test adapters compare
+  their underlying views by identity. Two wrappers can name one field.
   On a new field, retire the previous session and hide its statusline.
   If we cannot confirm the target, let typing through.
 - **On `handleKey(_:modifiers:)`**, send the key and cached facts to
@@ -108,6 +110,8 @@ The adapter reads the field for editing and supplies bounds for the panel.
 
 ```swift
 protocol FieldAdapter {
+    // Compare the underlying targets across repeated focus observations.
+    func representsSameField(as other: any FieldAdapter) -> Bool
     // Locate the visible part of the field in screen points.
     func readVisibleBounds() -> CGRect?
     // Read the capabilities and input state Rust uses to decide eligibility.
@@ -142,6 +146,23 @@ sequenceDiagram
     C->>F: Set caret and read it back
     C->>R: Reply with observed range (3, 0)
 ```
+
+## How would delete, yank, and change fit?
+
+Take `dw`. Rust buffers `d`; once `w` completes the command, Rust asks
+for a snapshot, computes the word range, and requests a range deletion.
+Swift executes the edit on the bound field and reports what happened.
+Rust can yank plain text from that same snapshot into a register. For
+`cw`, Rust can enter Insert after the deletion is confirmed.
+
+Add the range-edit request when we implement the first operator.
+The host determines how Swift fulfills it. A native adapter can select
+the range through AX and send native Delete to preserve host undo.
+A browser adapter can use document positions when AX offsets cannot
+locate the range reliably. Choose a supported route before dispatch.
+If completion is uncertain, report it to Rust: retrying through a
+second route could delete twice.
+[Editing interface research](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/EDITING_PORT.md)
 
 ## Which hosts can use this?
 
@@ -213,7 +234,9 @@ visible and measure the cost before choosing an interval.
    through, and deliver it to the view’s native editing API. Assert
    that the view contains `a😀xi`.
 
-Keep the harness in the test target. Next, repeat a focus notification
+The harness calls `focusChanged(to:)` and `handleKey(_:modifiers:)`
+directly. It supplies a field adapter and neutral keys; only the live
+event tap needs to translate a `CGEvent`. Keep the harness in the test target. Next, repeat a focus notification
 mid-prefix and switch fields before a queued caret write. Those cases
 exercise session ownership with two in-memory views. Keep the separate
 fixture app for what only the live boundary can show us: AX focus and
