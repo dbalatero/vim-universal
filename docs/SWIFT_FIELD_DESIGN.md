@@ -98,11 +98,10 @@ event through. This covers the gap between an app switch and its AX
 notification without looking up bundle names on every keystroke.
 [Workspace activation](https://developer.apple.com/documentation/appkit/nsworkspace/didactivateapplicationnotification)
 
-A full-screen editor can still contain a supported field. For games,
-start with the same bundle-ID exclusions. Automatic Game Mode detection
-remains open: the research has no verified signal for another process,
-and macOS lets the user turn Game Mode off while a game stays full screen.
-[Apple’s Game Mode guide](https://support.apple.com/en-us/105118)
+Gameplay passes through whenever there is no eligible focused text field.
+A game chat box that exposes a supported text field follows the usual
+entry rules. To exclude a whole game, add its bundle ID to the blocklist.
+This design needs no Game Mode or full-screen check.
 
 ## What does a field adapter do?
 
@@ -147,6 +146,14 @@ sequenceDiagram
     C->>R: Reply with observed range (3, 0)
 ```
 
+## What changes when Rust learns a new motion?
+
+A plain-text word motion (`w`) should take only a Rust change. Swift
+already forwards the character. In Normal mode Rust consumes the key,
+requests a snapshot, computes the next word’s UTF-16 offset, and sends
+the existing caret request. Swift moves the caret and reports where it
+landed, exactly as it does for `f`.
+
 ## How would delete, yank, and change fit?
 
 Take `dw`. Rust buffers `d`; once `w` completes the command, Rust asks
@@ -155,7 +162,8 @@ Swift executes the edit on the bound field and reports what happened.
 Rust can yank plain text from that same snapshot into a register. For
 `cw`, Rust can enter Insert after the deletion is confirmed.
 
-Add the range-edit request when we implement the first operator.
+Add range deletion to the bridge and adapter once, when the first edit
+needs it. Rust can then reuse it for both delete and change.
 The host determines how Swift fulfills it. A native adapter can select
 the range through AX and send native Delete to preserve host undo.
 A browser adapter can use document positions when AX offsets cannot
