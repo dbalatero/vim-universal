@@ -1,54 +1,43 @@
 # Swift field sessions
 
-How should one physical key reach a Rust session, change a field in another app, and update a statusline without stealing focus? The example throughout this proposal is a field containing `a😀i`. With the caret just before the emoji, type **Esc f i i x**. The first `i` completes the find. The second enters Insert mode. The host inserts `x`, leaving `a😀xi`.
+The first integration test should let us press Escape, then `f i`,
+and watch the caret move in an ordinary AppKit text view. The same
+Swift code should drive that motion in another app. Only the way we
+read and change the field needs to vary.
 
-## What the spikes tell us
-
-**Native fields.** In the research spike, a Core Graphics event tap captured `f` and its target character. Swift read the field’s text and selection through Accessibility (AX), Rust found the destination, and Swift set the selection through AX. For delete and undo, Swift sent native input so the host performed the edit and owned its undo history. In the current app we have exercised the find path on a live fixture with physical keys and verified caret readback. Delete and undo are research evidence for later operations. [Native spike](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/PROTOTYPE_SLICE.md)
-
-**Google Docs.** The default input exposed a proxy even while typing changed the document. Enabling braille support exposed document text through AX. Paragraph separators appeared in that text but consumed no positions in the numeric selection range. Beyond a paragraph break, using a text offset directly could place the caret at the wrong character. Five sampled plain-text flows succeeded with independent export checks after accounting for the representation. A readable string and a writable range are therefore insufficient evidence that a field supports our motions. [Google Docs findings](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/GOOGLE_DOCS_BRAILLE.md)
-
-**Design consequence.** Start with AX plus native input for qualified macOS fields. Where the interaction requires reliable document identity, structured selections, or composition events, a browser extension can supply those facts and execute operations against its document. Both use the same Rust command semantics. If we cannot establish a safe target and route before taking over, ordinary typing passes through. Once a mutation is dispatched, uncertain completion needs recovery before a retry. [Research summary](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/WORLD_SUMMARY.md)
-
-## Objects and ownership
+## Who owns a focused field?
 
 ```mermaid
 flowchart LR
-    Keys[KeyEventListener] -->|key and modifiers| Controller[FieldSessionController]
-    Focus[FocusObserver] -->|target changed| Controller
-    Controller -->|owns one| Active[ActiveField]
-    Active --> Session[FieldSession]
-    Active --> Adapter[FieldAdapter]
-    Session <-->|C ABI| Rust[Rust session]
-    Adapter --> AX[AXFieldAdapter]
-    Adapter --> Test[TextViewFieldAdapter in tests]
-    Controller -->|session identity and UI state| Status[FieldStatusline]
-    Active -. visible field bounds .-> Status
+    Tap[Event tap] -->|key and modifiers| Controller[FieldSessionController]
+    Focus[AX focus observer] -->|focused field| Controller
+    Controller <-->|keys, requests, replies| Session[FieldSession / Rust]
+    Controller -->|read or move caret| Field[FieldAdapter]
+    Controller -->|UI state and field bounds| Panel[Statusline]
 ```
 
-`FieldSession` and the request and response types already exist. The other names describe proposed responsibilities. They can live in the existing Swift targets.
+Keep the event tap and focus observer in `AppDelegate` for now. Extract
+one `FieldSessionController` so both callbacks and tests can drive it.
+It holds the current field adapter, its cached input facts, and one
+existing `FieldSession`. The session owns the Rust handle.
 
-### KeyEventListener and FocusObserver
+- **On focus change**, re-read the focused element. The spike sometimes
+  received a window notification and a field notification for one click.
+  Use `CFEqual` to recognize the same AX element and keep its session.
+  On a new field, retire the previous session and hide its statusline.
+  If we cannot confirm the target, let typing through.
+- **On `handleKey(_:modifiers:)`**, send the key and cached facts to
+  `FieldSession.submitKey`. Return Rust’s pass/consume decision to the
+  tap immediately. Schedule any field work outside the callback.
+- **On a platform request**, use the field and session captured for
+  that key. Check the target again before a write. Send the outcome
+  to the originating session with the request’s session and operation
+  IDs. Process any requests in the reply the same way. An old reply
+  must never move the new field’s caret or redraw its panel.
 
-`KeyEventListener` owns the event tap. Its callback translates a macOS event into a `FieldKey` and modifiers, calls `controller.handleKey(_:modifiers:)`, and immediately applies Rust’s pass or consume decision. Unsupported input passes through. Snapshot reads, caret writes, and geometry queries happen outside the callback.
+## What does a field adapter do?
 
-`FocusObserver` owns the AX observer and re-reads the focused element when notified. The spike saw both window and field notifications for one focus change. Its output is `controller.focusChanged(to:)` with an identified field candidate, or a confirmed loss of focus. A failed AX query is a separate outcome. Reading a notification’s label alone cannot establish which field is active.
-
-### FieldSessionController and ActiveField
-
-`FieldSessionController` owns at most one `ActiveField`. That binding groups target identity, adapter, last observed input facts, and the Swift `FieldSession` that owns the Rust handle. Keeping them together prevents a new field from inheriting the old field’s mode, pending command, or facts.
-
-| Proposed method | Responsibility |
-|---|---|
-| `focusChanged(to:)` | Preserve the binding for duplicate focus observations. On replacement or confirmed blur, retire the old binding and hide its statusline. For AX, compare element identity with `CFEqual`. |
-| `handleKey(_:modifiers:)` | Submit the neutral key and cached facts. Publish the immediate UI update and return the key decision. Schedule any requests against the binding captured at keypress time. |
-| `fulfill(_:for:)` | Read or write the captured field, reply to the originating Rust session with the original session and operation IDs, and process the resulting update. Publish UI only while that binding is current. |
-
-Before dispatching a deferred write, check that the binding still owns the target. If focus has moved, report the appropriate unavailable or refused outcome. If a write was already dispatched, its readback still belongs to the original operation. A late reply must never move the new field’s caret or redraw its statusline. Rust owns command sequencing and recovery policy.
-
-### FieldAdapter
-
-An adapter instance represents one concrete field. This is the interface I’d try for the current snapshot and find operations:
+For the find motion, these three methods cover the field work:
 
 ```swift
 protocol FieldAdapter {
@@ -58,62 +47,75 @@ protocol FieldAdapter {
 }
 ```
 
-`AXFieldAdapter` retains the AX element. It checks the secure subrole before reading contents, observes available text and selection attributes, and checks whether the selection is writable. Composition may be unknown. A snapshot carries text and selection in the session’s UTF-16 coordinate domain. Setting a caret includes reading back the actual selection so Rust can verify it.
+The AX implementation wraps one element. Check the secure subrole
+before reading text. A snapshot returns text and selection in UTF-16
+units. After setting the caret, read the selection back so Rust can
+check where it landed. The test implementation wraps one `NSTextView`.
 
-A technique can change inside an adapter. An AX adapter might use numeric ranges for a verified control or text markers where a mapping has been established. A future delete request might select a range and send native input to preserve host undo. A browser adapter would bind requests to a specific document and field and translate document positions at its boundary. Add each operation when we can specify both its target and how to tell whether it completed. [Editing interface research](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/EDITING_PORT.md)
-
-### FieldStatusline
-
-One click-through, nonactivating panel has two inputs: Rust’s `SessionUiState` and the active field’s visible bounds in screen points. Proposed calls are `show(state:anchoredTo:)`, `reposition(to:)`, and `hide()`. Show the strip below the field, move it above when needed, and hide it on Insert, blur, or unavailable geometry. Editing can continue without a usable frame. A geometry result is accepted only for the session that requested it. [Statusline prototype and placement evidence](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/FIELD_STATUSLINE.md)
-
-Confirmed Normal entry shows `NORMAL`. The immediate response to `f` shows `NORMAL f` even though Rust requests no platform work. Completing the find clears the pending text. The next standalone `i` hides the strip. Visual can use the same presentation path once the engine exposes that mode.
-
-## One find across the objects
-
-In this diagram Rust has already confirmed Normal mode. Each key decision returns to the listener before the controller performs the requested AX work.
+Here is what happens with the caret on `a` in Normal mode:
 
 ```mermaid
 sequenceDiagram
-    participant K as Key listener
     participant C as Controller
     participant R as FieldSession / Rust
-    participant F as Captured field adapter
-    participant S as Statusline
-    K->>C: f
-    C->>R: submitKey(f, facts)
-    R-->>C: consume, pending f, no requests
-    C-->>K: consume
-    C->>S: NORMAL f
-    K->>C: i
-    C->>R: submitKey(i, facts)
-    R-->>C: consume, pending cleared, read snapshot
-    C-->>K: consume
-    C->>S: NORMAL
-    C->>F: readSnapshot()
-    F-->>C: a😀i, selection (0, 0)
-    C->>R: replyToSnapshot(ids, snapshot)
-    R-->>C: set caret to UTF-16 offset 3
-    C->>F: setCaret(atUTF16Offset: 3)
-    F-->>C: finished, observed (3, 0)
-    C->>R: replyToCaretChange(ids, readback)
-    R-->>C: verified Normal mode
+    participant F as Field adapter
+    C->>R: Submit f
+    R-->>C: Consume, pending f, no requests
+    C->>R: Submit i
+    R-->>C: Consume, read snapshot
+    C->>F: Read text and selection
+    F-->>C: a😀i, range (0, 0)
+    C->>R: Reply with snapshot
+    R-->>C: Set caret to UTF-16 offset 3
+    C->>F: Set caret and read it back
+    C->>R: Reply with observed range (3, 0)
 ```
 
-## Integration tests without launching two apps
+## Which hosts can use this?
 
-Use a test-only `TextViewFieldAdapter` around an in-memory `NSTextView` on the main actor. Drive the real controller, Swift bridge, Rust session, and request loop. The harness supplies focus and neutral keys, delivers pass-through characters using the view’s native editing API, and records statusline updates. Assert directly against the view’s text and selected range. No event tap, AX permission, or second process is needed for this suite.
+The native spike used AX to read text and move the selection. For
+delete and undo it sent native input so the host owned the edit and
+its undo history. Add those operations when Rust requests them.
+[Native spike](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/PROTOTYPE_SLICE.md)
 
-| Test | What to observe |
-|---|---|
-| Esc f i i x on `a😀i`, starting at offset 1 | Escape readback at 0, pending f with no snapshot, find readback at 3, then Insert and native text `a😀xi`. |
-| Duplicate focus after f | Same session and pending f. The next i still completes the find. |
-| Switch from field A to B before a scheduled request runs | No write to B from A’s operation. A late result cannot restore A’s statusline. |
-| Statusline loses geometry while a field remains active | Panel hides. The field keeps its session and can finish the motion. |
+Google Docs exposed a proxy field by default. With braille support
+enabled, AX exposed paragraph breaks in the text that occupied no
+positions in the selection range. Five plain-text flows worked once
+the spike accounted for that difference. Each adapter must establish
+how its host maps text to positions before moving a caret.
+[Google Docs findings](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/GOOGLE_DOCS_BRAILLE.md)
 
-Keep a small two-process fixture suite for behavior only the real macOS boundary exercises: AX discovery and readback, field-editor focus, key suppression and pass-through, and panel placement and click-through. Use the fixture’s own AppKit readout as an independent witness. The in-memory suite should carry most day-to-day behavior coverage.
+Start with verified AX fields. Use a browser extension when a host
+requires document identity, structured selections, or composition
+events that AX cannot supply reliably. Rust still interprets the keys.
+[Research summary](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/WORLD_SUMMARY.md)
 
-## Decisions to review
+## Where does the statusline fit?
 
-- Should visible bounds be a method on the field adapter or a separate geometry provider keyed by target identity?
-- Which observations invalidate cached input facts while focus stays on the same field?
-- What outcome should the controller send for a focus change before dispatch versus one during an outstanding write?
+Use one click-through panel that leaves keyboard focus in the host.
+Give it Rust’s latest UI state and the current field’s visible screen
+bounds. Place it below the field, or above if there is no room. After
+`f` it shows **NORMAL f**, even though there was no field request.
+After the find it shows **NORMAL**. Visual mode can use the same path
+when Rust exposes it. Hide the panel on Insert, focus loss, or missing
+geometry. Losing geometry alone should leave editing available.
+[Statusline spike](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/FIELD_STATUSLINE.md)
+
+## What should we test first?
+
+1. Construct an `NSTextView` on the main actor with text `a😀i` and a
+   collapsed selection at UTF-16 offset 1. Focus it through the
+   controller. Use the real Swift bridge and Rust session throughout.
+2. Send Escape, then `f`, then `i`. Assert the view’s caret goes to 0
+   on Normal entry, the prefix publishes pending `f` without a snapshot,
+   and the completed find lands at 3.
+3. Send another `i` to enter Insert. Send `x`, check that it passes
+   through, and deliver it to the view’s native editing API. Assert
+   that the view contains `a😀xi`.
+
+Keep the harness in the test target. Next, repeat a focus notification
+mid-prefix and switch fields before a queued caret write. Those cases
+exercise session ownership with two in-memory views. Keep the separate
+fixture app for what only the live boundary can show us: AX focus and
+readback, physical key suppression, and panel placement without stealing
+focus.
