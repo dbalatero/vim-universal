@@ -5,6 +5,24 @@ and watch the caret move in an ordinary AppKit text view. The same
 Swift code should drive that motion in another app. Only the way we
 read and change the field needs to vary.
 
+## Implementation checklist
+
+- [ ] Extract the AX field adapter. Move the facts read from
+  `VimUniversalApp.swift` and the snapshot, caret write, and readback
+  from `FixtureMotionSpike.swift` onto the adapter.
+- [ ] Extract the controller. Move focused-session ownership, duplicate
+  focus handling, key submission, and the request loop behind it. Keep
+  the fixture’s event tap and AX observer in `AppDelegate`.
+- [ ] Verify the extraction in the existing fixture. Run the bridge tests,
+  then try Escape, `f i`, and `i` followed by ordinary typing.
+- [ ] Drive that same sequence through the controller with an in-memory
+  `NSTextView`. Cover duplicate focus and switching fields before a queued write.
+- [ ] Replace the fixture PID tap with a session tap. Follow the foreground
+  app and apply the bundle-ID blocklist.
+- [ ] Wire the statusline to session updates and visible field bounds.
+- [ ] Check the live macOS boundary: key suppression and pass-through across
+  app switches, plus panel placement, scrolling, and click-through.
+
 ## Who owns a focused field?
 
 ```mermaid
