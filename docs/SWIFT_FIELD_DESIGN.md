@@ -28,26 +28,39 @@ Proposed Swift signatures (method bodies and initializers omitted):
 
 ```swift
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // Routes focus changes and keys to the active field.
     private let controller: FieldSessionController
+    // Keeps the session-wide keyboard tap alive.
     private var keyTap: CFMachPort?
+    // Watches for focus changes in the foreground app.
     private var focusObserver: AXObserver?
 
+    // Switch focus observation when the foreground app changes.
     private func observeFrontmostApp(_ app: NSRunningApplication?)
+    // Read current AX focus and tell the controller which field has it.
     private func updateFocusedElement(in app: AXUIElement)
 }
 
 final class FieldSessionController {
     private struct FocusedField {
+        // Reads and updates this host field.
         let adapter: any FieldAdapter
+        // Owns the Rust session for this field.
         let session: FieldSession
+        // Caches field capabilities for the next keypress.
         var facts: FieldInputFacts
     }
 
+    // Binds field access and Vim state for the current target.
     private var focused: FocusedField?
+    // Shares one status panel across focused fields.
     private let statusline: FieldStatusline
 
+    // Keep the session on duplicate focus, replace it on a switch, or clear it on blur.
     func focusChanged(to field: (any FieldAdapter)?)
+    // Ask Rust whether to pass or consume this key.
     func handleKey(_ key: FieldKey, modifiers: KeyModifiers) -> KeyHandlingDecision
+    // Publish current UI state and fulfill requests for their originating field.
     private func apply(_ update: FieldSessionUpdate, for field: FocusedField)
 }
 ```
@@ -95,9 +108,13 @@ The adapter reads the field for editing and supplies bounds for the panel.
 
 ```swift
 protocol FieldAdapter {
+    // Locate the visible part of the field in screen points.
     func readVisibleBounds() -> CGRect?
+    // Read the capabilities and input state Rust uses to decide eligibility.
     func readInputFacts() -> FieldInputFacts?
+    // Read the text and its UTF-16 selection together.
     func readSnapshot() -> FieldSnapshotOutcome
+    // Move the caret and report the observed selection.
     func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome
 }
 ```
@@ -157,10 +174,14 @@ the panel. Visual can use the same path once Rust exposes it.
 ```swift
 @MainActor
 final class FieldStatusline {
+    // Displays the statusline without taking keyboard focus.
     private let panel: NSPanel
+    // Displays the Vim mode and pending input.
     private let label: NSTextField
 
+    // Render the latest state beside the visible field.
     func show(_ state: SessionUiState, at visibleFieldBounds: CGRect)
+    // Dismiss the panel until a field needs it again.
     func hide()
 }
 ```
