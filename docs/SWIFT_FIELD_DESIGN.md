@@ -9,17 +9,48 @@ read and change the field needs to vary.
 
 ```mermaid
 flowchart LR
-    Tap[Event tap] -->|key and modifiers| Controller[FieldSessionController]
-    Focus[AX focus observer] -->|focused field| Controller
-    Controller <-->|keys, requests, replies| Session[FieldSession / Rust]
-    Controller -->|read or move caret| Field[FieldAdapter]
-    Controller -->|UI state and field bounds| Panel[Statusline]
+    subgraph Swift
+        Delegate[AppDelegate: event tap and focus observer] --> Controller[FieldSessionController]
+        Controller <-->|keys and updates| Bridge[FieldSession]
+        Controller <-->|text and selection| Adapter[FieldAdapter]
+        Controller -->|UI state and bounds| Panel[FieldStatusline]
+    end
+    Bridge <-->|C ABI| Rust[Rust session]
+    Adapter <-->|AX| Host[Focused host field]
 ```
 
-Keep the event tap and focus observer in `AppDelegate` for now. Extract
-one `FieldSessionController` so both callbacks and tests can drive it.
-It holds the current field adapter, its cached input facts, and one
-existing `FieldSession`. The session owns the Rust handle.
+`AppDelegate` owns one controller for the life of the app. The controller
+owns one panel and at most one field session. Moving from field A to B
+replaces the adapter, facts, and session together. Returning to A starts
+a fresh session in Insert. Duplicate notifications for A keep its session.
+
+Proposed Swift signatures (method bodies and initializers omitted):
+
+```swift
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let controller: FieldSessionController
+    private var keyTap: CFMachPort?
+    private var focusObserver: AXObserver?
+
+    private func observeFrontmostApp(_ app: NSRunningApplication?)
+    private func updateFocusedElement(in app: AXUIElement)
+}
+
+final class FieldSessionController {
+    private struct FocusedField {
+        let adapter: any FieldAdapter
+        let session: FieldSession
+        var facts: FieldInputFacts
+    }
+
+    private var focused: FocusedField?
+    private let statusline: FieldStatusline
+
+    func focusChanged(to field: (any FieldAdapter)?)
+    func handleKey(_ key: FieldKey, modifiers: KeyModifiers) -> KeyHandlingDecision
+    private func apply(_ update: FieldSessionUpdate, for field: FocusedField)
+}
+```
 
 - **On focus change**, re-read the focused element. The spike sometimes
   received a window notification and a field notification for one click.
@@ -35,12 +66,36 @@ existing `FieldSession`. The session owns the Rust handle.
   IDs. Process any requests in the reply the same way. An old reply
   must never move the new field’s caret or redraw its panel.
 
+## Which app gets the key?
+
+Today the fixture uses `CGEvent.tapCreateForPid`. For the app, install
+one `.cgSessionEventTap` and follow the foreground app with
+`NSWorkspace`. The research spike already used a session tap with a
+foreground PID check. The AX observer still belongs to one process.
+[Event tap locations](https://developer.apple.com/documentation/coregraphics/cgeventtaplocation) · [Research tap](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/Sources/VimProbe/SlicePrototype.swift)
+
+At startup and on activation, retire the previous app’s binding. Check
+the new app’s bundle ID against a hardcoded set (start with Terminal
+and VS Code). For an allowed app, install its AX observer and read its
+current focus. Before consuming a key, confirm the frontmost PID still
+matches the bound app. While identity or focus is uncertain, pass the
+event through. This covers the gap between an app switch and its AX
+notification without looking up bundle names on every keystroke.
+[Workspace activation](https://developer.apple.com/documentation/appkit/nsworkspace/didactivateapplicationnotification)
+
+A full-screen editor can still contain a supported field. For games,
+start with the same bundle-ID exclusions. Automatic Game Mode detection
+remains open: the research has no verified signal for another process,
+and macOS lets the user turn Game Mode off while a game stays full screen.
+[Apple’s Game Mode guide](https://support.apple.com/en-us/105118)
+
 ## What does a field adapter do?
 
-For the find motion, these three methods cover the field work:
+The adapter reads the field for editing and supplies bounds for the panel.
 
 ```swift
 protocol FieldAdapter {
+    func readVisibleBounds() -> CGRect?
     func readInputFacts() -> FieldInputFacts?
     func readSnapshot() -> FieldSnapshotOutcome
     func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome
@@ -92,13 +147,37 @@ events that AX cannot supply reliably. Rust still interprets the keys.
 
 ## Where does the statusline fit?
 
-Use one click-through panel that leaves keyboard focus in the host.
-Give it Rust’s latest UI state and the current field’s visible screen
-bounds. Place it below the field, or above if there is no room. After
-`f` it shows **NORMAL f**, even though there was no field request.
-After the find it shows **NORMAL**. Visual mode can use the same path
-when Rust exposes it. Hide the panel on Insert, focus loss, or missing
-geometry. Losing geometry alone should leave editing available.
+The controller owns one reusable, click-through panel. Its `apply`
+method takes the UI state from **every** key response and request reply.
+If the originating session is still current, it passes that state to
+the panel on the main actor. A prefix such as `f` produces **NORMAL f**
+even when there are zero requests. Confirmed Insert or focus loss hides
+the panel. Visual can use the same path once Rust exposes it.
+
+```swift
+@MainActor
+final class FieldStatusline {
+    private let panel: NSPanel
+    private let label: NSTextField
+
+    func show(_ state: SessionUiState, at visibleFieldBounds: CGRect)
+    func hide()
+}
+```
+
+The panel lives in our process. To follow a field in another app, Swift
+must move the panel when the field moves. When the panel is visible,
+have the adapter report the field frame clipped to its scroll area and
+window, in AppKit screen points. Refresh on window movement, resizing,
+and scrolling where the host provides notifications. Coalesce reads
+outside the key callback and discard results for a retired session.
+Place the panel below the field, or above when space is tight. Hide it
+when the visible frame disappears.
+
+The prototype polled every 30 ms and verified native window movement and
+click-through. Nested scrolling still needs a live fixture test. If a
+host misses scroll notifications, try polling only while its panel is
+visible and measure the cost before choosing an interval.
 [Statusline spike](https://github.com/dbalatero/vim-experiments/blob/2e821e3956e98be0e26ccf2d9b42f874bd8ee03e/research/FIELD_STATUSLINE.md)
 
 ## What should we test first?
