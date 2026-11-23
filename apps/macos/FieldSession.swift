@@ -69,6 +69,7 @@ public enum SessionError: Error {
     case invalidKeyDecision(UInt32)
     case invalidRequestType(UInt32)
     case invalidSessionFailure(UInt32)
+    case unexpectedRequestCount(Int)
 }
 
 public enum FieldKey {

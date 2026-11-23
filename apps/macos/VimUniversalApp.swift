@@ -62,76 +62,11 @@ private func logFocusedElement(_ focusedElement: AXUIElement?) {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var fixtureFocusObserver: AXObserver?
+    private let controller: FieldSessionController = FieldSessionController()
 
     // TODO: clean up all this focus / keytap stuff and organize it somewhere
-    private var currentFocusedElement: AXUIElement?
-    private var fixtureKeyTap: CFMachPort?
-    private var currentFieldSession: FieldSession?
-    private var currentFieldFacts: FieldInputFacts?
-
-    private func readFieldInputFacts(from element: AXUIElement)
-        -> FieldInputFacts?
-    {
-        // TODO: replace this method entirely
-        return AXFieldAdapter(element).readInputFacts()
-    }
-
-    private func handleFixtureKey(_ key: FieldKey) -> KeyHandlingDecision {
-        guard let session = currentFieldSession,
-            let element = currentFocusedElement
-        else {
-            return KeyHandlingDecision.passThrough
-        }
-
-        guard let focusedElementFacts = currentFieldFacts
-        else {
-            return KeyHandlingDecision.passThrough
-        }
-
-        let keyKind: String
-        switch key {
-        case .escape: keyKind = "Escape"
-        case .character: keyKind = "Character"
-        }
-
-        do {
-            let response = try session.submitKey(
-                key,
-                facts: focusedElementFacts
-            )
-
-            let decision = String(describing: response.decision)
-            log.notice(
-                "\(keyKind, privacy: .public): \(decision, privacy: .public), requests: \(response.update.requests.count)"
-            )
-            DispatchQueue.main.async {
-                do {
-                    let update = try session.fulfillRequests(
-                        response.update, on: element)
-                    if let failure = update.failure {
-                        log.error(
-                            "\(keyKind, privacy: .public) failed: \(String(describing: failure), privacy: .public)"
-                        )
-                    } else {
-                        log.notice(
-                            "After \(keyKind, privacy: .public): mode=\(String(describing: update.uiState.mode), privacy: .public)"
-                        )
-                    }
-                } catch {
-                    log.error(
-                        "Could not fulfill \(keyKind, privacy: .public) requests: \(error)"
-                    )
-                }
-            }
-
-            return response.decision
-        } catch {
-            log.error("Could not submit \(keyKind, privacy: .public): \(error)")
-        }
-
-        return KeyHandlingDecision.passThrough
-    }
+    private var focusObserver: AXObserver?
+    private var keyTap: CFMachPort?
 
     private func installKeyListener(for pid: pid_t) {
         let keyDownMask = CGEventMask(1) << CGEventType.keyDown.rawValue
@@ -178,7 +113,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     // The tap source is installed on the main run loop.
                     let decision = MainActor.assumeIsolated {
-                        delegate.handleFixtureKey(fieldKey)
+                        // TODO: pass through modifiers
+                        delegate.controller.handleKey(fieldKey)
                     }
 
                     // If we decide to consume the key, don't allow the key press
@@ -196,49 +132,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        fixtureKeyTap = tap
+        keyTap = tap
         let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
 
-    private func updateFocusedElement(in fixtureApp: AXUIElement) {
+    private func updateFocusedElement(in containerElement: AXUIElement) {
+        let focused: AXUIElement?
         do {
-            let focused = try readFocusedElement(in: fixtureApp)
-            if let currentFocusedElement, let focused {
-                guard !CFEqual(currentFocusedElement, focused) else { return }
-            } else if currentFocusedElement == nil && focused == nil {
-                return
-            }
-
-            currentFocusedElement = focused
-            currentFieldSession = nil
-            currentFieldFacts = nil
-            logFocusedElement(focused)
-
-            guard let focused else { return }
-
-            var roleValue: CFTypeRef?
-            let status = AXUIElementCopyAttributeValue(
-                focused, kAXRoleAttribute as CFString, &roleValue)
-
-            guard status == .success, let role = roleValue as? String,
-                role == kAXTextFieldRole || role == kAXTextAreaRole
-            else { return }
-
-            guard let facts = readFieldInputFacts(from: focused)
-            else { return }
-
-            do {
-                currentFieldSession = try FieldSession()
-                currentFieldFacts = facts
-            } catch {
-                log.error("error initializing FieldSession")
-            }
+            focused = try readFocusedElement(in: containerElement)
         } catch {
             log.error(
                 "Could not read focused element: \(error.status.rawValue)")
+            focused = nil
         }
 
+        logFocusedElement(focused)
+
+        do {
+            try controller.focusChanged(
+                to: AXFieldAdapter.fromAXUIElement(focused))
+        } catch {
+            log.error("Could not start field session: \(error)")
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(
@@ -292,11 +208,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     delegate.updateFocusedElement(
                         in: AXUIElementCreateApplication(pid))
                 }
-            }, &fixtureFocusObserver)
+            }, &focusObserver)
 
         installKeyListener(for: fixture.processIdentifier)
 
-        guard status == .success, let observer = fixtureFocusObserver else {
+        guard status == .success, let observer = focusObserver else {
             log.error(
                 "Could not create fixture focus observer: \(status.rawValue)")
             return
@@ -320,19 +236,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .commonModes)
 
         updateFocusedElement(in: fixtureApp)
-        // guard let currentFocusedElement else {
-        //     log.notice(
-        //         "Motion spike: focus an editable fixture field, then relaunch")
-        //     return
-        // }
-
-        // do {
-        //     try runFixtureMotionSpike(on: currentFocusedElement)
-        // } catch {
-        //     log.error(
-        //         "Motion spike failed: \(String(describing: error), privacy: .public)"
-        //     )
-        // }
     }
 }
 

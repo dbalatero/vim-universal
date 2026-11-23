@@ -24,6 +24,14 @@ public final class AXFieldAdapter: FieldAdapter {
         element = field
     }
 
+    public static func fromAXUIElement(_ element: AXUIElement?)
+        -> AXFieldAdapter?
+    {
+        guard let element else { return nil }
+
+        return isTextFieldOrArea(element) ? AXFieldAdapter(element) : nil
+    }
+
     /// Returns a CGRect in AppKit screen coordinates, measured in points.
     /// Y increases as it goes upwards; y = 0 is considered the bottom of
     /// the primary screen.
@@ -219,6 +227,20 @@ public final class AXFieldAdapter: FieldAdapter {
             isPassword: false,
             composition: readComposition()
         )
+    }
+
+    private static func isTextFieldOrArea(_ element: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+
+        guard
+            AXUIElementCopyAttributeValue(
+                element, kAXRoleAttribute as CFString, &value) == .success,
+            let role = value as? String
+        else {
+            return false
+        }
+
+        return role == kAXTextFieldRole || role == kAXTextAreaRole
     }
 
     private func readComposition() -> CompositionState {

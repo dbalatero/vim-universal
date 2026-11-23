@@ -1,0 +1,95 @@
+import AppKit
+import XCTest
+
+@testable import VimUniversalBridge
+
+@MainActor
+final class FieldSessionControllerTests: XCTestCase {
+    // MARK: - focusChanged
+
+    func testDuplicateFocusPreservesPendingFind() async throws {
+        let (element, editor) = try await testAXField(
+            "a😀i", selection: NSRange(location: 1, length: 0))
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(element))
+        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
+        try await waitForCaret(at: 0, in: editor)
+        XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .consume)
+
+        try controller.focusChanged(to: AXFieldAdapter(element))
+
+        XCTAssertEqual(controller.handleKey(.character("i"), modifiers: []), .consume)
+        try await waitForCaret(at: 3, in: editor)
+    }
+
+    func testSwitchingFieldsStartsTheNewFieldInInsertMode() async throws {
+        let first = try await testAXField("first", selection: NSRange(location: 1, length: 0))
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(first.element))
+        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
+        try await waitForCaret(at: 0, in: first.editor)
+
+        let second = try await testAXField("second")
+        try controller.focusChanged(to: AXFieldAdapter(second.element))
+
+        XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .passThrough)
+    }
+
+    func testEscapePassesThroughAfterBlur() async throws {
+        let field = try await testAXField("hello")
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(field.element))
+
+        try controller.focusChanged(to: nil)
+
+        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .passThrough)
+    }
+
+    // MARK: - handleKey
+
+    func testEscapePassesThroughWithoutAFocusedField() {
+        let controller = FieldSessionController()
+
+        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .passThrough)
+    }
+
+    func testControlEscapePassesThroughInInsertMode() async throws {
+        let field = try await testAXField("hello")
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(field.element))
+
+        XCTAssertEqual(controller.handleKey(.escape, modifiers: .control), .passThrough)
+    }
+
+    func testFindMovesTheCaretAndInsertReturnsTypingToTheHost() async throws {
+        let (element, editor) = try await testAXField(
+            "a😀i", multiline: true, selection: NSRange(location: 1, length: 0))
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(element))
+
+        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
+        try await waitForCaret(at: 0, in: editor)
+
+        XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .consume)
+        XCTAssertEqual(controller.handleKey(.character("i"), modifiers: []), .consume)
+        try await waitForCaret(at: 3, in: editor)
+
+        XCTAssertEqual(controller.handleKey(.character("i"), modifiers: []), .consume)
+        XCTAssertEqual(controller.handleKey(.character("x"), modifiers: []), .passThrough)
+        editor.insertText("x", replacementRange: editor.selectedRange())
+        XCTAssertEqual(editor.string, "a😀xi")
+    }
+}
+
+// A key decision returns before the requested AX work finishes.
+@MainActor
+private func waitForCaret(
+    at offset: Int, in editor: NSTextView, file: StaticString = #filePath, line: UInt = #line
+) async throws {
+    let expected = NSRange(location: offset, length: 0)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while editor.selectedRange() != expected && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(editor.selectedRange(), expected, file: file, line: line)
+}

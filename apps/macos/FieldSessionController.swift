@@ -1,0 +1,139 @@
+import Dispatch
+import OSLog
+
+private let log = Logger(
+    subsystem: "com.balatero.VimUniversal", category: "controller")
+
+@MainActor
+public class FieldSessionController {
+    private struct FocusedField {
+        // Reads and updates this host field.
+        let adapter: any FieldAdapter
+
+        // Owns the Rust session for this field.
+        let session: FieldSession
+
+        // Caches field capabilities for the next keypress.
+        var facts: FieldInputFacts
+    }
+
+    // Keeps track of the currently focused field
+    private var focused: FocusedField?
+
+    public init() {
+        focused = nil
+    }
+
+    public func focusChanged(to field: (any FieldAdapter)?) throws {
+        guard let field else {
+            focused = nil
+            return
+        }
+
+        // If field == focused, we don't want to reset FieldSession - simply
+        // ignore.
+        if let focused, focused.adapter.representsSameField(as: field) {
+            return
+        }
+
+        focused = nil
+        guard let facts = field.readInputFacts() else { return }
+
+        focused = FocusedField(
+            adapter: field,
+            session: try FieldSession(),
+            facts: facts
+        )
+    }
+
+    public func handleKey(_ key: FieldKey, modifiers: KeyModifiers = [])
+        -> KeyHandlingDecision
+    {
+        guard let focused else { return KeyHandlingDecision.passThrough }
+
+        let keyKind: String
+        switch key {
+        case .escape: keyKind = "Escape"
+        case .character: keyKind = "Character"
+        }
+
+        do {
+            let response = try focused.session.submitKey(
+                key,
+                modifiers: modifiers,
+                facts: focused.facts,
+            )
+
+            let decision = String(describing: response.decision)
+            log.notice(
+                "\(keyKind, privacy: .public): \(decision, privacy: .public), requests: \(response.update.requests.count)"
+            )
+            DispatchQueue.main.async {
+                do {
+                    let update = try self.fulfillPlatformRequests(
+                        in: response.update, for: focused)
+
+                    if let failure = update.failure {
+                        log.error(
+                            "\(keyKind, privacy: .public) failed: \(String(describing: failure), privacy: .public)"
+                        )
+                    } else {
+                        log.notice(
+                            "After \(keyKind, privacy: .public): mode=\(String(describing: update.uiState.mode), privacy: .public)"
+                        )
+                    }
+                } catch {
+                    log.error(
+                        "Could not fulfill \(keyKind, privacy: .public) requests: \(error)"
+                    )
+                }
+            }
+
+            return response.decision
+        } catch {
+            log.error("Could not submit \(keyKind, privacy: .public): \(error)")
+        }
+
+        return KeyHandlingDecision.passThrough
+
+    }
+
+    private func fulfillPlatformRequests(
+        in initialUpdate: FieldSessionUpdate, for field: FocusedField
+    ) throws -> FieldSessionUpdate {
+        var update = initialUpdate
+
+        while let request = update.requests.first {
+            // For now, this handling loop can only handle one updates with a
+            // single request.
+            guard update.requests.count == 1 else {
+                throw SessionError.unexpectedRequestCount(update.requests.count)
+            }
+
+            switch request {
+            case .readFieldSnapshot(let sessionId, let operationId):
+                let snapshot = field.adapter.readSnapshot()
+                if case .available(let text, let selection) = snapshot {
+                    log.notice(
+                        "Field snapshot: (\(selection.location), \(selection.length)) text=\(text.debugDescription, privacy: .public)"
+                    )
+                }
+
+                update = try field.session.replyToSnapshot(
+                    sessionId: sessionId,
+                    operationId: operationId,
+                    outcome: snapshot
+                )
+            case .setCaret(let sessionId, let operationId, let offset):
+                log.notice("Rust requested caret at \(offset)")
+                update = try field.session.replyToCaretChange(
+                    sessionId: sessionId,
+                    operationId: operationId,
+                    outcome: field.adapter.setCaret(atUTF16Offset: offset)
+                )
+            }
+        }
+
+        return update
+    }
+}
