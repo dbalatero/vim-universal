@@ -8,58 +8,6 @@ import VimUniversalBridge
 private let log = Logger(
     subsystem: "com.balatero.VimUniversal", category: "focus")
 
-private struct FocusedElementReadError: Error {
-    let status: AXError
-}
-
-private func readFocusedElement(in fixtureApp: AXUIElement)
-    throws(FocusedElementReadError)
-    -> AXUIElement?
-{
-    var value: CFTypeRef?
-    let status = AXUIElementCopyAttributeValue(
-        fixtureApp, kAXFocusedUIElementAttribute as CFString, &value)
-
-    if status == .noValue { return nil }
-    guard status == .success else {
-        throw FocusedElementReadError(status: status)
-    }
-    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
-        throw FocusedElementReadError(status: .failure)
-    }
-
-    return (value as! AXUIElement)
-}
-
-private func logFocusedElement(_ focusedElement: AXUIElement?) {
-    guard let focusedElement else {
-        log.notice("Fixture focus cleared")
-        return
-    }
-
-    var roleValue: CFTypeRef?
-    let roleStatus = AXUIElementCopyAttributeValue(
-        focusedElement, kAXRoleAttribute as CFString, &roleValue)
-
-    guard roleStatus == .success, let role = roleValue as? String else {
-        log.notice(
-            "Could not read focused element role: \(roleStatus.rawValue)")
-        return
-    }
-
-    var labelValue: CFTypeRef?
-    let labelStatus = AXUIElementCopyAttributeValue(
-        focusedElement, kAXDescriptionAttribute as CFString, &labelValue)
-
-    if labelStatus == .success, let label = labelValue as? String {
-        log.notice(
-            "Focused element: \(role, privacy: .public) (\(label, privacy: .public))"
-        )
-    } else {
-        log.notice("Focused element: \(role, privacy: .public)")
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller: FieldSessionController = FieldSessionController()
@@ -74,7 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // TODO: clean up all this focus / keytap stuff and organize it somewhere
-    private var focusObserver: AXObserver?
     private var keyTap: CFMachPort?
 
     private func installKeyListener(for pid: pid_t) {
@@ -146,26 +93,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
 
-    private func updateFocusedElement(in containerElement: AXUIElement) {
-        let focused: AXUIElement?
-        do {
-            focused = try readFocusedElement(in: containerElement)
-        } catch {
-            log.error(
-                "Could not read focused element: \(error.status.rawValue)")
-            focused = nil
-        }
-
-        logFocusedElement(focused)
-
-        do {
-            try controller.focusChanged(
-                to: AXFieldAdapter.fromAXUIElement(focused))
-        } catch {
-            log.error("Could not start field session: \(error)")
-        }
-    }
-
     func applicationShouldTerminateAfterLastWindowClosed(
         _ sender: NSApplication
     ) -> Bool {
@@ -201,52 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         log.notice("Found field fixture with PID \(fixture.processIdentifier)")
 
-        let status = AXObserverCreate(
-            fixture.processIdentifier,
-            { _, element, _, context in
-                guard let context else { return }
-                var pid: pid_t = 0
-                let pidStatus = AXUIElementGetPid(element, &pid)
-                guard pidStatus == .success else {
-                    log.error(
-                        "Could not read fixture PID: \(pidStatus.rawValue)")
-                    return
-                }
-
-                let delegate = Unmanaged<AppDelegate>.fromOpaque(context)
-                    .takeUnretainedValue()
-                MainActor.assumeIsolated {
-                    delegate.updateFocusedElement(
-                        in: AXUIElementCreateApplication(pid))
-                }
-            }, &focusObserver)
-
         installKeyListener(for: fixture.processIdentifier)
-
-        guard status == .success, let observer = focusObserver else {
-            log.error(
-                "Could not create fixture focus observer: \(status.rawValue)")
-            return
-        }
-
-        let fixtureApp = AXUIElementCreateApplication(fixture.processIdentifier)
-        let subscription = AXObserverAddNotification(
-            observer, fixtureApp,
-            kAXFocusedUIElementChangedNotification as CFString,
-            Unmanaged.passUnretained(self).toOpaque())
-
-        guard subscription == .success else {
-            log.error(
-                "Could not subscribe to focus changes: \(subscription.rawValue)"
-            )
-            return
-        }
-
-        CFRunLoopAddSource(
-            CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer),
-            .commonModes)
-
-        updateFocusedElement(in: fixtureApp)
     }
 }
 
