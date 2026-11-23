@@ -69,6 +69,9 @@ public class FieldSessionController {
                 "\(keyKind, privacy: .public): \(decision, privacy: .public), requests: \(response.update.requests.count)"
             )
             DispatchQueue.main.async {
+                // Returning to the same field starts a new session.
+                guard self.focused?.session === focused.session else { return }
+
                 do {
                     let update = try self.fulfillPlatformRequests(
                         in: response.update, for: focused)
