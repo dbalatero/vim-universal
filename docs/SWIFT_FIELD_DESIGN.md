@@ -7,7 +7,7 @@ read and change the field needs to vary.
 
 ## Implementation checklist
 
-- [ ] Extract the AX field adapter. Move the facts read from
+- [x] Extract the AX field adapter. Move the facts read from
   `VimUniversalApp.swift` and the snapshot, caret write, and readback
   from `FixtureMotionSpike.swift` onto the adapter.
 - [ ] Extract the controller. Move focused-session ownership, duplicate
