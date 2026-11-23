@@ -20,13 +20,16 @@ public class FieldSessionController {
     // Keeps track of the currently focused field
     private var focused: FocusedField?
 
+    // Shows a statusline below the field when actively in Vim mode(s)
+    private let statusline = FieldStatusline()
+
     public init() {
         focused = nil
     }
 
     public func focusChanged(to field: (any FieldAdapter)?) throws {
         guard let field else {
-            focused = nil
+            setFocused(nil)
             return
         }
 
@@ -36,7 +39,7 @@ public class FieldSessionController {
             return
         }
 
-        focused = nil
+        setFocused(nil)
         guard let facts = field.readInputFacts() else { return }
 
         focused = FocusedField(
@@ -44,6 +47,7 @@ public class FieldSessionController {
             session: try FieldSession(),
             facts: facts
         )
+        setFocused(focused)
     }
 
     public func handleKey(_ key: FieldKey, modifiers: KeyModifiers = [])
@@ -101,12 +105,25 @@ public class FieldSessionController {
 
     }
 
+    private func setFocused(_ field: FocusedField?) {
+        focused = field
+        statusline.update(nil)
+    }
+
     private func fulfillPlatformRequests(
         in initialUpdate: FieldSessionUpdate, for field: FocusedField
     ) throws -> FieldSessionUpdate {
         var update = initialUpdate
 
-        while let request = update.requests.first {
+        while true {
+            // When a platform request comes back, update the visible UI state
+            statusline.update(
+                update.uiState,
+                readVisibleBounds: field.adapter.readVisibleBounds
+            )
+
+            guard let request = update.requests.first else { return update }
+
             // For now, this handling loop can only handle one updates with a
             // single request.
             guard update.requests.count == 1 else {
@@ -136,7 +153,5 @@ public class FieldSessionController {
                 )
             }
         }
-
-        return update
     }
 }
