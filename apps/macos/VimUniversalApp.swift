@@ -64,6 +64,15 @@ private func logFocusedElement(_ focusedElement: AXUIElement?) {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller: FieldSessionController = FieldSessionController()
 
+    private lazy var fieldObserver = FocusedFieldObserver {
+        [controller] field in
+        do {
+            try controller.focusChanged(to: field)
+        } catch {
+            log.error("Could not start field session: \(error)")
+        }
+    }
+
     // TODO: clean up all this focus / keytap stuff and organize it somewhere
     private var focusObserver: AXObserver?
     private var keyTap: CFMachPort?
@@ -177,6 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             log.notice("Waiting for Accessibility permission")
             return
         }
+
+        fieldObserver.start()
 
         log.notice("Accessibility trusted: \(AXIsProcessTrusted())")
 
