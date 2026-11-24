@@ -9,13 +9,13 @@ private struct FocusedElementReadError: Error {
     let status: AXError
 }
 
-private func readFocusedElement(in fixtureApp: AXUIElement)
+private func readFocusedElement(in appElement: AXUIElement)
     throws(FocusedElementReadError)
     -> AXUIElement?
 {
     var value: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(
-        fixtureApp, kAXFocusedUIElementAttribute as CFString, &value)
+        appElement, kAXFocusedUIElementAttribute as CFString, &value)
 
     if status == .noValue { return nil }
     guard status == .success else {
@@ -26,35 +26,6 @@ private func readFocusedElement(in fixtureApp: AXUIElement)
     }
 
     return (value as! AXUIElement)
-}
-
-private func logFocusedElement(_ focusedElement: AXUIElement?) {
-    guard let focusedElement else {
-        log.notice("Fixture focus cleared")
-        return
-    }
-
-    var roleValue: CFTypeRef?
-    let roleStatus = AXUIElementCopyAttributeValue(
-        focusedElement, kAXRoleAttribute as CFString, &roleValue)
-
-    guard roleStatus == .success, let role = roleValue as? String else {
-        log.notice(
-            "Could not read focused element role: \(roleStatus.rawValue)")
-        return
-    }
-
-    var labelValue: CFTypeRef?
-    let labelStatus = AXUIElementCopyAttributeValue(
-        focusedElement, kAXDescriptionAttribute as CFString, &labelValue)
-
-    if labelStatus == .success, let label = labelValue as? String {
-        log.notice(
-            "Focused element: \(role, privacy: .public) (\(label, privacy: .public))"
-        )
-    } else {
-        log.notice("Focused element: \(role, privacy: .public)")
-    }
 }
 
 @MainActor
@@ -118,7 +89,9 @@ public final class FocusedFieldObserver {
         )
 
         guard status == .success, let observer = newObserver else {
-            log.error("Could not fixture focus observer: \(status.rawValue)")
+            log.error(
+                "Could not create focus observer: \(status.rawValue) for pid \(app.processIdentifier)"
+            )
             return
         }
 
@@ -131,7 +104,7 @@ public final class FocusedFieldObserver {
         )
         guard subscription == .success else {
             log.error(
-                "Could not subscribe to focus changes: \(subscription.rawValue)"
+                "Could not subscribe to focus changes: \(subscription.rawValue) on pid \(app.processIdentifier)"
             )
             return
         }
@@ -169,21 +142,19 @@ public final class FocusedFieldObserver {
     }
 
     private func updateFocusedElement(in containerElement: AXUIElement) {
-        let focused: AXUIElement?
         do {
-            focused = try readFocusedElement(in: containerElement)
+            let focused = try readFocusedElement(in: containerElement)
+
+            onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
         } catch {
             log.error(
                 "Could not read focused element: \(error.status.rawValue)")
-            focused = nil
-        }
 
-        logFocusedElement(focused)
-        onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
+            onFocusChanged(nil)
+        }
     }
 
     @objc private func frontmostAppDidChange(_ notification: Notification) {
-        log.notice("Frontmost app changed!")
         refreshFrontmostApp()
     }
 
