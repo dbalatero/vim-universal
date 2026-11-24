@@ -4,7 +4,132 @@
 //! TODO: Consider matching precomposed accents: `e` matches `e\u{0301}`,
 //! but not `\u{00E9}`. Preserve original UTF-16 offsets if normalizing comparisons.
 
+use icu_properties::CodePointSetData;
+use icu_properties::props::{ExtendedPictographic, RegionalIndicator};
 use icu_segmenter::GraphemeClusterSegmenter;
+use std::ops::RangeInclusive;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WordMotionError {
+    InvalidUtf16,
+    InvalidOrigin,
+    InvalidCount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Emoji,
+    Ideograph,
+    Keyword,
+    LineBreak,
+    Punctuation,
+    Whitespace,
+}
+
+fn is_emoji_like(ch: char) -> bool {
+    CodePointSetData::new::<ExtendedPictographic>().contains(ch)
+        || CodePointSetData::new::<RegionalIndicator>().contains(ch)
+}
+
+const IDEOGRAPH_RANGES: &[RangeInclusive<u32>] = &[
+    0x3300..=0x9fff,
+    0xf900..=0xfaff,
+    0x20000..=0x2a6df,
+    0x2a700..=0x2b81f,
+    0x2f800..=0x2fa1f,
+];
+fn is_ideograph(ch: char) -> bool {
+    IDEOGRAPH_RANGES
+        .iter()
+        .any(|range| range.contains(&u32::from(ch)))
+}
+
+impl WordClass {
+    fn of(ch: char) -> Self {
+        // This is not exhaustive yet!
+        match ch {
+            ' ' | '\t' => Self::Whitespace,
+            // Neovim classifies U+2000 through U+200B as whitespace
+            '\u{2000}'..='\u{200b}' => Self::Whitespace,
+            '\r' | '\n' => Self::LineBreak,
+            '_' => Self::Keyword,
+            '\u{c0}'..='\u{ff}' => Self::Keyword,
+            c if c.is_ascii_alphanumeric() => Self::Keyword,
+            c if c > '\u{ff}' && is_emoji_like(c) => Self::Emoji,
+            c if is_ideograph(c) => Self::Ideograph,
+            _ => Self::Punctuation,
+        }
+    }
+}
+
+pub(crate) fn word_forward_position(
+    text: &[u16],
+    origin: Utf16Offset,
+    count: usize,
+) -> Result<Utf16Offset, WordMotionError> {
+    if count == 0 {
+        return Err(WordMotionError::InvalidCount);
+    }
+
+    // Validate UTF-16 without allocating a copy.
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    }
+
+    // Ensure the origin is on a grapheme boundary
+    let origin = usize::try_from(origin.0)
+        .map_err(|_| WordMotionError::InvalidOrigin)?;
+
+    let segmenter = GraphemeClusterSegmenter::new();
+
+    // start the segmenter from the passed in `origin` and ignore the chars
+    // prior to it
+    let mut positions = segmenter
+        .segment_utf16(text)
+        .skip_while(|&position| position < origin)
+        .peekable();
+
+    if positions.peek() != Some(&origin) {
+        return Err(WordMotionError::InvalidOrigin);
+    }
+
+    let mut remaining = count; // how many matches we have left to find
+    let mut previous_class = None;
+    let mut last_seen_position = origin as u64;
+
+    for position in positions {
+        let mut chars = char::decode_utf16(text[position..].iter().copied());
+        let Some(decoded) = chars.next() else { break };
+        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+
+        let class = WordClass::of(ch);
+
+        if let Some(previous) = previous_class {
+            let starts_word = match class {
+                WordClass::LineBreak => previous == WordClass::LineBreak,
+                WordClass::Whitespace => false,
+                _ => class != previous,
+            };
+
+            if starts_word {
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(Utf16Offset(position as u64));
+                }
+            }
+        }
+
+        previous_class = Some(class);
+        last_seen_position = position as u64;
+    }
+
+    // If we ended on a line break, we need to advance the cursor by 1
+    if let Some(WordClass::LineBreak) = previous_class {
+        return Ok(Utf16Offset(text.len() as u64));
+    }
+
+    Ok(Utf16Offset(last_seen_position))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FindDirection {
@@ -586,6 +711,134 @@ mod tests {
                     expected,
                     "{input:?}, {origin}"
                 );
+            }
+        }
+    }
+
+    mod word_forward_position {
+        use super::*;
+
+        #[test]
+        fn adjacent_emoji_form_one_run_in_utf16_coordinates() {
+            let text: Vec<u16> = "a😀😀b".encode_utf16().collect();
+
+            let first = word_forward_position(&text, Utf16Offset(0), 1);
+            let second = word_forward_position(&text, Utf16Offset(0), 2);
+
+            assert_eq!(first, Ok(Utf16Offset(1)));
+            assert_eq!(second, Ok(Utf16Offset(5)));
+        }
+
+        #[test]
+        fn punctuation_and_emoji_are_separate_runs() {
+            let text: Vec<u16> = "a.😀😀b".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 2);
+
+            assert_eq!(result, Ok(Utf16Offset(2)));
+        }
+
+        #[test]
+        fn forward_word_stops_at_han_after_punctuation() {
+            let text: Vec<u16> = ".界字b".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(1)));
+        }
+
+        #[test]
+        fn han_and_emoji_are_separate_runs() {
+            let text: Vec<u16> = "a界字😀b".encode_utf16().collect();
+
+            let first = word_forward_position(&text, Utf16Offset(0), 1);
+            let second = word_forward_position(&text, Utf16Offset(0), 2);
+
+            assert_eq!(first, Ok(Utf16Offset(1)));
+            assert_eq!(second, Ok(Utf16Offset(3)));
+        }
+
+        #[test]
+        fn precomposed_accent_stays_in_latin_word() {
+            let text: Vec<u16> = "café.x".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(4)));
+        }
+
+        #[test]
+        fn combining_accent_stays_with_its_base_character() {
+            let text: Vec<u16> = "e\u{0301}.x".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(2)));
+        }
+
+        #[test]
+        fn zero_width_space_separates_words() {
+            let text: Vec<u16> = "a\u{200b}b".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(2)));
+        }
+
+        #[test]
+        fn counted_w_treats_a_punctuation_run_as_one_word() {
+            let text: Vec<u16> = "foo...bar_baz 42".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 2);
+
+            assert_eq!(result, Ok(Utf16Offset(6)));
+        }
+
+        #[test]
+        fn forward_word_stops_on_the_last_character_at_eof() {
+            let text: Vec<u16> = "abc".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(2)));
+        }
+
+        #[test]
+        fn forward_word_crosses_a_line_and_skips_indentation() {
+            let text: Vec<u16> = "foo\n  bar".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(6)));
+        }
+
+        #[test]
+        fn empty_line_counts_as_one_word_stop() {
+            for (input, empty_line, next_word) in [
+                ("foo\n\nbar", 4, 5),
+                ("foo\r\rbar", 4, 5),
+                ("foo\r\n\r\nbar", 5, 7),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let first = word_forward_position(&text, Utf16Offset(0), 1);
+                let second = word_forward_position(&text, Utf16Offset(0), 2);
+
+                assert_eq!(first, Ok(Utf16Offset(empty_line)), "w: {input:?}");
+                assert_eq!(second, Ok(Utf16Offset(next_word)), "2w: {input:?}");
+            }
+        }
+
+        #[test]
+        fn forward_word_lands_on_a_trailing_empty_line() {
+            for (input, empty_line) in
+                [("foo\n", 4), ("foo\r", 4), ("foo\r\n", 5)]
+            {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let result = word_forward_position(&text, Utf16Offset(0), 1);
+
+                assert_eq!(result, Ok(Utf16Offset(empty_line)), "{input:?}");
             }
         }
     }
