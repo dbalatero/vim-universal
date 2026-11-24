@@ -17,6 +17,9 @@ public class FieldSessionController {
 
         // Caches field capabilities for the next keypress.
         var facts: FieldInputFacts
+
+        // Cached process ID this field belongs to
+        let processID: pid_t
     }
 
     // Keeps track of the currently focused field
@@ -42,20 +45,30 @@ public class FieldSessionController {
         }
 
         setFocused(nil)
-        guard let facts = field.readInputFacts() else { return }
+
+        guard let processID = field.readProcessID(),
+            let facts = field.readInputFacts()
+        else { return }
 
         focused = FocusedField(
             adapter: field,
             session: try FieldSession(),
-            facts: facts
+            facts: facts,
+            processID: processID
         )
         setFocused(focused)
     }
 
-    public func handleKey(_ key: FieldKey, modifiers: KeyModifiers = [])
+    public func handleKey(
+        _ key: FieldKey,
+        modifiers: KeyModifiers = [],
+        targetPID: pid_t
+    )
         -> KeyHandlingDecision
     {
-        guard let focused else { return KeyHandlingDecision.passThrough }
+        guard let focused, focused.processID == targetPID else {
+            return .passThrough
+        }
 
         let keyKind: String
         switch key {
