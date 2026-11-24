@@ -43,6 +43,31 @@ final class AXFieldAdapterTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testTextAreaBoundsIncludeItsVerticalScroller() async throws {
+        let field = try await testAXField("Scrollable", multiline: true)
+        let window = try XCTUnwrap(field.editor.window)
+        let content = try XCTUnwrap(window.contentView)
+        window.center()
+
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 10, width: 160, height: 40))
+        scroll.scrollerStyle = .legacy
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = false
+        content.addSubview(scroll)
+        scroll.documentView = field.editor
+        scroll.tile()
+        field.editor.setFrameSize(NSSize(width: scroll.contentSize.width, height: 100))
+        content.layoutSubtreeIfNeeded()
+
+        XCTAssertLessThan(field.editor.frame.width, scroll.bounds.width)
+        let expected = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+        let actual = try XCTUnwrap(AXFieldAdapter(field.element).readVisibleBounds())
+
+        XCTAssertEqual(actual.minX, expected.minX)
+        XCTAssertEqual(actual.maxX, expected.maxX)
+    }
+
     func testScrollAreaClipsTheFieldToItsVisiblePortion() async throws {
         let field = try await testAXField("Partly visible", multiline: true)
         let expected = try await Self.placeInScrollArea(

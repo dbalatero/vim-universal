@@ -80,6 +80,13 @@ public final class AXFieldAdapter: FieldAdapter {
                 guard let frame = readAXFrame(of: parent) else { return nil }
                 bounds = bounds.intersection(frame)
                 guard !bounds.isEmpty else { return nil }
+
+                if role == kAXScrollAreaRole, CFEqual(current, element),
+                    Self.role(of: element) == kAXTextAreaRole
+                {
+                    bounds.origin.x = frame.minX
+                    bounds.size.width = frame.width
+                }
             }
 
             // Stop traversing up parents once we hit the window
@@ -256,9 +263,8 @@ public final class AXFieldAdapter: FieldAdapter {
         )
     }
 
-    private static func isTextFieldOrArea(_ element: AXUIElement) -> Bool {
+    private static func role(of element: AXUIElement) -> String? {
         var value: CFTypeRef?
-
         guard
             AXUIElementCopyAttributeValue(
                 element,
@@ -267,9 +273,14 @@ public final class AXFieldAdapter: FieldAdapter {
             ) == .success,
             let role = value as? String
         else {
-            return false
+            return nil
         }
 
+        return role
+    }
+
+    private static func isTextFieldOrArea(_ element: AXUIElement) -> Bool {
+        let role = role(of: element)
         return role == kAXTextFieldRole || role == kAXTextAreaRole
     }
 
