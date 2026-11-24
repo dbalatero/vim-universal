@@ -4,6 +4,7 @@ load("//tools/style:defs.bzl", "package_style", "swift_style")
 load(":run.bzl", "macos_run")
 
 BRIDGE_SOURCES = [
+    "AXFieldAdapter.swift",
     "FieldSession.swift",
     "FixtureMotionSpike.swift",
     "RustGreeting.swift",
@@ -11,8 +12,10 @@ BRIDGE_SOURCES = [
 ]
 
 BRIDGE_TEST_SOURCES = [
+    "AXFieldAdapterTests.swift",
     "FieldSessionTests.swift",
     "RustMotionTests.swift",
+    "TestAXField.swift",
 ]
 
 APP_SOURCES = ["VimUniversalApp.swift"]

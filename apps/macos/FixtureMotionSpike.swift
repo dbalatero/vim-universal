@@ -7,90 +7,15 @@ private let log = Logger(
 
 extension FieldSnapshotOutcome {
     static func read(from element: AXUIElement) -> Self {
-        // Ensure we aren't trying to read from a secure field
-        var subroleValue: CFTypeRef?
-        let subroleStatus = AXUIElementCopyAttributeValue(
-            element, kAXSubroleAttribute as CFString, &subroleValue)
-
-        switch subroleStatus {
-        case .success:
-            guard let subrole = subroleValue as? String,
-                subrole != kAXSecureTextFieldSubrole
-            else {
-                return .acquisitionFailed
-            }
-        case .attributeUnsupported, .noValue:
-            break
-        case .invalidUIElement:
-            return .targetUnavailable
-        default:
-            return .acquisitionFailed
-        }
-
-        // Read the text contents
-        var textValue: CFTypeRef?
-        let textStatus = AXUIElementCopyAttributeValue(
-            element, kAXValueAttribute as CFString, &textValue)
-
-        if textStatus == .invalidUIElement { return .targetUnavailable }
-        guard textStatus == .success, let text = textValue as? String else {
-            return .acquisitionFailed
-        }
-
-        // Read the selection (position, length) range
-        var selectionValue: CFTypeRef?
-        let selectionValueStatus = AXUIElementCopyAttributeValue(
-            element, kAXSelectedTextRangeAttribute as CFString, &selectionValue)
-
-        if selectionValueStatus == .invalidUIElement {
-            return .targetUnavailable
-        }
-        guard
-            selectionValueStatus == .success,
-            let selectionValue,
-            CFGetTypeID(selectionValue) == AXValueGetTypeID()
-        else {
-            return .acquisitionFailed
-        }
-
-        let axValue = selectionValue as! AXValue
-        var range = CFRange()
-
-        guard AXValueGetValue(axValue, .cfRange, &range) else {
-            return .acquisitionFailed
-        }
-
-        return .available(
-            text: text,
-            selection: NSRange(location: range.location, length: range.length),
-        )
+        // TODO: remove this entirely
+        return AXFieldAdapter(element).readSnapshot()
     }
 }
 
 private func setFixtureCaret(on element: AXUIElement, offset: UInt64)
     -> CaretChangeOutcome
 {
-    guard let location = Int(exactly: offset) else {
-        return .refusedBeforeChange
-    }
-    var range = CFRange(location: location, length: 0)
-    guard let value = AXValueCreate(.cfRange, &range) else {
-        return .refusedBeforeChange
-    }
-
-    let status = AXUIElementSetAttributeValue(
-        element, kAXSelectedTextRangeAttribute as CFString, value)
-    guard status == .success else {
-        log.error("AX caret write failed: \(status.rawValue)")
-        return .unresolved
-    }
-
-    let readback = FieldSnapshotOutcome.read(from: element)
-    if case .available(_, let selection) = readback {
-        log.notice(
-            "Caret readback: (\(selection.location), \(selection.length))")
-    }
-    return .finished(readback: readback)
+    return AXFieldAdapter(element).setCaret(atUTF16Offset: offset)
 }
 
 extension FieldSession {

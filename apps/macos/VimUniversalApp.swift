@@ -73,54 +73,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func readFieldInputFacts(from element: AXUIElement)
         -> FieldInputFacts?
     {
-        // isPassword
-        var subroleValue: CFTypeRef?
-        let subroleStatus = AXUIElementCopyAttributeValue(
-            element, kAXSubroleAttribute as CFString, &subroleValue)
-
-        let isPassword: Bool
-        switch subroleStatus {
-        case .success:
-            guard let subrole = subroleValue as? String else { return nil }
-            isPassword = subrole == kAXSecureTextFieldSubrole
-        case .noValue, .attributeUnsupported:
-            isPassword = false
-        default:
-            return nil  // failed to inspect this element :(
-        }
-
-        if isPassword {
-            return FieldInputFacts(
-                canReadTextAndSelection: false, canSetSelection: false,
-                isPassword: true, composition: .unknown)
-        }
-
-        var names: CFArray?
-        let namesStatus = AXUIElementCopyAttributeNames(element, &names)
-        guard namesStatus == .success, let attributes = names as? [String]
-        else { return nil }
-
-        let hasSelection = attributes.contains(kAXSelectedTextRangeAttribute)
-        let canReadTextAndSelection =
-            hasSelection && attributes.contains(kAXValueAttribute)
-
-        var settable = DarwinBoolean(false)
-        if hasSelection {
-            let status = AXUIElementIsAttributeSettable(
-                element, kAXSelectedTextRangeAttribute as CFString, &settable)
-            switch status {
-            case .success: break
-            case .attributeUnsupported, .noValue: settable = false
-            default: return nil
-            }
-        }
-
-        return FieldInputFacts(
-            canReadTextAndSelection: canReadTextAndSelection,
-            canSetSelection: settable.boolValue,
-            isPassword: false,
-            composition: .unknown
-        )
+        // TODO: replace this method entirely
+        return AXFieldAdapter(element).readInputFacts()
     }
 
     private func handleFixtureKey(_ key: FieldKey) -> KeyHandlingDecision {
