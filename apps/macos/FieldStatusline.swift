@@ -18,25 +18,57 @@ private struct StatuslineView: View {
     var body: some View {
         Group {
             if let state = model.uiState {
-                HStack(spacing: 6) {
-                    Text(modeLabel(for: state.mode))
+                let mode = modeStyle(for: state.mode)
+                HStack(spacing: 0) {
+                    Text(mode.label)
+                        .bold()
+                        .foregroundColor(
+                            Color(
+                                red: 25 / 255,
+                                green: 35 / 255,
+                                blue: 49 / 255
+                            )
+                        )
+                        .padding(.horizontal, 8)
+                        .frame(maxHeight: .infinity)
+                        .background(mode.color)
 
-                    if !state.pendingInput.isEmpty {
-                        Text(verbatim: state.pendingInput)
+                    Path { path in
+                        path.move(to: .zero)
+                        path.addLine(to: CGPoint(x: 9, y: 12))
+                        path.addLine(to: CGPoint(x: 0, y: 24))
+                        path.closeSubpath()
                     }
+                    .fill(mode.color)
+                    .frame(width: 9, height: 24)
+
+                    Text(verbatim: state.pendingInput)
+                        .foregroundColor(
+                            Color(
+                                red: 200 / 255,
+                                green: 212 / 255,
+                                blue: 248 / 255
+                            )
+                        )
+                        .padding(.leading, 8)
                 }
-                .font(.system(.caption, design: .monospaced))
-                .padding(.horizontal, 8)
+                .font(.system(size: 12, design: .monospaced))
             }
         }
-        .frame(width: 160, height: 24)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 24)
+        .background(Color(red: 30 / 255, green: 32 / 255, blue: 49 / 255))
     }
 
-    private func modeLabel(for mode: SessionMode) -> String {
+    private func modeStyle(for mode: SessionMode) -> (
+        label: String, color: Color
+    ) {
         switch mode {
-        case .normal: "NORMAL"
-        // in practice, never shown since we hide on insert:
-        case .insert: "INSERT"
+        case .normal:
+            ("NORMAL", Color(red: 129 / 255, green: 175 / 255, blue: 250 / 255))
+        case .insert:
+            ("INSERT", Color(red: 151 / 255, green: 219 / 255, blue: 142 / 255))
+        // case .visual: ("VISUAL", Color(red: 206/255, green: 158/255, blue: 252/255))
         }
     }
 }
@@ -91,6 +123,7 @@ final class FieldStatusline {
         log.notice(
             "Statusline placing beside \(rect, privacy: .public), panel size \(size, privacy: .public)"
         )
+
         positionPanel(beside: bounds)
     }
 
@@ -102,7 +135,13 @@ final class FieldStatusline {
         else { return }
 
         let visibleFrame = screen.visibleFrame
-        let size = panel.frame.size
+
+        let size = NSSize(
+            // stretch the statusline to the width of the field
+            width: min(bounds.width, visibleFrame.width),
+            height: panel.frame.height
+        )
+
         let gap: CGFloat = 4
 
         let below = bounds.minY - gap - size.height
@@ -118,7 +157,10 @@ final class FieldStatusline {
             min(preferredY, visibleFrame.maxY - size.height)
         )
 
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        panel.setFrame(
+            NSRect(origin: NSPoint(x: x, y: y), size: size),
+            display: true
+        )
         panel.orderFrontRegardless()
     }
 }
