@@ -1,8 +1,5 @@
 mod session_registry;
 
-use super::GREETING;
-use std::ffi::c_char;
-
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
     field_session_protocol::{
@@ -15,50 +12,6 @@ use crate::{
 };
 
 const MAX_UTF16_UNITS: usize = isize::MAX as usize / size_of::<u16>();
-
-/// Returns immutable, NUL-terminated UTF-8 static storage.
-///
-/// Callers must copy the string and never mutate or free it.
-/// The pointer remains valid for the lifetime of the program.
-/// This function performs no operations that can panic.
-#[unsafe(no_mangle)]
-pub extern "C" fn vim_universal_hello_world() -> *const c_char {
-    GREETING.as_ptr()
-}
-
-/// Validates a field's UTF-16 text and selection range.
-///
-/// Returns the selection unchanged with VU_STATUS_OK on success.
-/// Otherwise, returns VU_STATUS_INVALID_SNAPSHOT; the returned
-/// selection must be ignored.
-///
-/// Borrows the text only for this call. Does not modify or retain it,
-/// or change the host field.
-///
-/// Null pointers with nonzero lengths and lengths exceeding Rust's
-/// slice-size limit return VU_STATUS_INVALID_SNAPSHOT without
-/// accessing the text. Zero-length input does not access the pointer.
-///
-/// # Safety
-///
-/// For a non-null pointer with a nonzero length within the size
-/// limit, the caller must provide properly aligned storage for
-/// text_len initialized u16 units in one allocation. That memory
-/// must remain readable and unmodified for the entire call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vu_validate_field_snapshot(
-    input: VUFieldSnapshot,
-) -> VUValidationResult {
-    // SAFETY: the FFI caller guarantees the text buffer stays readable and
-    // unchanged for the duration of the borrow.
-    match unsafe { input.decode() } {
-        Ok(_) => VUValidationResult {
-            status: VU_STATUS_OK,
-            selection: input.selection,
-        },
-        Err(_) => VUValidationResult::invalid_snapshot(),
-    }
-}
 
 const VU_STATUS_OK: u32 = 0;
 const VU_STATUS_INVALID_SNAPSHOT: u32 = 1;
@@ -243,29 +196,6 @@ impl VUCaretChangeReply {
                 })
             }
             _ => Err(VU_STATUS_INVALID_CARET_CHANGE_REPLY),
-        }
-    }
-}
-
-#[repr(C)]
-pub struct VUValidationResult {
-    // Integer status code indicating success or a validation error.
-    status: u32,
-
-    // The input selection, unchanged. Valid only on success.
-    selection: VUSelection,
-}
-
-impl VUValidationResult {
-    fn invalid_snapshot() -> Self {
-        Self {
-            status: VU_STATUS_INVALID_SNAPSHOT,
-            // A bit awkward that we need a selection field when invalid, but
-            // this is just a quirk of the FFI interop
-            selection: VUSelection {
-                start: 0,
-                length: 0,
-            },
         }
     }
 }
@@ -1160,31 +1090,6 @@ mod tests {
         }
     }
 
-    mod hello_world {
-        use super::vim_universal_hello_world;
-        use std::ffi::CStr;
-
-        #[test]
-        fn returns_static_nul_terminated_greeting() {
-            let first = vim_universal_hello_world();
-            assert!(!first.is_null());
-
-            for _ in 0..3 {
-                let ptr = vim_universal_hello_world();
-                assert_eq!(ptr, first);
-
-                // SAFETY: this is returning valid, immuutable, NUL-terminated storage lasting for the
-                // lifetime of this program
-                let greeting = unsafe { CStr::from_ptr(ptr) };
-
-                assert_eq!(
-                    greeting.to_bytes_with_nul(),
-                    "Hello from Rust 👋\0".as_bytes()
-                );
-            }
-        }
-    }
-
     mod vu_key_input {
         use super::*;
 
@@ -1302,7 +1207,7 @@ mod tests {
         }
     }
 
-    mod vu_validate_field_snapshot {
+    mod field_snapshot_decode {
         use super::*;
 
         #[test]
@@ -1317,52 +1222,9 @@ mod tests {
             };
 
             // SAFETY: null is permitted for zero-length text
-            let result = unsafe { vu_validate_field_snapshot(input) };
+            let result = unsafe { input.decode() };
 
-            assert_eq!(result.status, VU_STATUS_OK);
-            assert_eq!(result.selection.start, 0);
-            assert_eq!(result.selection.length, 0);
-        }
-
-        #[test]
-        fn returns_valid_selection_unchanged() {
-            let text: Vec<u16> = "a😀b".encode_utf16().collect();
-
-            let input = VUFieldSnapshot {
-                text: text.as_ptr(),
-                text_len: text.len(),
-                selection: VUSelection {
-                    start: 1,
-                    length: 2,
-                },
-            };
-
-            // SAFETY: text owns initialized, aligned storage that remains
-            // alive and unmodified throughout the call.
-            let result = unsafe { vu_validate_field_snapshot(input) };
-
-            assert_eq!(result.status, VU_STATUS_OK);
-            assert_eq!(result.selection.start, 1);
-            assert_eq!(result.selection.length, 2);
-        }
-
-        #[test]
-        fn rejects_selection_inside_surrogate_pair() {
-            let text: Vec<u16> = "😀".encode_utf16().collect();
-
-            let input = VUFieldSnapshot {
-                text: text.as_ptr(),
-                text_len: text.len(),
-                selection: VUSelection {
-                    start: 1,
-                    length: 0,
-                },
-            };
-
-            // SAFETY: text remains alive and unmodified during the call.
-            let result = unsafe { vu_validate_field_snapshot(input) };
-
-            assert_eq!(result.status, VU_STATUS_INVALID_SNAPSHOT);
+            assert!(result.is_ok());
         }
 
         #[test]
@@ -1378,9 +1240,9 @@ mod tests {
 
             // SAFETY: the function explicitly permits this input and
             // rejects it without accessing memory.
-            let result = unsafe { vu_validate_field_snapshot(input) };
+            let result = unsafe { input.decode() };
 
-            assert_eq!(result.status, VU_STATUS_INVALID_SNAPSHOT);
+            assert_eq!(result.err(), Some(VU_STATUS_INVALID_SNAPSHOT));
         }
 
         #[test]
@@ -1400,9 +1262,9 @@ mod tests {
 
             // SAFETY: oversized lengths are rejected before accessing
             // the pointer, so the buffer need not contain text_len units.
-            let result = unsafe { vu_validate_field_snapshot(input) };
+            let result = unsafe { input.decode() };
 
-            assert_eq!(result.status, VU_STATUS_INVALID_SNAPSHOT);
+            assert_eq!(result.err(), Some(VU_STATUS_INVALID_SNAPSHOT));
         }
     }
 }

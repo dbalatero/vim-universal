@@ -10,8 +10,6 @@ BRIDGE_SOURCES = [
     "FieldSessionController.swift",
     "FieldStatusline.swift",
     "FixtureMotionSpike.swift",
-    "RustGreeting.swift",
-    "RustMotion.swift",
     "SessionKeyTap.swift",
 ]
 
@@ -19,7 +17,6 @@ BRIDGE_TEST_SOURCES = [
     "AXFieldAdapterTests.swift",
     "FieldSessionControllerTests.swift",
     "FieldSessionTests.swift",
-    "RustMotionTests.swift",
     "TestAXField.swift",
 ]
 
