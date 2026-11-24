@@ -12,6 +12,7 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
     private let readOnly = NSTextView()
 
     private let witness = NSTextField(wrappingLabelWithString: "")
+    private var clickThroughCount = 0
     private let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 520, height: 580),
         styleMask: [.titled, .closable, .miniaturizable], backing: .buffered,
@@ -65,6 +66,14 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         readOnly.isEditable = false
 
         add("Single line", control: single)
+
+        // Put the left side under the statusline and keep the count visible to its right.
+        let clickThrough = NSButton(
+            title: "Clicks received: 0", target: self, action: #selector(recordClick(_:)))
+        stack.setCustomSpacing(4, after: single)
+        stack.addArrangedSubview(clickThrough)
+        clickThrough.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
         add(
             "Multiline", control: multiline,
             container: scrollView(for: multiline, height: 84))
@@ -109,6 +118,11 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         scroll.heightAnchor.constraint(equalToConstant: height).isActive = true
 
         return scroll
+    }
+
+    @objc private func recordClick(_ sender: NSButton) {
+        clickThroughCount += 1
+        sender.title = "Clicks received: \(clickThroughCount)"
     }
 
     @objc private func reset() {

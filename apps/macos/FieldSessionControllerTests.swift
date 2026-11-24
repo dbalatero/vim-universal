@@ -35,18 +35,33 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .passThrough)
     }
 
-    func testSwitchingFocusBeforeQueuedWorkRunsPreservesBothCarets() async throws {
+    func testSwitchingFocusBeforeQueuedWorkRunsPreservesCaretsAndKeepsStatuslineHidden() async throws {
         let firstCaret = NSRange(location: 2, length: 0)
         let secondCaret = NSRange(location: 4, length: 0)
         let first = try await testAXField("first", multiline: true, selection: firstCaret)
         let second = try await testAXField("second", multiline: true, selection: secondCaret)
         let controller = FieldSessionController()
+
+        // Identify this controller's panel by showing it once on the first field.
         try controller.focusChanged(to: AXFieldAdapter(first.element))
+        let visiblePanels = NSApp.windows.filter { $0 is NSPanel && $0.isVisible }
+        XCTAssertEqual(controller.handleKey(.escape), .consume)
+        await waitForQueuedKeyWork()
+        let statusline = try XCTUnwrap(NSApp.windows.first {
+            $0 is NSPanel && $0.isVisible && !visiblePanels.contains($0)
+        })
+
+        // Start a fresh Insert session with the original caret.
+        try controller.focusChanged(to: nil)
+        first.editor.setSelectedRange(firstCaret)
+        try controller.focusChanged(to: AXFieldAdapter(first.element))
+        XCTAssertFalse(statusline.isVisible)
 
         XCTAssertEqual(controller.handleKey(.escape), .consume)
         try controller.focusChanged(to: AXFieldAdapter(second.element))
 
         await waitForQueuedKeyWork()
+        XCTAssertFalse(statusline.isVisible)
         XCTAssertEqual(first.editor.selectedRange(), firstCaret)
         XCTAssertEqual(second.editor.selectedRange(), secondCaret)
     }
