@@ -32,7 +32,7 @@ private func fieldKey(from event: CGEvent) -> FieldKey? {
 
 @MainActor
 public final class SessionKeyTap {
-    public typealias KeyHandler = (FieldKey, KeyModifiers) ->
+    public typealias KeyHandler = (FieldKey, KeyModifiers, pid_t) ->
         KeyHandlingDecision
 
     private let onKey: KeyHandler
@@ -49,7 +49,7 @@ public final class SessionKeyTap {
         let keyDownMask = CGEventMask(1) << CGEventType.keyDown.rawValue
 
         let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+            tap: .cgAnnotatedSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: keyDownMask,
@@ -70,12 +70,20 @@ public final class SessionKeyTap {
                         return Unmanaged.passUnretained(event)
                     }
 
+                    let rawPID = event.getIntegerValueField(
+                        .eventTargetUnixProcessID
+                    )
+                    guard let targetPID = pid_t(exactly: rawPID), targetPID > 0
+                    else {
+                        return Unmanaged.passUnretained(event)
+                    }
+
                     // The tap source is installed on the main run loop.
                     let decision = MainActor.assumeIsolated {
                         // TODO: pass through modifiers
                         let modifiers: KeyModifiers = []
 
-                        return sessionKeyTap.onKey(key, modifiers)
+                        return sessionKeyTap.onKey(key, modifiers, targetPID)
                     }
 
                     // If we decide to consume the key, don't allow the key press

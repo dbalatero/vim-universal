@@ -15,6 +15,9 @@ public protocol FieldAdapter {
 
     /// Move the caret and report the observed selection.
     func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome
+
+    /// Return the process ID associated with this
+    func readProcessID() -> pid_t?
 }
 
 public final class AXFieldAdapter: FieldAdapter {
@@ -30,6 +33,15 @@ public final class AXFieldAdapter: FieldAdapter {
         guard let element else { return nil }
 
         return isTextFieldOrArea(element) ? AXFieldAdapter(element) : nil
+    }
+
+    public func readProcessID() -> pid_t? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
+            return nil
+        }
+
+        return pid
     }
 
     /// Returns a CGRect in AppKit screen coordinates, measured in points.

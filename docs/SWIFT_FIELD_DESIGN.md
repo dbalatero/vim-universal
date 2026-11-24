@@ -19,11 +19,12 @@ read and change the field needs to vary.
   `NSTextView`. Verify that duplicate focus preserves a pending find.
 - [x] Verify that queued work from a retired session leaves selections
   unchanged when switching fields or returning to the original field.
-- [ ] Replace the fixture PID tap with a session tap. Follow the foreground
-  app and apply the bundle-ID blocklist.
+- [x] Replace the fixture PID tap with a session tap.
 - [x] Wire the statusline to session updates and visible field bounds.
+- [ ] Follow the foreground app and apply the bundle-ID blocklist.
 - [ ] Check the live macOS boundary: key suppression and pass-through across
   app switches, plus panel placement, scrolling, and click-through.
+- [ ] fix: modifier passthru
 
 ## Who owns a focused field?
 

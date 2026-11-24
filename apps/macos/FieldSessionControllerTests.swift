@@ -14,17 +14,20 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(element))
-        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid()),
+            .consume
+        )
         try await waitForCaret(at: 0, in: editor)
         XCTAssertEqual(
-            controller.handleKey(.character("f"), modifiers: []),
+            controller.handleKey(.character("f"), targetPID: getpid()),
             .consume
         )
 
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), modifiers: []),
+            controller.handleKey(.character("i"), targetPID: getpid()),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
@@ -37,14 +40,17 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(first.element))
-        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid()),
+            .consume
+        )
         try await waitForCaret(at: 0, in: first.editor)
 
         let second = try await testAXField("second")
         try controller.focusChanged(to: AXFieldAdapter(second.element))
 
         XCTAssertEqual(
-            controller.handleKey(.character("f"), modifiers: []),
+            controller.handleKey(.character("f"), targetPID: getpid()),
             .passThrough
         )
     }
@@ -72,7 +78,10 @@ final class FieldSessionControllerTests: XCTestCase {
         let visiblePanels = NSApp.windows.filter {
             $0 is NSPanel && $0.isVisible
         }
-        XCTAssertEqual(controller.handleKey(.escape), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid()),
+            .consume
+        )
         await waitForQueuedKeyWork()
         let statusline = try XCTUnwrap(
             NSApp.windows.first {
@@ -86,7 +95,10 @@ final class FieldSessionControllerTests: XCTestCase {
         try controller.focusChanged(to: AXFieldAdapter(first.element))
         XCTAssertFalse(statusline.isVisible)
 
-        XCTAssertEqual(controller.handleKey(.escape), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid()),
+            .consume
+        )
         try controller.focusChanged(to: AXFieldAdapter(second.element))
 
         await waitForQueuedKeyWork()
@@ -109,13 +121,19 @@ final class FieldSessionControllerTests: XCTestCase {
         let controller = FieldSessionController()
         try controller.focusChanged(to: adapter)
 
-        XCTAssertEqual(controller.handleKey(.escape), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid()),
+            .consume
+        )
         try controller.focusChanged(to: AXFieldAdapter(second.element))
         try controller.focusChanged(to: adapter)
 
         await waitForQueuedKeyWork()
         XCTAssertEqual(first.editor.selectedRange(), caret)
-        XCTAssertEqual(controller.handleKey(.character("x")), .passThrough)
+        XCTAssertEqual(
+            controller.handleKey(.character("x"), targetPID: getpid()),
+            .passThrough
+        )
     }
 
     func testEscapePassesThroughAfterBlur() async throws {
@@ -126,7 +144,7 @@ final class FieldSessionControllerTests: XCTestCase {
         try controller.focusChanged(to: nil)
 
         XCTAssertEqual(
-            controller.handleKey(.escape, modifiers: []),
+            controller.handleKey(.escape, targetPID: getpid()),
             .passThrough
         )
     }
@@ -137,9 +155,43 @@ final class FieldSessionControllerTests: XCTestCase {
         let controller = FieldSessionController()
 
         XCTAssertEqual(
-            controller.handleKey(.escape, modifiers: []),
+            controller.handleKey(.escape, targetPID: getpid()),
             .passThrough
         )
+    }
+
+    func testKeyForAnotherProcessPreservesPendingFind() async throws {
+        let (element, editor) = try await testAXField(
+            "a😀i",
+            selection: NSRange(location: 1, length: 0)
+        )
+        let controller = FieldSessionController()
+        let fieldPID = getpid()
+        let otherPID = getppid()
+        try controller.focusChanged(to: AXFieldAdapter(element))
+
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: fieldPID),
+            .consume
+        )
+        try await waitForCaret(at: 0, in: editor)
+        XCTAssertEqual(
+            controller.handleKey(.character("f"), targetPID: fieldPID),
+            .consume
+        )
+
+        XCTAssertEqual(
+            controller.handleKey(.character("i"), targetPID: otherPID),
+            .passThrough
+        )
+        await waitForQueuedKeyWork()
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
+
+        XCTAssertEqual(
+            controller.handleKey(.character("i"), targetPID: fieldPID),
+            .consume
+        )
+        try await waitForCaret(at: 3, in: editor)
     }
 
     func testControlEscapePassesThroughInInsertMode() async throws {
@@ -148,7 +200,11 @@ final class FieldSessionControllerTests: XCTestCase {
         try controller.focusChanged(to: AXFieldAdapter(field.element))
 
         XCTAssertEqual(
-            controller.handleKey(.escape, modifiers: .control),
+            controller.handleKey(
+                .escape,
+                modifiers: .control,
+                targetPID: getpid()
+            ),
             .passThrough
         )
     }
@@ -162,25 +218,28 @@ final class FieldSessionControllerTests: XCTestCase {
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(element))
 
-        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid()),
+            .consume
+        )
         try await waitForCaret(at: 0, in: editor)
 
         XCTAssertEqual(
-            controller.handleKey(.character("f"), modifiers: []),
+            controller.handleKey(.character("f"), targetPID: getpid()),
             .consume
         )
         XCTAssertEqual(
-            controller.handleKey(.character("i"), modifiers: []),
+            controller.handleKey(.character("i"), targetPID: getpid()),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), modifiers: []),
+            controller.handleKey(.character("i"), targetPID: getpid()),
             .consume
         )
         XCTAssertEqual(
-            controller.handleKey(.character("x"), modifiers: []),
+            controller.handleKey(.character("x"), targetPID: getpid()),
             .passThrough
         )
         editor.insertText("x", replacementRange: editor.selectedRange())

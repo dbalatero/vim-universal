@@ -22,8 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private lazy var keyTap = SessionKeyTap { [controller] key, modifiers in
-        controller.handleKey(key, modifiers: modifiers)
+    private lazy var keyTap = SessionKeyTap {
+        [controller] key, modifiers, targetPID in
+
+        controller.handleKey(key, modifiers: modifiers, targetPID: targetPID)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
