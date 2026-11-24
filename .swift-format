@@ -3,5 +3,6 @@
   "indentation": {
     "spaces": 4
   },
-  "lineLength": 80
+  "lineLength": 80,
+  "lineBreakBeforeEachArgument": true
 }

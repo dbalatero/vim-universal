@@ -3,7 +3,9 @@ import OSLog
 import SwiftUI
 
 private let log = Logger(
-    subsystem: "com.balatero.VimUniversal", category: "controller")
+    subsystem: "com.balatero.VimUniversal",
+    category: "controller"
+)
 
 @MainActor
 final class StatuslineModel: ObservableObject {
@@ -56,7 +58,8 @@ final class FieldStatusline {
         panel.hidesOnDeactivate = false
         panel.level = .floating
         panel.contentView = NSHostingView(
-            rootView: StatuslineView(model: model))
+            rootView: StatuslineView(model: model)
+        )
     }
 
     func update(
@@ -73,7 +76,8 @@ final class FieldStatusline {
         guard !panel.isVisible else {
             let frame = NSStringFromRect(panel.frame)
             log.notice(
-                "Statusline already visible at \(frame, privacy: .public)")
+                "Statusline already visible at \(frame, privacy: .public)"
+            )
             return
         }
 
@@ -106,9 +110,13 @@ final class FieldStatusline {
         let preferredY = below >= visibleFrame.minY ? below : above
 
         let x = max(
-            visibleFrame.minX, min(bounds.minX, visibleFrame.maxX - size.width))
+            visibleFrame.minX,
+            min(bounds.minX, visibleFrame.maxX - size.width)
+        )
         let y = max(
-            visibleFrame.minY, min(preferredY, visibleFrame.maxY - size.height))
+            visibleFrame.minY,
+            min(preferredY, visibleFrame.maxY - size.height)
+        )
 
         panel.setFrameOrigin(NSPoint(x: x, y: y))
         panel.orderFrontRegardless()

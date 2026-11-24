@@ -3,7 +3,9 @@ import Foundation
 import OSLog
 
 private let log = Logger(
-    subsystem: "com.balatero.VimUniversal", category: "motion-spike")
+    subsystem: "com.balatero.VimUniversal",
+    category: "motion-spike"
+)
 
 extension FieldSnapshotOutcome {
     static func read(from element: AXUIElement) -> Self {
@@ -20,7 +22,8 @@ private func setFixtureCaret(on element: AXUIElement, offset: UInt64)
 
 extension FieldSession {
     public func fulfillRequests(
-        _ initial: FieldSessionUpdate, on element: AXUIElement
+        _ initial: FieldSessionUpdate,
+        on element: AXUIElement
     ) throws
         -> FieldSessionUpdate
     {
@@ -35,14 +38,18 @@ extension FieldSession {
                     )
                 }
                 update = try replyToSnapshot(
-                    sessionId: sessionId, operationId: operationId,
-                    outcome: snapshot)
+                    sessionId: sessionId,
+                    operationId: operationId,
+                    outcome: snapshot
+                )
 
             case .setCaret(let sessionId, let operationId, let offset):
                 log.notice("Rust requested caret at \(offset)")
                 update = try replyToCaretChange(
-                    sessionId: sessionId, operationId: operationId,
-                    outcome: setFixtureCaret(on: element, offset: offset))
+                    sessionId: sessionId,
+                    operationId: operationId,
+                    outcome: setFixtureCaret(on: element, offset: offset)
+                )
             }
         }
         return update
@@ -54,8 +61,11 @@ public func runFixtureMotionSpike(on element: AXUIElement) throws {
     let session = try FieldSession()
     // The spike targets the fixture's editable fields. The snapshot reader rejects secure fields.
     let facts = FieldInputFacts(
-        canReadTextAndSelection: true, canSetSelection: true, isPassword: false,
-        composition: .unknown)
+        canReadTextAndSelection: true,
+        canSetSelection: true,
+        isPassword: false,
+        composition: .unknown
+    )
 
     let keys: [FieldKey] = [.escape, .character("f"), .character("i")]
     for key in keys {

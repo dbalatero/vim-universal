@@ -6,7 +6,9 @@ import SwiftUI
 import VimUniversalBridge
 
 private let log = Logger(
-    subsystem: "com.balatero.VimUniversal", category: "focus")
+    subsystem: "com.balatero.VimUniversal",
+    category: "focus"
+)
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -46,7 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     event.getIntegerValueField(.keyboardEventAutorepeat) == 0
                 {
                     let keyCode = event.getIntegerValueField(
-                        .keyboardEventKeycode)
+                        .keyboardEventKeycode
+                    )
 
                     let fieldKey: FieldKey
                     if keyCode == Int64(kVK_Escape) {
@@ -119,7 +122,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log.notice("Accessibility trusted: \(AXIsProcessTrusted())")
 
         let fixtures = NSRunningApplication.runningApplications(
-            withBundleIdentifier: "com.balatero.VimUniversal.FieldFixture")
+            withBundleIdentifier: "com.balatero.VimUniversal.FieldFixture"
+        )
 
         guard let fixture = fixtures.first else {
             log.notice("Field fixture is not running")
