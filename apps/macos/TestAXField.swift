@@ -3,9 +3,10 @@ import ApplicationServices
 import XCTest
 
 extension XCTestCase {
-    func testAXField(
+    @nonobjc func testAXField(
         _ text: String, multiline: Bool = false, secure: Bool = false,
-        selection: NSRange = NSRange(location: 0, length: 0)
+        selection: NSRange = NSRange(location: 0, length: 0),
+        isolation: isolated (any Actor)? = #isolation
     ) async throws -> (element: AXUIElement, editor: NSTextView) {
         precondition(!(multiline && secure), "Secure text fields are single-line")
         let title = UUID().uuidString
@@ -47,10 +48,11 @@ extension XCTestCase {
 
         // The main run loop must be free to answer our AX queries.
         let role = multiline ? kAXTextAreaRole : kAXTextFieldRole
-        return (try Self.textField(inWindowTitled: title, role: role), editor)
+        return (try await Self.textField(inWindowTitled: title, role: role), editor)
     }
 
-    private static func textField(inWindowTitled title: String, role: String) throws -> AXUIElement {
+    @concurrent
+    private static func textField(inWindowTitled title: String, role: String) async throws -> sending AXUIElement {
         func attribute(_ name: String, of element: AXUIElement) throws -> CFTypeRef {
             var value: CFTypeRef?
             let status = AXUIElementCopyAttributeValue(element, name as CFString, &value)

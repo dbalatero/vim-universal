@@ -6,6 +6,7 @@ load(":run.bzl", "macos_run")
 BRIDGE_SOURCES = [
     "AXFieldAdapter.swift",
     "FieldSession.swift",
+    "FieldSessionController.swift",
     "FixtureMotionSpike.swift",
     "RustGreeting.swift",
     "RustMotion.swift",
@@ -13,6 +14,7 @@ BRIDGE_SOURCES = [
 
 BRIDGE_TEST_SOURCES = [
     "AXFieldAdapterTests.swift",
+    "FieldSessionControllerTests.swift",
     "FieldSessionTests.swift",
     "RustMotionTests.swift",
     "TestAXField.swift",
