@@ -119,8 +119,6 @@ pub(crate) fn word_backward_position(
         previous_class = Some(class)
     }
 
-    println!("{boundaries:?}");
-
     let index = boundaries.len().saturating_sub(count);
     let target = boundaries.get(index).copied().unwrap_or(0);
 

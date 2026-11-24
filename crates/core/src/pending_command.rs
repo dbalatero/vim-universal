@@ -55,6 +55,16 @@ impl PendingCommand {
                 }
 
                 let direction = match key {
+                    Key::Character('b') => {
+                        let motion = VimMotion::WordBackward {
+                            count: self.count.unwrap_or(1),
+                        };
+
+                        *self = Self::new();
+                        return VimParseResult::Complete(VimCommand::Move(
+                            motion,
+                        ));
+                    }
                     Key::Character('f') => FindDirection::Forward,
                     Key::Character('F') => FindDirection::Backward,
                     Key::Character('i') => {
@@ -131,6 +141,10 @@ impl PendingCommand {
 
 /// A motion that can move the caret or supply a range to an operator.
 pub(crate) enum VimMotion {
+    // b
+    WordBackward {
+        count: u32,
+    },
     // f
     FindCharacter {
         count: u32,
@@ -171,6 +185,26 @@ mod tests {
 
     mod handle_key {
         use super::*;
+
+        #[test]
+        fn plain_b_uses_count_one_after_a_counted_b() {
+            let mut pending = PendingCommand::new();
+
+            let prefix = pending.handle_key(Key::Character('3'));
+            assert!(matches!(prefix, VimParseResult::Pending));
+
+            for expected in [3, 1] {
+                let result = pending.handle_key(Key::Character('b'));
+
+                assert!(matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::WordBackward { count }
+                    )) if count == expected
+                ));
+                assert!(pending.display_text().is_empty());
+            }
+        }
 
         #[test]
         fn idle_i_completes_enter_insert_mode() {
@@ -291,7 +325,7 @@ mod tests {
 
         #[test]
         fn unsupported_input_clears_prefix_and_count() {
-            for (prefix, unsupported) in [("3", 'w'), ("3f", 'é'), ("3F", '\n')]
+            for (prefix, unsupported) in [("3", '?'), ("3f", 'é'), ("3F", '\n')]
             {
                 let mut pending = PendingCommand::new();
                 for character in prefix.chars() {
