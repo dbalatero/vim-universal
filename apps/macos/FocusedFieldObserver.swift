@@ -40,6 +40,8 @@ public final class FocusedFieldObserver {
     private var frontmostApp: NSRunningApplication?
     private var focusObserver: AXObserver?
 
+    private let blockedBundleIds: Set<String> = ["com.mitchellh.ghostty"]
+
     public init(onFocusChanged: @escaping (AXFieldAdapter?) -> Void) {
         self.onFocusChanged = onFocusChanged
     }
@@ -179,8 +181,12 @@ public final class FocusedFieldObserver {
         onFocusChanged(nil)
 
         frontmostApp = nextApp
-        if let nextApp {
-            observeFocusedField(in: nextApp)
+        guard let nextApp else { return }
+
+        if let id = nextApp.bundleIdentifier, blockedBundleIds.contains(id) {
+            return
         }
+
+        observeFocusedField(in: nextApp)
     }
 }
