@@ -174,11 +174,15 @@ extension PlatformRequest {
         switch raw.request_type {
         case VU_REQUEST_READ_FIELD_SNAPSHOT:
             self = .readFieldSnapshot(
-                sessionId: raw.session_id, operationId: raw.operation_id)
+                sessionId: raw.session_id,
+                operationId: raw.operation_id
+            )
         case VU_REQUEST_SET_CARET:
             self = .setCaret(
-                sessionId: raw.session_id, operationId: raw.operation_id,
-                utf16Offset: raw.caret_position)
+                sessionId: raw.session_id,
+                operationId: raw.operation_id,
+                utf16Offset: raw.caret_position
+            )
         default:
             throw SessionError.invalidRequestType(raw.request_type)
         }
@@ -311,8 +315,10 @@ public final class FieldSession {
                 let length = UInt64(exactly: selection.length)
             else {
                 return try replyToSnapshot(
-                    sessionId: sessionId, operationId: operationId,
-                    outcome: .acquisitionFailed)
+                    sessionId: sessionId,
+                    operationId: operationId,
+                    outcome: .acquisitionFailed
+                )
             }
 
             reply.outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
@@ -338,8 +344,10 @@ public final class FieldSession {
         // A rejected payload leaves this operation waiting for a valid reply.
         if raw.status == VU_STATUS_INVALID_SNAPSHOT, case .available = outcome {
             return try replyToSnapshot(
-                sessionId: sessionId, operationId: operationId,
-                outcome: .acquisitionFailed)
+                sessionId: sessionId,
+                operationId: operationId,
+                outcome: .acquisitionFailed
+            )
         }
 
         guard raw.status == VU_STATUS_OK else {
@@ -355,7 +363,9 @@ public final class FieldSession {
     }
 
     func replyToCaretChange(
-        sessionId: UInt64, operationId: UInt64, outcome: CaretChangeOutcome
+        sessionId: UInt64,
+        operationId: UInt64,
+        outcome: CaretChangeOutcome
     ) throws -> FieldSessionUpdate {
         guard let handle else { throw SessionError.closedSession }
 
@@ -386,8 +396,10 @@ public final class FieldSession {
                     let length = UInt64(exactly: selection.length)
                 else {
                     return try replyToCaretChange(
-                        sessionId: sessionId, operationId: operationId,
-                        outcome: .finished(readback: .acquisitionFailed))
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        outcome: .finished(readback: .acquisitionFailed)
+                    )
                 }
 
                 reply.readback_outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
@@ -409,8 +421,10 @@ public final class FieldSession {
             case .finished(readback: .available) = outcome
         {
             return try replyToCaretChange(
-                sessionId: sessionId, operationId: operationId,
-                outcome: .finished(readback: .acquisitionFailed))
+                sessionId: sessionId,
+                operationId: operationId,
+                outcome: .finished(readback: .acquisitionFailed)
+            )
         }
 
         guard raw.status == VU_STATUS_OK else {
@@ -431,13 +445,16 @@ public final class FieldSession {
         let failure = try FieldSessionFailure.decode(update.failure)
 
         let buffer = UnsafeBufferPointer(
-            start: update.requests, count: update.requests_len)
+            start: update.requests,
+            count: update.requests_len
+        )
         let requests = try buffer.map { try PlatformRequest($0) }
 
         let updatedUiState = try decodeSessionUiState(update.ui_state)
 
         return FieldSessionUpdate(
-            uiState: updatedUiState, requests: requests,
+            uiState: updatedUiState,
+            requests: requests,
             failure: failure
         )
     }
@@ -472,7 +489,9 @@ func decodeSessionUiState(_ raw: VUOwnedUiState) throws -> SessionUiState {
 
         // Borrow the Rust allocation
         let bytes = UnsafeBufferPointer(
-            start: pointer, count: raw.pending_text_len)
+            start: pointer,
+            count: raw.pending_text_len
+        )
 
         // Check for UTF8 text
         guard let text = String(bytes: bytes, encoding: .utf8) else {

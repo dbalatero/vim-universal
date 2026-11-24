@@ -15,8 +15,10 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
     private var clickThroughCount = 0
     private let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 520, height: 580),
-        styleMask: [.titled, .closable, .miniaturizable], backing: .buffered,
-        defer: false)
+        styleMask: [.titled, .closable, .miniaturizable],
+        backing: .buffered,
+        defer: false
+    )
 
     static func main() {
         let app = NSApplication.shared
@@ -42,11 +44,17 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(
-                equalTo: content.leadingAnchor, constant: 20),
+                equalTo: content.leadingAnchor,
+                constant: 20
+            ),
             stack.trailingAnchor.constraint(
-                equalTo: content.trailingAnchor, constant: -20),
+                equalTo: content.trailingAnchor,
+                constant: -20
+            ),
             stack.topAnchor.constraint(
-                equalTo: content.topAnchor, constant: 20),
+                equalTo: content.topAnchor,
+                constant: 20
+            ),
         ])
 
         func add(_ title: String, control: NSView, container: NSView? = nil) {
@@ -69,23 +77,35 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
 
         // Put the left side under the statusline and keep the count visible to its right.
         let clickThrough = NSButton(
-            title: "Clicks received: 0", target: self, action: #selector(recordClick(_:)))
+            title: "Clicks received: 0",
+            target: self,
+            action: #selector(recordClick(_:))
+        )
         stack.setCustomSpacing(4, after: single)
         stack.addArrangedSubview(clickThrough)
-        clickThrough.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        clickThrough.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            .isActive = true
 
         add(
-            "Multiline", control: multiline,
-            container: scrollView(for: multiline, height: 84))
+            "Multiline",
+            control: multiline,
+            container: scrollView(for: multiline, height: 84)
+        )
         add("Second field", control: second)
         add(
-            "Read only", control: readOnly,
-            container: scrollView(for: readOnly, height: 48))
+            "Read only",
+            control: readOnly,
+            container: scrollView(for: readOnly, height: 48)
+        )
         add("Password", control: password)
 
         stack.addArrangedSubview(
             NSButton(
-                title: "Reset fields", target: self, action: #selector(reset)))
+                title: "Reset fields",
+                target: self,
+                action: #selector(reset)
+            )
+        )
         stack.addArrangedSubview(witness)
         witness.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive =
             true
@@ -141,7 +161,8 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
 
         window.makeFirstResponder(single)
         (single.currentEditor() as? NSTextView)?.setSelectedRange(
-            NSRange(location: 1, length: 0))
+            NSRange(location: 1, length: 0)
+        )
     }
 
     func applicationDidUpdate(_ notification: Notification) {
@@ -184,7 +205,9 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
 
         submenu("Field Fixture").addItem(
             withTitle: "Quit Field Fixture",
-            action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
 
         let edit = submenu("Edit")
         for (title, action, key) in [
@@ -194,7 +217,10 @@ final class FieldFixture: NSObject, NSApplicationDelegate {
             ("Select All", "selectAll:", "a"),
         ] {
             edit.addItem(
-                withTitle: title, action: Selector(action), keyEquivalent: key)
+                withTitle: title,
+                action: Selector(action),
+                keyEquivalent: key
+            )
         }
 
         NSApp.mainMenu = bar

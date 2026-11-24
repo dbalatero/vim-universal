@@ -51,7 +51,10 @@ public final class AXFieldAdapter: FieldAdapter {
             var parentValue: CFTypeRef?
             guard
                 AXUIElementCopyAttributeValue(
-                    current, kAXParentAttribute as CFString, &parentValue)
+                    current,
+                    kAXParentAttribute as CFString,
+                    &parentValue
+                )
                     == .success, let parentValue,
                 CFGetTypeID(parentValue) == AXUIElementGetTypeID()
             else { return nil }
@@ -62,7 +65,10 @@ public final class AXFieldAdapter: FieldAdapter {
             var roleValue: CFTypeRef?
             guard
                 AXUIElementCopyAttributeValue(
-                    parent, kAXRoleAttribute as CFString, &roleValue)
+                    parent,
+                    kAXRoleAttribute as CFString,
+                    &roleValue
+                )
                     == .success, let role = roleValue as? String
             else { return nil }
 
@@ -103,7 +109,10 @@ public final class AXFieldAdapter: FieldAdapter {
         }
 
         let status = AXUIElementSetAttributeValue(
-            element, kAXSelectedTextRangeAttribute as CFString, value)
+            element,
+            kAXSelectedTextRangeAttribute as CFString,
+            value
+        )
         guard status == .success else {
             return .unresolved
         }
@@ -116,7 +125,10 @@ public final class AXFieldAdapter: FieldAdapter {
         // Ensure we aren't trying to read from a secure field
         var subroleValue: CFTypeRef?
         let subroleStatus = AXUIElementCopyAttributeValue(
-            element, kAXSubroleAttribute as CFString, &subroleValue)
+            element,
+            kAXSubroleAttribute as CFString,
+            &subroleValue
+        )
 
         switch subroleStatus {
         case .success:
@@ -136,7 +148,10 @@ public final class AXFieldAdapter: FieldAdapter {
         // Read the text contents
         var textValue: CFTypeRef?
         let textStatus = AXUIElementCopyAttributeValue(
-            element, kAXValueAttribute as CFString, &textValue)
+            element,
+            kAXValueAttribute as CFString,
+            &textValue
+        )
 
         if textStatus == .invalidUIElement { return .targetUnavailable }
         guard textStatus == .success, let text = textValue as? String else {
@@ -146,7 +161,10 @@ public final class AXFieldAdapter: FieldAdapter {
         // Read the selection (position, length) range
         var selectionValue: CFTypeRef?
         let selectionValueStatus = AXUIElementCopyAttributeValue(
-            element, kAXSelectedTextRangeAttribute as CFString, &selectionValue)
+            element,
+            kAXSelectedTextRangeAttribute as CFString,
+            &selectionValue
+        )
 
         if selectionValueStatus == .invalidUIElement {
             return .targetUnavailable
@@ -182,7 +200,10 @@ public final class AXFieldAdapter: FieldAdapter {
         // isPassword
         var subroleValue: CFTypeRef?
         let subroleStatus = AXUIElementCopyAttributeValue(
-            element, kAXSubroleAttribute as CFString, &subroleValue)
+            element,
+            kAXSubroleAttribute as CFString,
+            &subroleValue
+        )
 
         let isPassword: Bool
         switch subroleStatus {
@@ -197,8 +218,11 @@ public final class AXFieldAdapter: FieldAdapter {
 
         if isPassword {
             return FieldInputFacts(
-                canReadTextAndSelection: false, canSetSelection: false,
-                isPassword: true, composition: .unknown)
+                canReadTextAndSelection: false,
+                canSetSelection: false,
+                isPassword: true,
+                composition: .unknown
+            )
         }
 
         var names: CFArray?
@@ -213,7 +237,10 @@ public final class AXFieldAdapter: FieldAdapter {
         var settable = DarwinBoolean(false)
         if hasSelection {
             let status = AXUIElementIsAttributeSettable(
-                element, kAXSelectedTextRangeAttribute as CFString, &settable)
+                element,
+                kAXSelectedTextRangeAttribute as CFString,
+                &settable
+            )
             switch status {
             case .success: break
             case .attributeUnsupported, .noValue: settable = false
@@ -234,7 +261,10 @@ public final class AXFieldAdapter: FieldAdapter {
 
         guard
             AXUIElementCopyAttributeValue(
-                element, kAXRoleAttribute as CFString, &value) == .success,
+                element,
+                kAXRoleAttribute as CFString,
+                &value
+            ) == .success,
             let role = value as? String
         else {
             return false
@@ -267,7 +297,10 @@ public final class AXFieldAdapter: FieldAdapter {
         var positionValue: CFTypeRef?
         guard
             AXUIElementCopyAttributeValue(
-                element, kAXPositionAttribute as CFString, &positionValue)
+                element,
+                kAXPositionAttribute as CFString,
+                &positionValue
+            )
                 == .success,
             let positionValue, CFGetTypeID(positionValue) == AXValueGetTypeID()
         else { return nil }
@@ -275,7 +308,10 @@ public final class AXFieldAdapter: FieldAdapter {
         var sizeValue: CFTypeRef?
         guard
             AXUIElementCopyAttributeValue(
-                element, kAXSizeAttribute as CFString, &sizeValue) == .success,
+                element,
+                kAXSizeAttribute as CFString,
+                &sizeValue
+            ) == .success,
             let sizeValue, CFGetTypeID(sizeValue) == AXValueGetTypeID()
         else { return nil }
 

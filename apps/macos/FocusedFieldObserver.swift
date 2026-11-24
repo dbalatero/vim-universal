@@ -3,7 +3,9 @@ import Dispatch
 import OSLog
 
 private let log = Logger(
-    subsystem: "com.balatero.VimUniversal", category: "focus-observer")
+    subsystem: "com.balatero.VimUniversal",
+    category: "focus-observer"
+)
 
 private struct FocusedElementReadError: Error {
     let status: AXError
@@ -15,7 +17,10 @@ private func readFocusedElement(in appElement: AXUIElement)
 {
     var value: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(
-        appElement, kAXFocusedUIElementAttribute as CFString, &value)
+        appElement,
+        kAXFocusedUIElementAttribute as CFString,
+        &value
+    )
 
     if status == .noValue { return nil }
     guard status == .success else {
@@ -82,7 +87,9 @@ public final class FocusedFieldObserver {
 
                     listener.updateFocusedElement(
                         in: AXUIElementCreateApplication(
-                            app.processIdentifier))
+                            app.processIdentifier
+                        )
+                    )
                 }
             },
             &newObserver
@@ -148,7 +155,8 @@ public final class FocusedFieldObserver {
             onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
         } catch {
             log.error(
-                "Could not read focused element: \(error.status.rawValue)")
+                "Could not read focused element: \(error.status.rawValue)"
+            )
 
             onFocusChanged(nil)
         }

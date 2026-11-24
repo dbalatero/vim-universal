@@ -2,7 +2,9 @@ import Dispatch
 import OSLog
 
 private let log = Logger(
-    subsystem: "com.balatero.VimUniversal", category: "controller")
+    subsystem: "com.balatero.VimUniversal",
+    category: "controller"
+)
 
 @MainActor
 public class FieldSessionController {
@@ -78,7 +80,9 @@ public class FieldSessionController {
 
                 do {
                     let update = try self.fulfillPlatformRequests(
-                        in: response.update, for: focused)
+                        in: response.update,
+                        for: focused
+                    )
 
                     if let failure = update.failure {
                         log.error(
@@ -111,7 +115,8 @@ public class FieldSessionController {
     }
 
     private func fulfillPlatformRequests(
-        in initialUpdate: FieldSessionUpdate, for field: FocusedField
+        in initialUpdate: FieldSessionUpdate,
+        for field: FocusedField
     ) throws -> FieldSessionUpdate {
         var update = initialUpdate
 

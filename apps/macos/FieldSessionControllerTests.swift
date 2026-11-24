@@ -9,21 +9,32 @@ final class FieldSessionControllerTests: XCTestCase {
 
     func testDuplicateFocusPreservesPendingFind() async throws {
         let (element, editor) = try await testAXField(
-            "a😀i", selection: NSRange(location: 1, length: 0))
+            "a😀i",
+            selection: NSRange(location: 1, length: 0)
+        )
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(element))
         XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
         try await waitForCaret(at: 0, in: editor)
-        XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.character("f"), modifiers: []),
+            .consume
+        )
 
         try controller.focusChanged(to: AXFieldAdapter(element))
 
-        XCTAssertEqual(controller.handleKey(.character("i"), modifiers: []), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.character("i"), modifiers: []),
+            .consume
+        )
         try await waitForCaret(at: 3, in: editor)
     }
 
     func testSwitchingFieldsStartsTheNewFieldInInsertMode() async throws {
-        let first = try await testAXField("first", selection: NSRange(location: 1, length: 0))
+        let first = try await testAXField(
+            "first",
+            selection: NSRange(location: 1, length: 0)
+        )
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(first.element))
         XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
@@ -32,24 +43,42 @@ final class FieldSessionControllerTests: XCTestCase {
         let second = try await testAXField("second")
         try controller.focusChanged(to: AXFieldAdapter(second.element))
 
-        XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .passThrough)
+        XCTAssertEqual(
+            controller.handleKey(.character("f"), modifiers: []),
+            .passThrough
+        )
     }
 
-    func testSwitchingFocusBeforeQueuedWorkRunsPreservesCaretsAndKeepsStatuslineHidden() async throws {
+    func
+        testSwitchingFocusBeforeQueuedWorkRunsPreservesCaretsAndKeepsStatuslineHidden()
+        async throws
+    {
         let firstCaret = NSRange(location: 2, length: 0)
         let secondCaret = NSRange(location: 4, length: 0)
-        let first = try await testAXField("first", multiline: true, selection: firstCaret)
-        let second = try await testAXField("second", multiline: true, selection: secondCaret)
+        let first = try await testAXField(
+            "first",
+            multiline: true,
+            selection: firstCaret
+        )
+        let second = try await testAXField(
+            "second",
+            multiline: true,
+            selection: secondCaret
+        )
         let controller = FieldSessionController()
 
         // Identify this controller's panel by showing it once on the first field.
         try controller.focusChanged(to: AXFieldAdapter(first.element))
-        let visiblePanels = NSApp.windows.filter { $0 is NSPanel && $0.isVisible }
+        let visiblePanels = NSApp.windows.filter {
+            $0 is NSPanel && $0.isVisible
+        }
         XCTAssertEqual(controller.handleKey(.escape), .consume)
         await waitForQueuedKeyWork()
-        let statusline = try XCTUnwrap(NSApp.windows.first {
-            $0 is NSPanel && $0.isVisible && !visiblePanels.contains($0)
-        })
+        let statusline = try XCTUnwrap(
+            NSApp.windows.first {
+                $0 is NSPanel && $0.isVisible && !visiblePanels.contains($0)
+            }
+        )
 
         // Start a fresh Insert session with the original caret.
         try controller.focusChanged(to: nil)
@@ -66,9 +95,15 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(second.editor.selectedRange(), secondCaret)
     }
 
-    func testReturningToSameFieldDiscardsWorkFromItsPreviousSession() async throws {
+    func testReturningToSameFieldDiscardsWorkFromItsPreviousSession()
+        async throws
+    {
         let caret = NSRange(location: 2, length: 0)
-        let first = try await testAXField("first", multiline: true, selection: caret)
+        let first = try await testAXField(
+            "first",
+            multiline: true,
+            selection: caret
+        )
         let second = try await testAXField("second")
         let adapter = AXFieldAdapter(first.element)
         let controller = FieldSessionController()
@@ -90,7 +125,10 @@ final class FieldSessionControllerTests: XCTestCase {
 
         try controller.focusChanged(to: nil)
 
-        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .passThrough)
+        XCTAssertEqual(
+            controller.handleKey(.escape, modifiers: []),
+            .passThrough
+        )
     }
 
     // MARK: - handleKey
@@ -98,7 +136,10 @@ final class FieldSessionControllerTests: XCTestCase {
     func testEscapePassesThroughWithoutAFocusedField() {
         let controller = FieldSessionController()
 
-        XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .passThrough)
+        XCTAssertEqual(
+            controller.handleKey(.escape, modifiers: []),
+            .passThrough
+        )
     }
 
     func testControlEscapePassesThroughInInsertMode() async throws {
@@ -106,24 +147,42 @@ final class FieldSessionControllerTests: XCTestCase {
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
 
-        XCTAssertEqual(controller.handleKey(.escape, modifiers: .control), .passThrough)
+        XCTAssertEqual(
+            controller.handleKey(.escape, modifiers: .control),
+            .passThrough
+        )
     }
 
     func testFindMovesTheCaretAndInsertReturnsTypingToTheHost() async throws {
         let (element, editor) = try await testAXField(
-            "a😀i", multiline: true, selection: NSRange(location: 1, length: 0))
+            "a😀i",
+            multiline: true,
+            selection: NSRange(location: 1, length: 0)
+        )
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(controller.handleKey(.escape, modifiers: []), .consume)
         try await waitForCaret(at: 0, in: editor)
 
-        XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .consume)
-        XCTAssertEqual(controller.handleKey(.character("i"), modifiers: []), .consume)
+        XCTAssertEqual(
+            controller.handleKey(.character("f"), modifiers: []),
+            .consume
+        )
+        XCTAssertEqual(
+            controller.handleKey(.character("i"), modifiers: []),
+            .consume
+        )
         try await waitForCaret(at: 3, in: editor)
 
-        XCTAssertEqual(controller.handleKey(.character("i"), modifiers: []), .consume)
-        XCTAssertEqual(controller.handleKey(.character("x"), modifiers: []), .passThrough)
+        XCTAssertEqual(
+            controller.handleKey(.character("i"), modifiers: []),
+            .consume
+        )
+        XCTAssertEqual(
+            controller.handleKey(.character("x"), modifiers: []),
+            .passThrough
+        )
         editor.insertText("x", replacementRange: editor.selectedRange())
         XCTAssertEqual(editor.string, "a😀xi")
     }
@@ -139,7 +198,10 @@ private func waitForQueuedKeyWork() async {
 
 @MainActor
 private func waitForCaret(
-    at offset: Int, in editor: NSTextView, file: StaticString = #filePath, line: UInt = #line
+    at offset: Int,
+    in editor: NSTextView,
+    file: StaticString = #filePath,
+    line: UInt = #line
 ) async throws {
     let expected = NSRange(location: offset, length: 0)
     let deadline = ContinuousClock.now + .seconds(2)
