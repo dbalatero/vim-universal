@@ -8,15 +8,6 @@
 extern "C" {
 #endif
 
-/**
- * Returns immutable, NUL-terminated UTF-8 static storage.
- * The pointer remains valid for the lifetime of the program.
- * Callers must copy the string for their own use and must
- * never mutate or free the returned storage.
- * No Rust panic crosses this interface.
- */
-const char *vim_universal_hello_world(void);
-
 #define VU_STATUS_OK 0U
 #define VU_STATUS_INVALID_SNAPSHOT 1U
 #define VU_STATUS_INVALID_HANDLE 2U
@@ -217,33 +208,6 @@ VUSessionUpdateResult vu_session_reply_to_snapshot(VUSessionHandle handle,
 VUSessionUpdateResult
 vu_session_reply_to_caret_change(VUSessionHandle handle,
                                  VUCaretChangeReply reply);
-
-typedef struct {
-  // Integer status code indicating success or a validation error.
-  uint32_t status;
-
-  // The input selection, unchanged. Valid only on success.
-  VUSelection selection;
-} VUValidationResult;
-
-/**
- * Validates the field's UTF-16 text and selection without changing either.
- * Returns VU_STATUS_OK and the unchanged selection on success, or
- * VU_STATUS_INVALID_SNAPSHOT on failure. Ignore the selection on failure.
- *
- * Borrows the text only for this call; does not retain, modify, or free it.
- * No Rust panic unwinds across this interface.
- *
- * NULL with nonzero length and lengths exceeding Rust's slice-size limit
- * are rejected before accessing memory. The limit is isize::MAX bytes,
- * divided by sizeof(uint16_t). Zero-length input does not access the pointer.
- *
- * For a non-NULL pointer with a nonzero length within that limit, the caller
- * must provide aligned storage containing text_len initialized uint16_t units
- * in one allocation. The storage must remain readable and unmodified for the
- * entire call. The caller remains responsible for the pointer's validity.
- */
-VUValidationResult vu_validate_field_snapshot(VUFieldSnapshot input);
 
 /**
  * Frees the pending-text buffer owned by the ui_state returned from

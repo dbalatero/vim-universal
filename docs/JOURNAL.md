@@ -1,5 +1,14 @@
 # Planning journal
 
+## 2026-11-24 — Reconcile Milestone 2 with the live editing loop
+
+Closed the fixture, AX snapshot and verified caret-move tickets (VIM-24,
+VIM-25 and VIM-27). The live statusline supersedes the visible fake-field
+demo in VIM-33. VIM-28 now records the shipped session tap and tracks the
+remaining shortcut, deferred-input and interruption work. Same-field text
+changes before caret dispatch have a separate follow-up in
+[VIM-46](https://linear.app/vim-universal/issue/VIM-46).
+
 ## 2026-11-24 — Follow the focused field when it moves
 
 The statusline reads the field’s visible bounds when it first appears.
