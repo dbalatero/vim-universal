@@ -131,45 +131,51 @@ public class FieldSessionController {
         in initialUpdate: FieldSessionUpdate,
         for field: FocusedField
     ) throws -> FieldSessionUpdate {
-        var update = initialUpdate
+        var pendingUpdates = [initialUpdate]
 
-        while true {
+        var lastUpdate = initialUpdate
+        while !pendingUpdates.isEmpty {
+            let update = pendingUpdates.removeFirst()
+            lastUpdate = update
+
             // When a platform request comes back, update the visible UI state
             statusline.update(
                 update.uiState,
                 readVisibleBounds: field.adapter.readVisibleBounds
             )
 
-            guard let request = update.requests.first else { return update }
+            for request in update.requests {
+                switch request {
+                case .readFieldSnapshot(let sessionId, let operationId):
+                    let snapshot = field.adapter.readSnapshot()
+                    if case .available(let text, let selection) = snapshot {
+                        log.notice(
+                            "Field snapshot: (\(selection.location), \(selection.length)) text=\(text.debugDescription, privacy: .public)"
+                        )
+                    }
 
-            // For now, this handling loop can only handle one updates with a
-            // single request.
-            guard update.requests.count == 1 else {
-                throw SessionError.unexpectedRequestCount(update.requests.count)
-            }
-
-            switch request {
-            case .readFieldSnapshot(let sessionId, let operationId):
-                let snapshot = field.adapter.readSnapshot()
-                if case .available(let text, let selection) = snapshot {
-                    log.notice(
-                        "Field snapshot: (\(selection.location), \(selection.length)) text=\(text.debugDescription, privacy: .public)"
+                    pendingUpdates.append(
+                        try field.session.replyToSnapshot(
+                            sessionId: sessionId,
+                            operationId: operationId,
+                            outcome: snapshot
+                        )
+                    )
+                case .setCaret(let sessionId, let operationId, let offset):
+                    log.notice("Rust requested caret at \(offset)")
+                    pendingUpdates.append(
+                        try field.session.replyToCaretChange(
+                            sessionId: sessionId,
+                            operationId: operationId,
+                            outcome: field.adapter.setCaret(
+                                atUTF16Offset: offset
+                            )
+                        )
                     )
                 }
-
-                update = try field.session.replyToSnapshot(
-                    sessionId: sessionId,
-                    operationId: operationId,
-                    outcome: snapshot
-                )
-            case .setCaret(let sessionId, let operationId, let offset):
-                log.notice("Rust requested caret at \(offset)")
-                update = try field.session.replyToCaretChange(
-                    sessionId: sessionId,
-                    operationId: operationId,
-                    outcome: field.adapter.setCaret(atUTF16Offset: offset)
-                )
             }
         }
+
+        return lastUpdate
     }
 }
