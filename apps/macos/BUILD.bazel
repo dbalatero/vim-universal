@@ -12,6 +12,7 @@ BRIDGE_SOURCES = [
     "FixtureMotionSpike.swift",
     "RustGreeting.swift",
     "RustMotion.swift",
+    "SessionKeyTap.swift",
 ]
 
 BRIDGE_TEST_SOURCES = [
