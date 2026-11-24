@@ -454,8 +454,9 @@ impl FieldSession {
         matches!(self.lifecycle, FieldSessionLifecycle::Retired)
     }
 
-    fn retire(&mut self) {
+    pub fn retire(&mut self) {
         self.lifecycle = FieldSessionLifecycle::Retired;
+        self.execution = FieldExecutionState::Idle;
         self.mode = Mode::Insert;
         self.pending_command = PendingCommand::new();
     }
@@ -1308,7 +1309,8 @@ mod tests {
                     [PlatformRequest::ReadFieldSnapshot { .. }]
                 ));
 
-                let snapshot = motion.update.requests.into_iter().next().unwrap();
+                let snapshot =
+                    motion.update.requests.into_iter().next().unwrap();
                 let update = field.fulfill(&mut session, snapshot);
 
                 assert!(matches!(
@@ -1521,28 +1523,103 @@ mod tests {
         }
 
         #[test]
-        fn retired_session_ignores_matching_snapshot_reply() {
+        fn retirement_clears_pending_find_and_passes_escape_through() {
+            let mut session = normal_session();
+            let prefix = session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(prefix.update.ui_state.pending_input, "f");
+
+            session.retire();
+
+            let state = session.ui_state();
+            assert_eq!(state.mode, Mode::Insert);
+            assert!(state.pending_input.is_empty());
+
+            let escape = session.handle_input_key(
+                InputId(2),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+
+            assert_eq!(escape.decision, KeyHandlingDecision::PassThrough);
+            assert!(escape.update.requests.is_empty());
+            assert_eq!(escape.update.failure, None);
+        }
+
+        #[test]
+        fn dispatched_caret_move_finishes_on_original_field_after_retirement() {
+            let mut session_a = normal_session();
+            let mut field_a = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+            let motion = session_a.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+            let snapshot = motion.update.requests.into_iter().next().unwrap();
+            let update = field_a.fulfill(&mut session_a, snapshot);
+            let caret_request = update.requests.into_iter().next().unwrap();
+
+            assert!(matches!(
+                caret_request,
+                PlatformRequest::SetCaret { position: Utf16Offset(4), .. }
+            ));
+            assert_eq!(field_a.caret, 0);
+
+            session_a.retire();
+            let session_b = FieldSession::new(FieldSessionId(2));
+            let field_b = FakeField {
+                text: "another field".encode_utf16().collect(),
+                caret: 0,
+            };
+
+            // The adapter completes the request using the field and session
+            // captured at dispatch, even though B now has focus.
+            let completion = field_a.fulfill(&mut session_a, caret_request);
+
+            assert_eq!(field_a.caret, 4);
+            assert_eq!(field_b.caret, 0);
+            assert_eq!(session_b.ui_state().mode, Mode::Insert);
+            assert!(completion.requests.is_empty());
+            assert_eq!(completion.failure, None);
+            assert!(session_a.is_retired());
+
+            let reopened_a = FieldSession::new(FieldSessionId(3));
+
+            assert_eq!(reopened_a.ui_state().mode, Mode::Insert);
+            assert!(!reopened_a.is_retired());
+        }
+
+        #[test]
+        fn invalidated_session_ignores_matching_snapshot_reply() {
             let mut session = normal_session();
             begin_find(&mut session, 1);
             session.retire();
+
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
+
             assert!(update.requests.is_empty());
             assert_eq!(update.failure, None);
             assert_eq!(update.ui_state.mode, Mode::Insert);
             assert_eq!(update.ui_state.pending_input, "");
             assert!(session.is_retired());
-            assert!(matches!(
-                session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
-                    operation_id: OperationId(0),
-                    ..
-                }
-            ));
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
         }
 
         #[test]
@@ -1802,15 +1879,7 @@ mod tests {
             assert_eq!(update.ui_state.mode, Mode::Insert);
             assert_eq!(update.ui_state.pending_input, "");
             assert!(session.is_retired());
-            assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
-                    operation_id: OperationId(1),
-                    expected_position: Utf16Offset(1),
-                    planning_text,
-                    purpose: FieldOperationPurpose::ExecuteCommand(_),
-                } if planning_text == &text
-            ));
+            assert!(matches!(&session.execution, FieldExecutionState::Idle));
         }
 
         #[test]
