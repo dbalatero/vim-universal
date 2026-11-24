@@ -16,18 +16,22 @@ private func fieldKey(from event: CGEvent) -> FieldKey? {
         keyEvent.specialKey == nil
     else { return nil }
 
-    let modifiers: NSEvent.ModifierFlags = [
-        .command, .control, .option, .shift,
-    ]
-    guard keyEvent.modifierFlags.intersection(modifiers).isEmpty else {
-        return nil
-    }
-
     guard let scalars = keyEvent.characters?.unicodeScalars,
         scalars.count == 1, let scalar = scalars.first
     else { return nil }
 
     return .character(scalar)
+}
+
+private func keyModifiers(from flags: CGEventFlags) -> KeyModifiers {
+    var modifiers: KeyModifiers = []
+
+    if flags.contains(.maskShift) { modifiers.insert(.shift) }
+    if flags.contains(.maskControl) { modifiers.insert(.control) }
+    if flags.contains(.maskAlternate) { modifiers.insert(.alt) }
+    if flags.contains(.maskCommand) { modifiers.insert(.meta) }
+
+    return modifiers
 }
 
 @MainActor
@@ -78,10 +82,12 @@ public final class SessionKeyTap {
                         return Unmanaged.passUnretained(event)
                     }
 
+                    let modifiers: KeyModifiers = keyModifiers(
+                        from: event.flags
+                    )
+
                     // The tap source is installed on the main run loop.
                     let decision = MainActor.assumeIsolated {
-                        // TODO: pass through modifiers
-                        let modifiers: KeyModifiers = []
 
                         return sessionKeyTap.onKey(key, modifiers, targetPID)
                     }
