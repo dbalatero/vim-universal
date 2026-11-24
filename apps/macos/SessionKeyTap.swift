@@ -67,9 +67,7 @@ public final class SessionKeyTap {
                 let sessionKeyTap = Unmanaged<SessionKeyTap>.fromOpaque(context)
                     .takeUnretainedValue()
 
-                if type == .keyDown,
-                    event.getIntegerValueField(.keyboardEventAutorepeat) == 0
-                {
+                if type == .keyDown {
                     guard let key = fieldKey(from: event) else {
                         return Unmanaged.passUnretained(event)
                     }
