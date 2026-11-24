@@ -62,6 +62,71 @@ impl WordClass {
     }
 }
 
+pub(crate) fn word_backward_position(
+    text: &[u16],
+    origin: Utf16Offset,
+    count: usize,
+) -> Result<Utf16Offset, WordMotionError> {
+    if count == 0 {
+        return Err(WordMotionError::InvalidCount);
+    }
+
+    // Validate UTF-16 without allocating a copy.
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    }
+
+    let origin = usize::try_from(origin.0)
+        .map_err(|_| WordMotionError::InvalidOrigin)?;
+
+    if origin > text.len() {
+        return Err(WordMotionError::InvalidOrigin);
+    }
+
+    let segmenter = GraphemeClusterSegmenter::new();
+    let positions = segmenter.segment_utf16(text);
+
+    let mut boundaries: Vec<usize> = vec![0];
+    let mut previous_class = None;
+
+    for position in positions {
+        if position == origin {
+            break;
+        }
+
+        if position > origin {
+            return Err(WordMotionError::InvalidOrigin);
+        }
+
+        let mut chars = char::decode_utf16(text[position..].iter().copied());
+        let Some(decoded) = chars.next() else { break };
+        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+
+        let class = WordClass::of(ch);
+
+        if let Some(previous) = previous_class {
+            let starts_word = match class {
+                WordClass::LineBreak => previous == WordClass::LineBreak,
+                WordClass::Whitespace => false,
+                _ => class != previous,
+            };
+
+            if starts_word {
+                boundaries.push(position);
+            }
+        }
+
+        previous_class = Some(class)
+    }
+
+    println!("{boundaries:?}");
+
+    let index = boundaries.len().saturating_sub(count);
+    let target = boundaries.get(index).copied().unwrap_or(0);
+
+    Ok(Utf16Offset(target as u64))
+}
+
 pub(crate) fn word_forward_position(
     text: &[u16],
     origin: Utf16Offset,
@@ -840,6 +905,111 @@ mod tests {
 
                 assert_eq!(result, Ok(Utf16Offset(empty_line)), "{input:?}");
             }
+        }
+    }
+
+    mod word_backward_position {
+        use super::*;
+
+        #[test]
+        fn backward_from_inside_a_word_lands_on_its_start() {
+            let text: Vec<u16> = "foo bar".encode_utf16().collect();
+
+            let result = word_backward_position(&text, Utf16Offset(6), 1);
+
+            assert_eq!(result, Ok(Utf16Offset(4)));
+        }
+
+        #[test]
+        fn only_word_starts_before_the_cursor_are_candidates() {
+            let text: Vec<u16> = "foo bar baz".encode_utf16().collect();
+
+            let inside = word_backward_position(&text, Utf16Offset(6), 1);
+            let at_start = word_backward_position(&text, Utf16Offset(4), 1);
+
+            assert_eq!(inside, Ok(Utf16Offset(4)));
+            assert_eq!(at_start, Ok(Utf16Offset(0)));
+        }
+
+        #[test]
+        fn counted_b_visits_each_word_class_run_once() {
+            let text: Vec<u16> = "a..界字😀😀b".encode_utf16().collect();
+
+            for (count, expected) in [(1, 5), (2, 3), (3, 1), (4, 0), (5, 0)] {
+                let result =
+                    word_backward_position(&text, Utf16Offset(9), count);
+
+                assert_eq!(result, Ok(Utf16Offset(expected)), "{count}b");
+            }
+        }
+
+        #[test]
+        fn crosses_indentation_and_stops_on_an_empty_line() {
+            for (input, origin, empty_line) in [
+                ("foo\n\n  bar", 7, 4),
+                ("foo\r\r  bar", 7, 4),
+                ("foo\r\n\r\n  bar", 9, 5),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let first =
+                    word_backward_position(&text, Utf16Offset(origin), 1);
+                let second =
+                    word_backward_position(&text, Utf16Offset(origin), 2);
+
+                assert_eq!(first, Ok(Utf16Offset(empty_line)), "{input:?}");
+                assert_eq!(second, Ok(Utf16Offset(0)), "{input:?}");
+            }
+        }
+
+        #[test]
+        fn accepts_field_edges_as_origins() {
+            for (input, origin, expected) in
+                [("", 0, 0), ("a b", 0, 0), ("a b", 3, 2)]
+            {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let result =
+                    word_backward_position(&text, Utf16Offset(origin), 1);
+
+                assert_eq!(
+                    result,
+                    Ok(Utf16Offset(expected)),
+                    "{input:?}, {origin}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_origins_inside_a_grapheme_or_past_the_end() {
+            for (input, origin) in [("😀", 1), ("e\u{0301}", 1), ("a", 2)] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let result =
+                    word_backward_position(&text, Utf16Offset(origin), 1);
+
+                assert_eq!(
+                    result,
+                    Err(WordMotionError::InvalidOrigin),
+                    "{input:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_zero_count() {
+            let result = word_backward_position(&[], Utf16Offset(0), 0);
+
+            assert_eq!(result, Err(WordMotionError::InvalidCount));
+        }
+
+        #[test]
+        fn rejects_invalid_utf16_even_after_the_origin() {
+            let text = [0x61, 0xd800];
+
+            let result = word_backward_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Err(WordMotionError::InvalidUtf16));
         }
     }
 }
