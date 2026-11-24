@@ -1,5 +1,13 @@
 # Planning journal
 
+## 2026-11-24 — Follow the focused field when it moves
+
+The statusline reads the field’s visible bounds when it first appears.
+Follow-up: keep it aligned as the host window moves or resizes and as the
+field scrolls. Verify in a nested scroll area with Normal mode active:
+without another keystroke, the panel should follow the field, hide when it
+scrolls fully out of view, and reappear when it returns.
+
 ## 2026-11-17 — Defer direction-aware selection entry
 
 Narrowed [VIM-36](https://linear.app/vim-universal/issue/VIM-36) at the user's
