@@ -55,14 +55,24 @@ impl PendingCommand {
                 }
 
                 let direction = match key {
+                    Key::Character('f') => FindDirection::Forward,
+                    Key::Character('F') => FindDirection::Backward,
                     Key::Character('i') => {
                         *self = Self::new();
                         return VimParseResult::Complete(
                             VimCommand::EnterInsertMode,
                         );
                     }
-                    Key::Character('f') => FindDirection::Forward,
-                    Key::Character('F') => FindDirection::Backward,
+                    Key::Character('w') => {
+                        let motion = VimMotion::WordForward {
+                            count: self.count.unwrap_or(1),
+                        };
+
+                        *self = Self::new();
+                        return VimParseResult::Complete(VimCommand::Move(
+                            motion,
+                        ));
+                    }
                     _ => {
                         *self = Self::new();
                         return VimParseResult::Unsupported;
@@ -121,10 +131,15 @@ impl PendingCommand {
 
 /// A motion that can move the caret or supply a range to an operator.
 pub(crate) enum VimMotion {
+    // f
     FindCharacter {
         count: u32,
         direction: FindDirection,
         target: char,
+    },
+    // w
+    WordForward {
+        count: u32,
     },
 }
 

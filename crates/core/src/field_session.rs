@@ -5,7 +5,7 @@ use crate::field_session_protocol::{
     Mode, OperationId, PlatformRequest, UiState,
 };
 use crate::key::Key;
-use crate::motion::{Utf16Offset, find_char_position};
+use crate::motion::{Utf16Offset, find_char_position, word_forward_position};
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
     PendingCommand, VimCommand, VimMotion, VimParseResult,
@@ -270,24 +270,34 @@ impl FieldSession {
                     };
                 }
 
-                let VimCommand::Move(VimMotion::FindCharacter {
-                    count,
-                    direction,
-                    target,
-                }) = command
-                else {
-                    unreachable!(
-                        "only movement commands currently request a field snapshot"
-                    );
+                let VimCommand::Move(motion) = &command else {
+                    unreachable!("only movements request a field snapshot");
                 };
 
-                let destination = find_char_position(
-                    snapshot.text(),
-                    Utf16Offset(snapshot.selection().start()),
-                    target,
-                    direction,
-                    count as usize,
-                );
+                let text = snapshot.text();
+                let origin = Utf16Offset(snapshot.selection().start());
+
+                let destination = match motion {
+                    VimMotion::FindCharacter {
+                        count,
+                        direction,
+                        target,
+                    } => find_char_position(
+                        text,
+                        origin,
+                        *target,
+                        *direction,
+                        *count as usize,
+                    )
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+                    VimMotion::WordForward { count } => {
+                        word_forward_position(text, origin, *count as usize)
+                            .map(Some)
+                            .map_err(|_| {
+                                FieldSessionFailure::InvalidPlanningContext
+                            })
+                    }
+                };
 
                 let requests = match destination {
                     Ok(Some(position)) => {
@@ -1254,6 +1264,55 @@ mod tests {
                 assert!(response.update.requests.is_empty());
                 assert_eq!(response.update.failure, None);
             }
+        }
+
+        #[test]
+        fn counted_w_requests_snapshot_then_moves_to_third_word() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two three".encode_utf16().collect(),
+                caret: 0,
+            };
+
+            let prefix = session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('2'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(prefix.decision, KeyHandlingDecision::Consume);
+            assert_eq!(prefix.update.ui_state.pending_input, "2");
+            assert!(prefix.update.requests.is_empty());
+
+            let motion = session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(motion.decision, KeyHandlingDecision::Consume);
+            assert!(motion.update.ui_state.pending_input.is_empty());
+            assert!(matches!(
+                motion.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+
+            let snapshot = motion.update.requests.into_iter().next().unwrap();
+            let update = field.fulfill(&mut session, snapshot);
+
+            assert!(matches!(
+                update.requests.as_slice(),
+                [PlatformRequest::SetCaret {
+                    position: Utf16Offset(8),
+                    ..
+                }]
+            ));
+
+            let set_caret = update.requests.into_iter().next().unwrap();
+            let completion = field.fulfill(&mut session, set_caret);
+
+            assert_eq!(field.caret, 8);
+            assert_unchanged_update(&completion);
         }
 
         #[test]
