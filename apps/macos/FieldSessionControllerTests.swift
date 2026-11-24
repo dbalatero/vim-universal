@@ -35,6 +35,39 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(controller.handleKey(.character("f"), modifiers: []), .passThrough)
     }
 
+    func testSwitchingFocusBeforeQueuedWorkRunsPreservesBothCarets() async throws {
+        let firstCaret = NSRange(location: 2, length: 0)
+        let secondCaret = NSRange(location: 4, length: 0)
+        let first = try await testAXField("first", multiline: true, selection: firstCaret)
+        let second = try await testAXField("second", multiline: true, selection: secondCaret)
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(first.element))
+
+        XCTAssertEqual(controller.handleKey(.escape), .consume)
+        try controller.focusChanged(to: AXFieldAdapter(second.element))
+
+        await waitForQueuedKeyWork()
+        XCTAssertEqual(first.editor.selectedRange(), firstCaret)
+        XCTAssertEqual(second.editor.selectedRange(), secondCaret)
+    }
+
+    func testReturningToSameFieldDiscardsWorkFromItsPreviousSession() async throws {
+        let caret = NSRange(location: 2, length: 0)
+        let first = try await testAXField("first", multiline: true, selection: caret)
+        let second = try await testAXField("second")
+        let adapter = AXFieldAdapter(first.element)
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: adapter)
+
+        XCTAssertEqual(controller.handleKey(.escape), .consume)
+        try controller.focusChanged(to: AXFieldAdapter(second.element))
+        try controller.focusChanged(to: adapter)
+
+        await waitForQueuedKeyWork()
+        XCTAssertEqual(first.editor.selectedRange(), caret)
+        XCTAssertEqual(controller.handleKey(.character("x")), .passThrough)
+    }
+
     func testEscapePassesThroughAfterBlur() async throws {
         let field = try await testAXField("hello")
         let controller = FieldSessionController()
@@ -82,6 +115,13 @@ final class FieldSessionControllerTests: XCTestCase {
 }
 
 // A key decision returns before the requested AX work finishes.
+@MainActor
+private func waitForQueuedKeyWork() async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+    }
+}
+
 @MainActor
 private func waitForCaret(
     at offset: Int, in editor: NSTextView, file: StaticString = #filePath, line: UInt = #line

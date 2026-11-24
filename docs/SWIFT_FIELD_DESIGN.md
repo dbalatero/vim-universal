@@ -17,7 +17,7 @@ read and change the field needs to vary.
   then try Escape, `f i`, and `i` followed by ordinary typing.
 - [x] Drive that same sequence through the controller with an in-memory
   `NSTextView`. Verify that duplicate focus preserves a pending find.
-- [ ] Verify that queued work from a retired session leaves selections
+- [x] Verify that queued work from a retired session leaves selections
   unchanged when switching fields or returning to the original field.
 - [ ] Replace the fixture PID tap with a session tap. Follow the foreground
   app and apply the bundle-ID blocklist.
