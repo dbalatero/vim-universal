@@ -21,7 +21,7 @@ read and change the field needs to vary.
   unchanged when switching fields or returning to the original field.
 - [ ] Replace the fixture PID tap with a session tap. Follow the foreground
   app and apply the bundle-ID blocklist.
-- [ ] Wire the statusline to session updates and visible field bounds.
+- [x] Wire the statusline to session updates and visible field bounds.
 - [ ] Check the live macOS boundary: key suppression and pass-through across
   app switches, plus panel placement, scrolling, and click-through.
 
