@@ -5,6 +5,50 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
+    func testDiscardReleasesInputBeforeReadingSnapshot() throws {
+        let session = try FieldSession()
+        let field = SnapshotProbeField()
+        let facts = try XCTUnwrap(field.readInputFacts())
+        let response = try session.submitKey(.escape, facts: facts)
+        let request = try XCTUnwrap(response.update.requests.first)
+        guard case .readFieldSnapshot(let sessionId, _) = request else {
+            return XCTFail("Expected Escape to request a field snapshot")
+        }
+
+        let batch = FieldSessionUpdate(
+            uiState: response.update.uiState,
+            requests: [
+                .discardInputs(sessionId: sessionId, inputIds: [7]), request,
+            ],
+            failure: nil
+        )
+
+        let focused = FieldSessionController.FocusedField(
+            adapter: field,
+            session: session,
+            facts: facts,
+            processID: getpid(),
+        )
+
+        focused.retainedEvents[7] = try XCTUnwrap(CGEvent(source: nil))
+        focused.retainedEvents[8] = try XCTUnwrap(CGEvent(source: nil))
+
+        var snapshotReads = 0
+        field.onReadSnapshot = { [unowned focused] in
+            XCTAssertEqual(Set(focused.retainedEvents.keys), [8])
+            snapshotReads += 1
+            return .acquisitionFailed
+        }
+
+        let update = try FieldSessionController().fulfillPlatformRequests(
+            in: batch,
+            for: focused,
+        )
+
+        XCTAssertEqual(snapshotReads, 1)
+        XCTAssertEqual(update.failure, .snapshotAcquisitionFailed)
+    }
+
     // MARK: - focusChanged
 
     func testDuplicateFocusPreservesPendingFind() async throws {
@@ -12,22 +56,23 @@ final class FieldSessionControllerTests: XCTestCase {
             "a😀i",
             selection: NSRange(location: 1, length: 0)
         )
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(element))
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .consume
         )
         try await waitForCaret(at: 0, in: editor)
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: getpid()),
+            controller.handleKey(.character("f"), targetPID: getpid(), event: event),
             .consume
         )
 
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: getpid()),
+            controller.handleKey(.character("i"), targetPID: getpid(), event: event),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
@@ -38,10 +83,11 @@ final class FieldSessionControllerTests: XCTestCase {
             "first",
             selection: NSRange(location: 1, length: 0)
         )
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(first.element))
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .consume
         )
         try await waitForCaret(at: 0, in: first.editor)
@@ -50,7 +96,7 @@ final class FieldSessionControllerTests: XCTestCase {
         try controller.focusChanged(to: AXFieldAdapter(second.element))
 
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: getpid()),
+            controller.handleKey(.character("f"), targetPID: getpid(), event: event),
             .passThrough
         )
     }
@@ -71,6 +117,7 @@ final class FieldSessionControllerTests: XCTestCase {
             multiline: true,
             selection: secondCaret
         )
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
 
         // Identify this controller's panel by showing it once on the first field.
@@ -79,7 +126,7 @@ final class FieldSessionControllerTests: XCTestCase {
             $0 is NSPanel && $0.isVisible
         }
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .consume
         )
         await waitForQueuedKeyWork()
@@ -96,7 +143,7 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertFalse(statusline.isVisible)
 
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .consume
         )
         try controller.focusChanged(to: AXFieldAdapter(second.element))
@@ -118,11 +165,12 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         let second = try await testAXField("second")
         let adapter = AXFieldAdapter(first.element)
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         try controller.focusChanged(to: adapter)
 
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .consume
         )
         try controller.focusChanged(to: AXFieldAdapter(second.element))
@@ -131,31 +179,33 @@ final class FieldSessionControllerTests: XCTestCase {
         await waitForQueuedKeyWork()
         XCTAssertEqual(first.editor.selectedRange(), caret)
         XCTAssertEqual(
-            controller.handleKey(.character("x"), targetPID: getpid()),
+            controller.handleKey(.character("x"), targetPID: getpid(), event: event),
             .passThrough
         )
     }
 
     func testEscapePassesThroughAfterBlur() async throws {
         let field = try await testAXField("hello")
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
 
         try controller.focusChanged(to: nil)
 
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .passThrough
         )
     }
 
     // MARK: - handleKey
 
-    func testEscapePassesThroughWithoutAFocusedField() {
+    func testEscapePassesThroughWithoutAFocusedField() throws {
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
 
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .passThrough
         )
     }
@@ -165,30 +215,31 @@ final class FieldSessionControllerTests: XCTestCase {
             "a😀i",
             selection: NSRange(location: 1, length: 0)
         )
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         let fieldPID = getpid()
         let otherPID = getppid()
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: fieldPID),
+            controller.handleKey(.escape, targetPID: fieldPID, event: event),
             .consume
         )
         try await waitForCaret(at: 0, in: editor)
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: fieldPID),
+            controller.handleKey(.character("f"), targetPID: fieldPID, event: event),
             .consume
         )
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: otherPID),
+            controller.handleKey(.character("i"), targetPID: otherPID, event: event),
             .passThrough
         )
         await waitForQueuedKeyWork()
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: fieldPID),
+            controller.handleKey(.character("i"), targetPID: fieldPID, event: event),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
@@ -196,6 +247,7 @@ final class FieldSessionControllerTests: XCTestCase {
 
     func testControlEscapePassesThroughInInsertMode() async throws {
         let field = try await testAXField("hello")
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
 
@@ -203,7 +255,8 @@ final class FieldSessionControllerTests: XCTestCase {
             controller.handleKey(
                 .escape,
                 modifiers: .control,
-                targetPID: getpid()
+                targetPID: getpid(),
+                event: event
             ),
             .passThrough
         )
@@ -215,36 +268,64 @@ final class FieldSessionControllerTests: XCTestCase {
             multiline: true,
             selection: NSRange(location: 1, length: 0)
         )
+        let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(
-            controller.handleKey(.escape, targetPID: getpid()),
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
             .consume
         )
         try await waitForCaret(at: 0, in: editor)
 
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: getpid()),
+            controller.handleKey(.character("f"), targetPID: getpid(), event: event),
             .consume
         )
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: getpid()),
+            controller.handleKey(.character("i"), targetPID: getpid(), event: event),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: getpid()),
+            controller.handleKey(.character("i"), targetPID: getpid(), event: event),
             .consume
         )
         XCTAssertEqual(
-            controller.handleKey(.character("x"), targetPID: getpid()),
+            controller.handleKey(.character("x"), targetPID: getpid(), event: event),
             .passThrough
         )
         editor.insertText("x", replacementRange: editor.selectedRange())
         XCTAssertEqual(editor.string, "a😀xi")
     }
+}
+
+private final class SnapshotProbeField: FieldAdapter {
+    var onReadSnapshot: () -> FieldSnapshotOutcome = { .acquisitionFailed }
+
+    func readSnapshot() -> FieldSnapshotOutcome { onReadSnapshot() }
+
+    func readInputFacts() -> FieldInputFacts? {
+        FieldInputFacts(
+            canReadTextAndSelection: true,
+            canSetSelection: true,
+            isPassword: false,
+            composition: .inactive
+        )
+    }
+
+    func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome {
+        XCTFail("A failed snapshot should finish without moving the caret")
+        return .refusedBeforeChange
+    }
+
+    func representsSameField(as other: any FieldAdapter) -> Bool {
+        (other as? SnapshotProbeField) === self
+    }
+
+    func readVisibleBounds() -> CGRect? { nil }
+    func readProcessID() -> pid_t? { getpid() }
 }
 
 // A key decision returns before the requested AX work finishes.

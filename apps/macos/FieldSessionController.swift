@@ -1,3 +1,4 @@
+import AppKit
 import Dispatch
 import OSLog
 
@@ -7,8 +8,8 @@ private let log = Logger(
 )
 
 @MainActor
-public class FieldSessionController {
-    private struct FocusedField {
+public final class FieldSessionController {
+    internal final class FocusedField {
         // Reads and updates this host field.
         let adapter: any FieldAdapter
 
@@ -20,6 +21,20 @@ public class FieldSessionController {
 
         // Cached process ID this field belongs to
         let processID: pid_t
+
+        var retainedEvents: [UInt64: CGEvent] = [:]
+
+        init(
+            adapter: any FieldAdapter,
+            session: FieldSession,
+            facts: FieldInputFacts,
+            processID: pid_t
+        ) {
+            self.adapter = adapter
+            self.session = session
+            self.facts = facts
+            self.processID = processID
+        }
     }
 
     // Keeps track of the currently focused field
@@ -62,7 +77,8 @@ public class FieldSessionController {
     public func handleKey(
         _ key: FieldKey,
         modifiers: KeyModifiers = [],
-        targetPID: pid_t
+        targetPID: pid_t,
+        event: CGEvent
     )
         -> KeyHandlingDecision
     {
@@ -82,6 +98,12 @@ public class FieldSessionController {
                 modifiers: modifiers,
                 facts: focused.facts,
             )
+
+            if response.decision == .deferInput {
+                // We are submitting keys too quickly, so we need to retain this
+                // event to handle it later.
+                focused.retainedEvents[response.inputId] = event
+            }
 
             let decision = String(describing: response.decision)
             log.notice(
@@ -127,7 +149,7 @@ public class FieldSessionController {
         statusline.update(nil)
     }
 
-    private func fulfillPlatformRequests(
+    func fulfillPlatformRequests(
         in initialUpdate: FieldSessionUpdate,
         for field: FocusedField
     ) throws -> FieldSessionUpdate {
@@ -172,6 +194,10 @@ public class FieldSessionController {
                             )
                         )
                     )
+                case .discardInputs(_, let inputIds):
+                    for inputId in inputIds {
+                        field.retainedEvents.removeValue(forKey: inputId)
+                    }
                 }
             }
         }

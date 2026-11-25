@@ -126,6 +126,10 @@ final class FieldSessionTests: XCTestCase {
         let text = "a😀i"
         var caret = 1
 
+        enum UnexpectedRequest: Error {
+            case discardInputs
+        }
+
         func fulfill(_ request: PlatformRequest) throws -> FieldSessionUpdate {
             switch request {
             case .readFieldSnapshot(let sessionId, let operationId):
@@ -149,6 +153,8 @@ final class FieldSessionTests: XCTestCase {
                         )
                     )
                 )
+            case .discardInputs:
+                throw UnexpectedRequest.discardInputs
             }
         }
 
