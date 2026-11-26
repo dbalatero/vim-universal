@@ -57,14 +57,24 @@ typedef struct {
 
 #define VU_REQUEST_READ_FIELD_SNAPSHOT 0U
 #define VU_REQUEST_SET_CARET 1U
+#define VU_REQUEST_DISCARD_INPUTS 2U
 
 typedef struct {
   uint32_t request_type; // VU_REQUEST_*
-  // Return both IDs with the reply to this request.
+
+  // Field session ID the request belongs to
   uint64_t session_id;
+
+  // Operation ID used for snapshot and set caret requests
+  // `0` for DISCARD_INPUTS
   uint64_t operation_id;
+
   // UTF-16 offset for SET_CARET. Zero for READ_FIELD_SNAPSHOT.
   uint64_t caret_position;
+
+  // IDs for DISCARD_INPUTS. Valid until the parent owning update is freed.
+  const uint64_t *input_ids;
+  size_t input_ids_len;
 } VUPlatformRequest;
 
 #define VU_SESSION_FAILURE_NONE 0U

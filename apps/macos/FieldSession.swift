@@ -185,6 +185,16 @@ extension PlatformRequest {
                 operationId: raw.operation_id,
                 utf16Offset: raw.caret_position
             )
+        case VU_REQUEST_DISCARD_INPUTS:
+            let ids = UnsafeBufferPointer(
+                start: raw.input_ids,
+                count: raw.input_ids_len
+            )
+
+            self = .discardInputs(
+                sessionId: raw.session_id,
+                inputIds: Array(ids),
+            )
         default:
             throw SessionError.invalidRequestType(raw.request_type)
         }

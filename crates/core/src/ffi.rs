@@ -689,13 +689,20 @@ impl FieldSessionFailure {
 
 const VU_REQUEST_READ_FIELD_SNAPSHOT: u32 = 0;
 const VU_REQUEST_SET_CARET: u32 = 1;
+const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
 
 #[repr(C)]
 pub struct VUPlatformRequest {
     pub request_type: u32,
     pub session_id: u64,
     pub operation_id: u64,
+
+    // Used for SET_CARET
     pub caret_position: u64,
+
+    // Used for DISCARD_INPUTS
+    pub input_ids: *const u64,
+    pub input_ids_len: usize,
 }
 
 impl VUPlatformRequest {
@@ -708,7 +715,11 @@ impl VUPlatformRequest {
                 request_type: VU_REQUEST_READ_FIELD_SNAPSHOT,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
+
+                // unused:
                 caret_position: 0,
+                input_ids: std::ptr::null(),
+                input_ids_len: 0,
             },
             PlatformRequest::SetCaret {
                 session_id,
@@ -719,7 +730,39 @@ impl VUPlatformRequest {
                 session_id: session_id.0,
                 operation_id: operation_id.0,
                 caret_position: position.0,
+
+                // unused:
+                input_ids: std::ptr::null(),
+                input_ids_len: 0,
             },
+            PlatformRequest::DiscardInputs {
+                session_id,
+                input_ids,
+            } => {
+                let ids = input_ids
+                    .into_iter()
+                    .map(|id| id.0)
+                    .collect::<Vec<u64>>()
+                    .into_boxed_slice();
+
+                let input_ids_len = ids.len();
+                let input_ids = if ids.is_empty() {
+                    std::ptr::null()
+                } else {
+                    Box::into_raw(ids) as *const u64
+                };
+
+                VUPlatformRequest {
+                    request_type: VU_REQUEST_DISCARD_INPUTS,
+                    session_id: session_id.0,
+                    input_ids,
+                    input_ids_len,
+
+                    // Unused
+                    caret_position: 0,
+                    operation_id: 0,
+                }
+            }
         }
     }
 }
@@ -792,8 +835,26 @@ pub unsafe extern "C" fn vu_owned_session_update_free(
         );
 
         // SAFETY: from_update transferred a boxed slice with this pointer
-        // and element count. The caller relinquishes ownership here.
-        unsafe { drop(Box::from_raw(requests)) };
+        // and element count.
+        let requests = unsafe { Box::from_raw(requests) };
+
+        for request in requests.iter() {
+            if !request.input_ids.is_null() {
+                let ids = std::ptr::slice_from_raw_parts_mut(
+                    request.input_ids as *mut u64,
+                    request.input_ids_len,
+                );
+
+                // SAFETY: from_request transferred this boxed ID slice to the
+                // update struct.
+                unsafe { drop(Box::from_raw(ids)) }
+            }
+        }
+
+        // This would automatically happen at the end, but explicitly dropping
+        // here just to make it clear, since we're doing other manual memory
+        // stuff in this function above.
+        drop(requests);
     }
 }
 
@@ -1058,6 +1119,52 @@ mod tests {
                 );
                 assert_error_and_free(response, VU_STATUS_INVALID_HANDLE);
             }
+        }
+    }
+
+    #[test]
+    fn owned_discard_request_preserves_input_order_and_empty_lists() {
+        use crate::field_session_protocol::{Mode, UiState};
+
+        for expected in [&[9_u64, 2][..], &[]] {
+            let update = FieldSessionUpdate {
+                ui_state: UiState {
+                    mode: Mode::Normal,
+                    pending_input: String::new(),
+                },
+                requests: vec![PlatformRequest::DiscardInputs {
+                    session_id: FieldSessionId(17),
+                    input_ids: expected.iter().copied().map(InputId).collect(),
+                }],
+                failure: None,
+            };
+
+            let raw = VUOwnedSessionUpdate::from_update(update);
+
+            assert_eq!(raw.requests_len, 1);
+            assert!(!raw.requests.is_null());
+            // SAFETY: the live update owns this one-element request array.
+            let request = unsafe { &*raw.requests };
+            assert_eq!(request.request_type, VU_REQUEST_DISCARD_INPUTS);
+            assert_eq!(request.session_id, 17);
+            assert_eq!(request.input_ids_len, expected.len());
+
+            if expected.is_empty() {
+                assert!(request.input_ids.is_null());
+            } else {
+                assert!(!request.input_ids.is_null());
+                // SAFETY: the live request owns this many initialized IDs.
+                let ids = unsafe {
+                    std::slice::from_raw_parts(
+                        request.input_ids,
+                        request.input_ids_len,
+                    )
+                };
+                assert_eq!(ids, expected);
+            }
+
+            // SAFETY: all reads are finished; release the original update once.
+            unsafe { vu_owned_session_update_free(raw) };
         }
     }
 
