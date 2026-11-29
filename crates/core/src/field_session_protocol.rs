@@ -84,6 +84,10 @@ pub(crate) enum PlatformRequest {
         operation_id: OperationId,
         position: Utf16Offset,
     },
+    DiscardInputs {
+        session_id: FieldSessionId,
+        input_ids: Vec<InputId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

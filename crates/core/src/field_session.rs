@@ -1089,6 +1089,11 @@ mod tests {
                             },
                         })
                     }
+                    PlatformRequest::DiscardInputs { .. } => {
+                        panic!(
+                            "unexpected discard while fulfilling a field motion"
+                        )
+                    }
                 }
             }
         }
@@ -1571,7 +1576,10 @@ mod tests {
 
             assert!(matches!(
                 caret_request,
-                PlatformRequest::SetCaret { position: Utf16Offset(4), .. }
+                PlatformRequest::SetCaret {
+                    position: Utf16Offset(4),
+                    ..
+                }
             ));
             assert_eq!(field_a.caret, 0);
 
