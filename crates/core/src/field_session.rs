@@ -318,14 +318,11 @@ impl FieldSession {
                     // This Normal-mode find requires a collapsed caret.
                     //
                     // TODO(VIM-40): Reconcile invalid context when safe instead of retiring.
-                    self.retire();
-
                     return FieldSessionUpdate {
-                        ui_state: self.ui_state(),
-                        requests: Vec::new(),
                         failure: Some(
                             FieldSessionFailure::InvalidPlanningContext,
                         ),
+                        ..self.retire()
                     };
                 }
 
@@ -381,14 +378,12 @@ impl FieldSession {
                     Err(_) => {
                         // TODO(VIM-40): Reconcile invalid context when safe
                         // instead of retiring it
-                        self.retire();
 
                         return FieldSessionUpdate {
-                            ui_state: self.ui_state(),
-                            requests: Vec::new(),
                             failure: Some(
                                 FieldSessionFailure::InvalidPlanningContext,
                             ),
+                            ..self.retire()
                         };
                     }
                 };
@@ -488,8 +483,10 @@ impl FieldSession {
                         }
                         Err(reason) => {
                             // TODO(VIM-40): Reconcile readback failures when safe
-                            self.retire();
-                            failure = Some(reason);
+                            return FieldSessionUpdate {
+                                failure: Some(reason),
+                                ..self.retire()
+                            };
                         }
                     }
                 }
@@ -584,11 +581,17 @@ impl FieldSession {
         matches!(self.lifecycle, FieldSessionLifecycle::Retired)
     }
 
-    pub fn retire(&mut self) {
+    pub fn retire(&mut self) -> FieldSessionUpdate {
         self.lifecycle = FieldSessionLifecycle::Retired;
         self.execution = FieldExecutionState::Idle;
         self.mode = Mode::Insert;
         self.pending_command = PendingCommand::new();
+
+        FieldSessionUpdate {
+            ui_state: self.ui_state(),
+            requests: self.discard_queued_inputs().into_iter().collect(),
+            failure: None,
+        }
     }
 
     fn matches_snapshot_request(
@@ -1171,6 +1174,23 @@ mod tests {
             assert_eq!(update.failure, None);
             assert!(update.requests.is_empty());
         }
+    }
+
+    fn assert_only_discard(update: &FieldSessionUpdate, expected: InputId) {
+        let [
+            PlatformRequest::DiscardInputs {
+                session_id,
+                input_ids,
+            },
+        ] = update.requests.as_slice()
+        else {
+            panic!(
+                "expected one discard request for {expected:?}, got {} requests",
+                update.requests.len()
+            );
+        };
+        assert_eq!(*session_id, FieldSessionId(1));
+        assert_eq!(input_ids.as_slice(), &[expected]);
     }
 
     mod session_flow {
@@ -1968,23 +1988,6 @@ mod tests {
             )
         }
 
-        fn assert_only_discard(update: &FieldSessionUpdate, expected: InputId) {
-            let [
-                PlatformRequest::DiscardInputs {
-                    session_id,
-                    input_ids,
-                },
-            ] = update.requests.as_slice()
-            else {
-                panic!(
-                    "expected one discard request for {expected:?}, got {} requests",
-                    update.requests.len()
-                );
-            };
-            assert_eq!(*session_id, FieldSessionId(1));
-            assert_eq!(input_ids.as_slice(), &[expected]);
-        }
-
         #[test]
         fn queued_escape_cancels_the_count_before_the_next_word_motion() {
             let mut session = normal_session();
@@ -2366,6 +2369,59 @@ mod tests {
         }
 
         #[test]
+        fn explicit_retirement_discards_queued_input_exactly_once() {
+            let mut session = normal_session();
+            begin_find(&mut session, 1);
+            let queued = press_char(&mut session, 3, 'w');
+            assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+            let retired = session.retire();
+            assert!(
+                session.queued_inputs.is_empty(),
+                "explicit retirement must drain the queued key"
+            );
+            assert_only_discard(&retired, InputId(3));
+            assert_eq!(retired.ui_state.mode, Mode::Insert);
+            assert_eq!(retired.failure, None);
+
+            let repeated = session.retire();
+            assert!(
+                repeated.requests.is_empty(),
+                "input 3 was already released"
+            );
+            let fresh = press_char(&mut session, 4, 'w');
+            assert_eq!(fresh.decision, KeyHandlingDecision::PassThrough);
+        }
+
+        #[test]
+        fn invalid_planning_context_reports_retirement_cleanup() {
+            let text: Vec<u16> = "e\u{301} hello".encode_utf16().collect();
+            // A selection fails before planning; a caret inside é fails during planning.
+            for (start, length) in [(0, 2), (1, 0)] {
+                let mut session = normal_session();
+                begin_find(&mut session, 1);
+                let queued = press_char(&mut session, 3, 'w');
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                let retired =
+                    session.handle_snapshot_reply(FieldSnapshotReply {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(0),
+                        result: Ok(
+                            FieldSnapshot::new(&text, start, length).unwrap()
+                        ),
+                    });
+
+                assert_eq!(
+                    retired.failure,
+                    Some(FieldSessionFailure::InvalidPlanningContext)
+                );
+                assert_only_discard(&retired, InputId(3));
+                assert!(session.is_retired());
+            }
+        }
+
+        #[test]
         fn invalidated_session_ignores_matching_snapshot_reply() {
             let mut session = normal_session();
             begin_find(&mut session, 1);
@@ -2516,6 +2572,13 @@ mod tests {
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
 
+            let queued = session.handle_input_key(
+                InputId(3),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+            assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
             let update = session.handle_caret_change_reply(CaretChangeReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(1),
@@ -2528,7 +2591,7 @@ mod tests {
                 update.failure,
                 Some(FieldSessionFailure::CaretReadbackUnavailable)
             );
-            assert!(update.requests.is_empty());
+            assert_only_discard(&update, InputId(3));
             assert_eq!(update.ui_state.mode, Mode::Insert);
             assert_eq!(update.ui_state.pending_input, "");
             assert!(session.is_retired());
@@ -2566,6 +2629,13 @@ mod tests {
                     ),
                 });
 
+                let queued = session.handle_input_key(
+                    InputId(3),
+                    KeyInput::for_char('w'),
+                    supported_field_facts(),
+                );
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
                 let readback_text: Vec<u16> =
                     observed_text.encode_utf16().collect();
                 let update =
@@ -2588,7 +2658,7 @@ mod tests {
                     "case: {name}",
                 );
 
-                assert!(update.requests.is_empty(), "case: {name}");
+                assert_only_discard(&update, InputId(3));
                 assert_eq!(
                     update.ui_state.mode,
                     Mode::Insert,
