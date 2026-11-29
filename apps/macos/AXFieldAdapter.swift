@@ -136,8 +136,7 @@ public final class AXFieldAdapter: FieldAdapter {
             return .unresolved
         }
 
-        let readback = FieldSnapshotOutcome.read(from: element)
-        return .finished(readback: readback)
+        return .finished(readback: readSnapshot())
     }
 
     public func readSnapshot() -> FieldSnapshotOutcome {

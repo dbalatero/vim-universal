@@ -9,7 +9,6 @@ BRIDGE_SOURCES = [
     "FieldSession.swift",
     "FieldSessionController.swift",
     "FieldStatusline.swift",
-    "FixtureMotionSpike.swift",
     "SessionKeyTap.swift",
 ]
 
