@@ -29,13 +29,6 @@ pub enum KeyHandlingDecision {
 
     /// Suppress and retain the native event. Rust queues its key and ID
     /// and will later instruct the adapter to deliver or discard it.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "Deferred input handling follows in VIM-38"
-        )
-    )]
     Defer,
 }
 
