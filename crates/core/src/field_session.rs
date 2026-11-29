@@ -25,6 +25,7 @@ pub struct FieldSession {
     next_operation_id: u64,
     lifecycle: FieldSessionLifecycle,
     queued_inputs: VecDeque<(InputId, KeyInput)>,
+    input_suspended_after_overflow: bool,
 }
 
 enum FieldSessionLifecycle {
@@ -51,6 +52,8 @@ enum FieldExecutionState {
     },
 }
 
+const MAX_QUEUED_INPUTS: usize = 64;
+
 impl FieldExecutionState {
     pub fn operation_id(&self) -> Option<OperationId> {
         match self {
@@ -73,6 +76,7 @@ impl FieldSession {
             next_operation_id: 0,
             lifecycle: FieldSessionLifecycle::Active,
             queued_inputs: VecDeque::new(),
+            input_suspended_after_overflow: false,
         }
     }
 
@@ -101,9 +105,37 @@ impl FieldSession {
             };
         }
 
+        if self.input_suspended_after_overflow {
+            return KeyResponse {
+                decision: KeyHandlingDecision::Consume,
+                update: FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(FieldSessionFailure::QueueOverflowFailure),
+                },
+            };
+        }
+
         let busy = !matches!(&self.execution, FieldExecutionState::Idle);
         if !self.queued_inputs.is_empty() || (busy && self.mode == Mode::Normal)
         {
+            if self.queued_inputs.len() >= MAX_QUEUED_INPUTS {
+                // Mark suspended
+                self.input_suspended_after_overflow = true;
+                let discard = self.discard_queued_inputs();
+
+                return KeyResponse {
+                    decision: KeyHandlingDecision::Consume,
+                    update: FieldSessionUpdate {
+                        ui_state: self.ui_state(),
+                        requests: discard.into_iter().collect(),
+                        failure: Some(
+                            FieldSessionFailure::QueueOverflowFailure,
+                        ),
+                    },
+                };
+            }
+
             self.queued_inputs.push_back((input_id, input));
 
             return KeyResponse {
@@ -334,6 +366,10 @@ impl FieldSession {
                 };
 
                 let requests = match destination {
+                    Ok(_) if self.input_suspended_after_overflow => {
+                        self.input_suspended_after_overflow = false;
+                        Vec::new()
+                    }
                     Ok(Some(position)) => {
                         vec![self.request_caret_change(
                             FieldOperationPurpose::ExecuteCommand(command),
@@ -446,6 +482,7 @@ impl FieldSession {
                             }
 
                             self.execution = FieldExecutionState::Idle;
+                            self.input_suspended_after_overflow = false;
 
                             return self.drain_queued_normal_keys();
                         }
@@ -458,9 +495,18 @@ impl FieldSession {
                 }
 
                 CaretChangeOutcome::RefusedBeforeChange => {
-                    self.execution = FieldExecutionState::Idle;
-                    failure = Some(FieldSessionFailure::CaretChangeRefused);
+                    if self.input_suspended_after_overflow {
+                        // After overflow, a refusal gives us no caret readback
+                        // to verify, so retire the session and let keys pass
+                        // through until focus changes.
+                        self.retire();
+                    } else {
+                        // An ordinary refusal leaves the session ready for the
+                        // next command.
+                        self.execution = FieldExecutionState::Idle;
+                    }
 
+                    failure = Some(FieldSessionFailure::CaretChangeRefused);
                     requests.extend(self.discard_queued_inputs());
                 }
             }
@@ -500,6 +546,11 @@ impl FieldSession {
         // anything from the host adapter, we need to keep
         // processing keys until we hit the `w` which
         // will ask for a field snapshot back.
+        //
+        // TODO(VIM-39): If a queued `i` enters Insert mode, request host
+        // delivery for the remaining input. Until then it stays queued, and
+        // overflow here can leave the session suspended with no platform reply
+        // outstanding.
         while self.mode == Mode::Normal
             && matches!(self.execution, FieldExecutionState::Idle)
         {
@@ -1592,6 +1643,234 @@ mod tests {
                 },
             });
             assert_unchanged_update(&late);
+        }
+
+        fn overflow_queue(
+            session: &mut FieldSession,
+            first_id: u64,
+        ) -> (u64, KeyResponse) {
+            let overflow_id = first_id + MAX_QUEUED_INPUTS as u64;
+            for id in first_id..overflow_id {
+                let queued = press_char(session, id, 'w');
+                assert_eq!(
+                    queued.decision,
+                    KeyHandlingDecision::Defer,
+                    "input {id} should still fit in the queue"
+                );
+            }
+
+            (overflow_id, press_char(session, overflow_id, 'w'))
+        }
+
+        #[test]
+        fn queue_overflow_discards_retained_inputs() {
+            let mut session = normal_session();
+            let first = press_char(&mut session, 1, 'w');
+            assert!(matches!(
+                first.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+
+            let (overflow_id, overflow) = overflow_queue(&mut session, 2);
+
+            assert_eq!(overflow.decision, KeyHandlingDecision::Consume);
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+            let [PlatformRequest::DiscardInputs { input_ids, .. }] =
+                overflow.update.requests.as_slice()
+            else {
+                panic!("expected one discard request on overflow");
+            };
+            let expected_ids: Vec<_> = (2..overflow_id).map(InputId).collect();
+            assert_eq!(
+                input_ids, &expected_ids,
+                "release every retained ID in order"
+            );
+            assert!(session.queued_inputs.is_empty());
+        }
+
+        #[test]
+        fn late_snapshot_resumes_input_without_running_the_old_motion() {
+            // On this field, w has a destination and fz has no match.
+            for (command, prefix, target) in
+                [("w", None, 'w'), ("fz", Some('f'), 'z')]
+            {
+                let mut session = normal_session();
+                let mut field = FakeField {
+                    text: "one two".encode_utf16().collect(),
+                    caret: 0,
+                };
+                if let Some(key) = prefix {
+                    press_char(&mut session, 1, key);
+                }
+                let motion = press_char(&mut session, 2, target);
+                let Ok([snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]) =
+                    <[PlatformRequest; 1]>::try_from(motion.update.requests)
+                else {
+                    panic!("{command} should issue one snapshot request");
+                };
+
+                let (overflow_id, overflow) = overflow_queue(&mut session, 3);
+                assert_eq!(
+                    overflow.update.failure,
+                    Some(FieldSessionFailure::QueueOverflowFailure)
+                );
+                let blocked = press_char(&mut session, overflow_id + 1, 'w');
+                assert_eq!(blocked.decision, KeyHandlingDecision::Consume);
+                assert_eq!(
+                    blocked.update.failure,
+                    Some(FieldSessionFailure::QueueOverflowFailure)
+                );
+                assert!(blocked.update.requests.is_empty());
+                assert!(session.queued_inputs.is_empty());
+
+                let late = field.fulfill(&mut session, snapshot);
+                assert!(
+                    !late.requests.iter().any(|request| matches!(
+                        request,
+                        PlatformRequest::SetCaret { .. }
+                    )),
+                    "the late {command} snapshot must not start a caret move"
+                );
+
+                let fresh = press_char(&mut session, overflow_id + 2, 'w');
+                assert_eq!(
+                    fresh.update.failure, None,
+                    "input should resume after {command}"
+                );
+                assert!(
+                    matches!(
+                        fresh.update.requests.as_slice(),
+                        [PlatformRequest::ReadFieldSnapshot { .. }]
+                    ),
+                    "a fresh w should request its own snapshot after {command}"
+                );
+            }
+        }
+
+        #[test]
+        fn refused_caret_change_after_overflow_retires_session() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+            let first = press_char(&mut session, 1, 'w');
+            let snapshot = first
+                .update
+                .requests
+                .into_iter()
+                .next()
+                .expect("w should request a snapshot");
+            let planned = field.fulfill(&mut session, snapshot);
+            let [
+                PlatformRequest::SetCaret {
+                    session_id,
+                    operation_id,
+                    ..
+                },
+            ] = planned.requests.as_slice()
+            else {
+                panic!("expected a pending caret move");
+            };
+
+            let (overflow_id, overflow) = overflow_queue(&mut session, 2);
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+
+            let refused = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                outcome: CaretChangeOutcome::RefusedBeforeChange,
+            });
+
+            assert_eq!(
+                refused.failure,
+                Some(FieldSessionFailure::CaretChangeRefused)
+            );
+            assert!(refused.requests.is_empty());
+            assert!(
+                session.is_retired(),
+                "refusal after overflow should retire the session"
+            );
+
+            let fresh = press_char(&mut session, overflow_id + 1, 'w');
+            assert_eq!(fresh.decision, KeyHandlingDecision::PassThrough);
+            assert_eq!(fresh.update.failure, None);
+            assert!(fresh.update.requests.is_empty());
+        }
+
+        #[test]
+        fn queue_overflow_preserves_an_already_dispatched_caret_move() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two three".encode_utf16().collect(),
+                caret: 0,
+            };
+            let first = press_char(&mut session, 1, 'w');
+            let snapshot = first
+                .update
+                .requests
+                .into_iter()
+                .next()
+                .expect("the first w should request a snapshot");
+            let planned = field.fulfill(&mut session, snapshot);
+            let Ok(
+                [
+                    caret_move @ PlatformRequest::SetCaret {
+                        operation_id, ..
+                    },
+                ],
+            ) = <[PlatformRequest; 1]>::try_from(planned.requests)
+            else {
+                panic!("the snapshot should produce one caret move");
+            };
+
+            // The adapter has the move, but hasn't reported its completion.
+            let (overflow_id, overflow) = overflow_queue(&mut session, 2);
+
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+            assert!(
+                matches!(session.execution, FieldExecutionState::AwaitingCaretChange {
+                operation_id: pending, ..
+            } if pending == operation_id),
+                "overflow must preserve the dispatched move"
+            );
+            assert_eq!(field.caret, 0);
+
+            let completion = field.fulfill(&mut session, caret_move);
+
+            assert_eq!(field.caret, 4, "the original w should finish at two");
+            assert_ne!(session.execution.operation_id(), Some(operation_id));
+            assert!(
+                !completion.requests.iter().any(|request| matches!(
+                    request,
+                    PlatformRequest::SetCaret { .. }
+                )),
+                "completion must not dispatch a second caret move"
+            );
+
+            let fresh = press_char(&mut session, overflow_id + 1, 'w');
+
+            assert_eq!(fresh.decision, KeyHandlingDecision::Consume);
+            assert_eq!(
+                fresh.update.failure, None,
+                "verified caret completion should resume command acceptance"
+            );
+            assert!(
+                matches!(
+                    fresh.update.requests.as_slice(),
+                    [PlatformRequest::ReadFieldSnapshot { .. }]
+                ),
+                "the fresh w should start its own motion"
+            );
         }
 
         #[test]
