@@ -36,7 +36,7 @@ private func keyModifiers(from flags: CGEventFlags) -> KeyModifiers {
 
 @MainActor
 public final class SessionKeyTap {
-    public typealias KeyHandler = (FieldKey, KeyModifiers, pid_t) ->
+    public typealias KeyHandler = (FieldKey, KeyModifiers, pid_t, CGEvent) ->
         KeyHandlingDecision
 
     private let onKey: KeyHandler
@@ -87,12 +87,26 @@ public final class SessionKeyTap {
                     // The tap source is installed on the main run loop.
                     let decision = MainActor.assumeIsolated {
 
-                        return sessionKeyTap.onKey(key, modifiers, targetPID)
+                        return sessionKeyTap.onKey(
+                            key,
+                            modifiers,
+                            targetPID,
+                            event
+                        )
                     }
 
+                    switch decision {
                     // If we decide to consume the key, don't allow the key press
-                    // through to macOS
-                    if decision == .consume { return nil }
+                    // through to macOS.
+                    //
+                    // If we defer input due to rate limiting, then we also want
+                    // to swallow the key press until we need to deal with
+                    // it later.
+                    case .consume, .deferInput:
+                        return nil
+                    case .passThrough:
+                        break
+                    }
                 }
 
                 return Unmanaged.passUnretained(event)

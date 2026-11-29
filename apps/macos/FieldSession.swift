@@ -162,11 +162,13 @@ public struct FieldSessionUpdate {
 public struct FieldKeyResponse {
     public let decision: KeyHandlingDecision
     public let update: FieldSessionUpdate
+    public let inputId: UInt64
 }
 
 public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
     case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
+    case discardInputs(sessionId: UInt64, inputIds: [UInt64])
 }
 
 extension PlatformRequest {
@@ -294,7 +296,11 @@ public final class FieldSession {
         let update = try decodeSessionUpdate(raw.update)
         self.uiState = update.uiState
 
-        return FieldKeyResponse(decision: decision, update: update)
+        return FieldKeyResponse(
+            decision: decision,
+            update: update,
+            inputId: inputId,
+        )
     }
 
     func replyToSnapshot(
