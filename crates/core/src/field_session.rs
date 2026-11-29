@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::field_session_protocol::{
     CaretChangeOutcome, CaretChangeReply, FieldInputFacts, FieldSessionFailure,
     FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
@@ -22,6 +24,7 @@ pub struct FieldSession {
     execution: FieldExecutionState,
     next_operation_id: u64,
     lifecycle: FieldSessionLifecycle,
+    queued_inputs: VecDeque<(InputId, KeyInput)>,
 }
 
 enum FieldSessionLifecycle {
@@ -69,6 +72,7 @@ impl FieldSession {
             execution: FieldExecutionState::Idle,
             next_operation_id: 0,
             lifecycle: FieldSessionLifecycle::Active,
+            queued_inputs: VecDeque::new(),
         }
     }
 
@@ -81,7 +85,7 @@ impl FieldSession {
 
     pub fn handle_input_key(
         &mut self,
-        _input_id: InputId,
+        input_id: InputId,
         input: KeyInput,
         facts: FieldInputFacts,
     ) -> KeyResponse {
@@ -97,9 +101,22 @@ impl FieldSession {
             };
         }
 
-        if !matches!(&self.execution, FieldExecutionState::Idle) {
-            // TODO(VIM-38): Defer and queue input while platform work
-            // is pending.
+        let busy = !matches!(&self.execution, FieldExecutionState::Idle);
+        if !self.queued_inputs.is_empty() || (busy && self.mode == Mode::Normal)
+        {
+            self.queued_inputs.push_back((input_id, input));
+
+            return KeyResponse {
+                decision: KeyHandlingDecision::Defer,
+                update: FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: None,
+                },
+            };
+        }
+
+        if busy {
             return KeyResponse {
                 decision: KeyHandlingDecision::Consume,
                 update: FieldSessionUpdate {
@@ -139,26 +156,28 @@ impl FieldSession {
                     },
                 }
             }
-            Mode::Normal => {
-                if input.modifiers.has_non_shift_modifiers() {
-                    // TODO(VIM-41): Apply interrupt and host-shortcut policies
-                    self.pending_command = PendingCommand::new();
-
-                    return KeyResponse {
-                        decision: KeyHandlingDecision::Consume,
-                        update: FieldSessionUpdate {
-                            ui_state: self.ui_state(),
-                            requests: Vec::new(),
-                            failure: Some(
-                                FieldSessionFailure::UnsupportedModifiedInput,
-                            ),
-                        },
-                    };
-                }
-
-                self.handle_idle_normal_key(input.key)
-            }
+            Mode::Normal => self.handle_normal_input(input),
         }
+    }
+
+    fn handle_normal_input(&mut self, input: KeyInput) -> KeyResponse {
+        if input.modifiers.has_non_shift_modifiers() {
+            // TODO(VIM-41): Apply interrupt and host-shortcut policies
+            self.pending_command = PendingCommand::new();
+
+            return KeyResponse {
+                decision: KeyHandlingDecision::Consume,
+                update: FieldSessionUpdate {
+                    ui_state: self.ui_state(),
+                    requests: Vec::new(),
+                    failure: Some(
+                        FieldSessionFailure::UnsupportedModifiedInput,
+                    ),
+                },
+            };
+        }
+
+        self.handle_idle_normal_key(input.key)
     }
 
     pub fn handle_snapshot_reply(
@@ -240,14 +259,19 @@ impl FieldSession {
                 }
             }
             Err(FieldSnapshotFailure::TargetUnavailable) => {
-                self.retire();
-
-                FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: Some(FieldSessionFailure::FieldTargetUnavailable),
-                }
+                self.retire_unavailable_target()
             }
+        }
+    }
+
+    fn retire_unavailable_target(&mut self) -> FieldSessionUpdate {
+        let discard = self.discard_queued_inputs();
+        self.retire();
+
+        FieldSessionUpdate {
+            ui_state: self.ui_state(),
+            requests: discard.into_iter().collect(),
+            failure: Some(FieldSessionFailure::FieldTargetUnavailable),
         }
     }
 
@@ -317,7 +341,7 @@ impl FieldSession {
                             snapshot.text(),
                         )]
                     }
-                    Ok(None) => Vec::new(),
+                    Ok(None) => return self.drain_queued_normal_keys(),
                     Err(_) => {
                         // TODO(VIM-40): Reconcile invalid context when safe
                         // instead of retiring it
@@ -349,13 +373,7 @@ impl FieldSession {
                 }
             }
             Err(FieldSnapshotFailure::TargetUnavailable) => {
-                self.retire();
-
-                FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: Some(FieldSessionFailure::FieldTargetUnavailable),
-                }
+                self.retire_unavailable_target()
             }
         }
     }
@@ -382,6 +400,7 @@ impl FieldSession {
         reply: CaretChangeReply<'_>,
     ) -> FieldSessionUpdate {
         let mut failure = None;
+        let mut requests = Vec::new();
 
         if !self.is_retired()
             && self.matches_caret_change_request(
@@ -426,7 +445,9 @@ impl FieldSession {
                                 self.mode = Mode::Normal;
                             }
 
-                            self.execution = FieldExecutionState::Idle
+                            self.execution = FieldExecutionState::Idle;
+
+                            return self.drain_queued_normal_keys();
                         }
                         Err(reason) => {
                             // TODO(VIM-40): Reconcile readback failures when safe
@@ -439,13 +460,71 @@ impl FieldSession {
                 CaretChangeOutcome::RefusedBeforeChange => {
                     self.execution = FieldExecutionState::Idle;
                     failure = Some(FieldSessionFailure::CaretChangeRefused);
+
+                    requests.extend(self.discard_queued_inputs());
                 }
             }
         }
 
         FieldSessionUpdate {
             ui_state: self.ui_state(),
-            requests: Vec::new(),
+            requests,
+            failure,
+        }
+    }
+
+    fn discard_queued_inputs(&mut self) -> Option<PlatformRequest> {
+        let input_ids: Vec<InputId> = self
+            .queued_inputs
+            .drain(0..)
+            .map(|(input_id, _)| input_id)
+            .collect();
+
+        if input_ids.is_empty() {
+            return None;
+        }
+
+        Some(PlatformRequest::DiscardInputs {
+            session_id: self.id,
+            input_ids,
+        })
+    }
+
+    fn drain_queued_normal_keys(&mut self) -> FieldSessionUpdate {
+        let mut failure = None;
+        let mut requests = Vec::new();
+
+        // Keep processing keys while idle and in normal
+        // mode. This allows something like '2w' in the queue
+        // to drain properly: since the `2` doesn't request
+        // anything from the host adapter, we need to keep
+        // processing keys until we hit the `w` which
+        // will ask for a field snapshot back.
+        while self.mode == Mode::Normal
+            && matches!(self.execution, FieldExecutionState::Idle)
+        {
+            // Handle any queued up inputs, if any
+            let Some((input_id, input)) = self.queued_inputs.pop_front() else {
+                break;
+            };
+
+            let response = self.handle_normal_input(input);
+
+            // Since we handled the queued input here, we
+            // tell the host to discard the held key event.
+            requests.push(PlatformRequest::DiscardInputs {
+                session_id: self.id,
+                input_ids: vec![input_id],
+            });
+
+            // Add in any other requests from the response
+            requests.extend(response.update.requests);
+            failure = failure.or(response.update.failure);
+        }
+
+        FieldSessionUpdate {
+            ui_state: self.ui_state(),
+            requests,
             failure,
         }
     }
@@ -1280,6 +1359,406 @@ mod tests {
                 assert!(response.update.requests.is_empty());
                 assert_eq!(response.update.failure, None);
             }
+        }
+
+        fn finish_word_motion(
+            session: &mut FieldSession,
+            field: &mut FakeField,
+            snapshot: PlatformRequest,
+        ) -> FieldSessionUpdate {
+            let planned = field.fulfill(session, snapshot);
+            assert_eq!(planned.requests.len(), 1, "expected one caret move");
+            let caret_move = planned.requests.into_iter().next().unwrap();
+            field.fulfill(session, caret_move)
+        }
+
+        #[test]
+        fn busy_normal_key_is_deferred() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two three".encode_utf16().collect(),
+                caret: 0,
+            };
+
+            let first = session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+            let second = session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+
+            assert_eq!(first.decision, KeyHandlingDecision::Consume);
+            assert_eq!(second.decision, KeyHandlingDecision::Defer);
+            assert!(second.update.requests.is_empty());
+
+            let snapshot = first
+                .update
+                .requests
+                .into_iter()
+                .next()
+                .expect("first w should request a snapshot");
+            let after_first =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            assert_eq!(field.caret, 4);
+            let [discard, next_snapshot] = after_first.requests.try_into()
+                .unwrap_or_else(|requests: Vec<_>| panic!(
+                    "expected a discard and a snapshot after the first w, got {} requests",
+                    requests.len()
+                ));
+            let PlatformRequest::DiscardInputs { input_ids, .. } = discard
+            else {
+                panic!(
+                    "expected to release the second w's retained event first"
+                );
+            };
+            assert_eq!(input_ids, [InputId(2)]);
+            assert!(
+                matches!(
+                    next_snapshot,
+                    PlatformRequest::ReadFieldSnapshot { .. }
+                ),
+                "expected a fresh snapshot for the second w"
+            );
+
+            let after_second =
+                finish_word_motion(&mut session, &mut field, next_snapshot);
+
+            assert_eq!(field.caret, 8);
+            assert!(
+                after_second.requests.is_empty(),
+                "both motions should be finished"
+            );
+        }
+
+        #[test]
+        fn no_match_snapshot_reply_drains_queued_normal_key() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+
+            // We queue up `fzw`.
+            //   - fz will not find a z char, so it will do nothing
+            //   - the w should drain from the queue and fire normally, moving
+            //     the cursor to 'two'
+            let prefix = session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('f'),
+                supported_field_facts(),
+            );
+            let find = session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('z'),
+                supported_field_facts(),
+            );
+            let queued_word = session.handle_input_key(
+                InputId(2),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+
+            assert!(prefix.update.requests.is_empty());
+            assert_eq!(queued_word.decision, KeyHandlingDecision::Defer);
+
+            let snapshot = find
+                .update
+                .requests
+                .into_iter()
+                .next()
+                .expect("fz should request a snapshot");
+            let after_find = field.fulfill(&mut session, snapshot);
+
+            assert_eq!(field.caret, 0);
+            assert_eq!(
+                after_find.requests.len(),
+                2,
+                "a missed find should release the queued w and request its snapshot"
+            );
+        }
+
+        #[test]
+        fn drains_queued_count_and_word_motion_after_caret_completion() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two three four".encode_utf16().collect(),
+                caret: 0,
+            };
+
+            let first = session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+            for (id, key) in [(2, '2'), (3, 'w')] {
+                let queued = session.handle_input_key(
+                    InputId(id),
+                    KeyInput::for_char(key),
+                    supported_field_facts(),
+                );
+
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                assert!(queued.update.requests.is_empty());
+            }
+
+            let snapshot = first
+                .update
+                .requests
+                .into_iter()
+                .next()
+                .expect("first w should request a snapshot");
+            let mut completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+            assert_eq!(field.caret, 4);
+
+            let Some(snapshot @ PlatformRequest::ReadFieldSnapshot { .. }) =
+                completed.requests.pop()
+            else {
+                panic!(
+                    "after the first w, draining must continue past the queued 2 and request a snapshot for 2w"
+                );
+            };
+            let mut released = Vec::new();
+            for request in completed.requests {
+                let PlatformRequest::DiscardInputs { input_ids, .. } = request
+                else {
+                    panic!(
+                        "only retained-event cleanup should precede the 2w snapshot"
+                    );
+                };
+                released.extend(input_ids);
+            }
+            assert_eq!(released, [InputId(2), InputId(3)]);
+
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            assert_eq!(field.caret, 14, "2w should move from two to four");
+            assert!(completed.requests.is_empty());
+        }
+
+        #[test]
+        fn refused_caret_change_discards_queued_input() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+            let first = press_char(&mut session, 1, 'w');
+            let snapshot = first.update.requests.into_iter().next().unwrap();
+            let planned = field.fulfill(&mut session, snapshot);
+            let [
+                PlatformRequest::SetCaret {
+                    session_id,
+                    operation_id,
+                    position,
+                },
+            ] = planned.requests.as_slice()
+            else {
+                panic!("expected one caret move");
+            };
+            let queued = press_char(&mut session, 2, 'w');
+            assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+            let refused = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                outcome: CaretChangeOutcome::RefusedBeforeChange,
+            });
+
+            assert_eq!(
+                refused.failure,
+                Some(FieldSessionFailure::CaretChangeRefused)
+            );
+            assert_only_discard(&refused, InputId(2));
+            assert!(session.queued_inputs.is_empty());
+            assert_eq!(field.caret, 0);
+
+            let late = session.handle_caret_change_reply(CaretChangeReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                outcome: CaretChangeOutcome::Finished {
+                    readback: Ok(FieldSnapshot::new(
+                        &field.text,
+                        position.0,
+                        0,
+                    )
+                    .unwrap()),
+                },
+            });
+            assert_unchanged_update(&late);
+        }
+
+        #[test]
+        fn target_loss_discards_queued_input_on_retirement() {
+            let mut session = normal_session();
+            let first = press_char(&mut session, 1, 'w');
+            let [
+                PlatformRequest::ReadFieldSnapshot {
+                    session_id,
+                    operation_id,
+                },
+            ] = first.update.requests.as_slice()
+            else {
+                panic!("expected one snapshot request");
+            };
+            let queued = press_char(&mut session, 2, 'w');
+            assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+            let retired = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                result: Err(FieldSnapshotFailure::TargetUnavailable),
+            });
+
+            assert_eq!(
+                retired.failure,
+                Some(FieldSessionFailure::FieldTargetUnavailable)
+            );
+            assert!(session.is_retired());
+            assert_only_discard(&retired, InputId(2));
+            assert!(session.queued_inputs.is_empty());
+
+            let text: Vec<u16> = "one two".encode_utf16().collect();
+            let late = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
+            });
+            assert!(late.requests.is_empty());
+            assert_eq!(late.failure, None);
+            assert_eq!(
+                press_char(&mut session, 3, 'y').decision,
+                KeyHandlingDecision::PassThrough
+            );
+        }
+
+        #[test]
+        fn later_typing_waits_behind_queued_insert_input() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+            let first = press_char(&mut session, 1, 'w');
+            for (id, key) in [(2, 'i'), (3, 'x')] {
+                assert_eq!(
+                    press_char(&mut session, id, key).decision,
+                    KeyHandlingDecision::Defer
+                );
+            }
+
+            let snapshot = first.update.requests.into_iter().next().unwrap();
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            assert_eq!(completed.ui_state.mode, Mode::Insert);
+            assert_only_discard(&completed, InputId(2));
+            assert_eq!(
+                session.queued_inputs.front().map(|(id, _)| *id),
+                Some(InputId(3))
+            );
+
+            let later = press_char(&mut session, 4, 'y');
+
+            assert_eq!(
+                later.decision,
+                KeyHandlingDecision::Defer,
+                "y must wait behind retained x"
+            );
+            assert!(later.update.requests.is_empty());
+            let queued: Vec<_> =
+                session.queued_inputs.iter().map(|(id, _)| *id).collect();
+            assert_eq!(queued, [InputId(3), InputId(4)]);
+        }
+
+        fn press_char(
+            session: &mut FieldSession,
+            id: u64,
+            key: char,
+        ) -> KeyResponse {
+            session.handle_input_key(
+                InputId(id),
+                KeyInput::for_char(key),
+                supported_field_facts(),
+            )
+        }
+
+        fn assert_only_discard(update: &FieldSessionUpdate, expected: InputId) {
+            let [
+                PlatformRequest::DiscardInputs {
+                    session_id,
+                    input_ids,
+                },
+            ] = update.requests.as_slice()
+            else {
+                panic!(
+                    "expected one discard request for {expected:?}, got {} requests",
+                    update.requests.len()
+                );
+            };
+            assert_eq!(*session_id, FieldSessionId(1));
+            assert_eq!(input_ids.as_slice(), &[expected]);
+        }
+
+        #[test]
+        fn queued_escape_cancels_the_count_before_the_next_word_motion() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two three four".encode_utf16().collect(),
+                caret: 0,
+            };
+            let escape = KeyInput {
+                key: Key::Escape,
+                modifiers: Modifiers::default(),
+            };
+
+            let first = session.handle_input_key(
+                InputId(1),
+                KeyInput::for_char('w'),
+                supported_field_facts(),
+            );
+            for (id, input) in [
+                (2, KeyInput::for_char('2')),
+                (3, escape),
+                (4, KeyInput::for_char('w')),
+            ] {
+                let queued = session.handle_input_key(
+                    InputId(id),
+                    input,
+                    supported_field_facts(),
+                );
+
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                assert!(queued.update.ui_state.pending_input.is_empty());
+                assert!(queued.update.requests.is_empty());
+            }
+
+            let snapshot = first
+                .update
+                .requests
+                .into_iter()
+                .next()
+                .expect("first w should request a snapshot");
+            let mut drained =
+                finish_word_motion(&mut session, &mut field, snapshot);
+            assert_eq!(field.caret, 4);
+
+            let Some(snapshot @ PlatformRequest::ReadFieldSnapshot { .. }) =
+                drained.requests.pop()
+            else {
+                panic!("the w after Escape should request a snapshot");
+            };
+            let finished =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            assert_eq!(field.caret, 8, "Escape should cancel 2 before w runs");
+            assert!(finished.requests.is_empty());
         }
 
         #[test]
@@ -2426,7 +2905,7 @@ mod tests {
         }
 
         #[test]
-        fn rejects_busy_input_without_replacing_pending_operation() {
+        fn defers_busy_input_without_replacing_pending_operation() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -2452,11 +2931,9 @@ mod tests {
                 },
                 supported_field_facts(),
             );
-            assert_eq!(response.decision, KeyHandlingDecision::Consume);
-            assert_eq!(
-                response.update.failure,
-                Some(FieldSessionFailure::SessionBusy)
-            );
+
+            assert_eq!(response.decision, KeyHandlingDecision::Defer);
+            assert_eq!(response.update.failure, None);
             assert!(response.update.requests.is_empty());
             assert!(matches!(
                 &session.execution,
@@ -2483,11 +2960,9 @@ mod tests {
                 KeyInput::for_char('f'),
                 supported_field_facts(),
             );
-            assert_eq!(response.decision, KeyHandlingDecision::Consume);
-            assert_eq!(
-                response.update.failure,
-                Some(FieldSessionFailure::SessionBusy)
-            );
+
+            assert_eq!(response.decision, KeyHandlingDecision::Defer);
+            assert_eq!(response.update.failure, None);
             assert!(response.update.requests.is_empty());
             assert_eq!(response.update.ui_state.pending_input, "");
             assert!(matches!(
@@ -2507,19 +2982,42 @@ mod tests {
                     readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
                 },
             });
-            assert_eq!(update.failure, None);
-            assert!(update.requests.is_empty());
-            assert_eq!(update.ui_state.pending_input, "");
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::UnsupportedModifiedInput)
+            );
+            let mut released = Vec::new();
+            for request in update.requests {
+                let PlatformRequest::DiscardInputs {
+                    session_id,
+                    input_ids,
+                } = request
+                else {
+                    panic!("expected only retained input cleanup");
+                };
+                assert_eq!(session_id, FieldSessionId(1));
+                released.extend(input_ids);
+            }
+            assert_eq!(released, [InputId(3), InputId(4)]);
+            assert_eq!(update.ui_state.pending_input, "f");
             assert!(matches!(session.execution, FieldExecutionState::Idle));
 
-            // The rejected f was not buffered for later interpretation.
+            // The queued f is now waiting for its find target.
             let response = session.handle_input_key(
                 InputId(5),
                 KeyInput::for_char('e'),
                 supported_field_facts(),
             );
-            assert!(response.update.requests.is_empty());
-            assert!(matches!(session.execution, FieldExecutionState::Idle));
+
+            assert!(matches!(
+                response.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+            assert!(matches!(
+                session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot { .. }
+            ));
         }
 
         #[test]
