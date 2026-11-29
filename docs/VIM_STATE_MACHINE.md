@@ -236,6 +236,10 @@ an explicit unknown-direction fallback for that behavior.
 
 ### Session invalidation
 
+Keep each dispatched request bound to its original field and session through
+completion. Before activating a fresh session for the same field, establish
+that the old request has finished or can no longer change the field.
+
 Blur or a change of field exits Vim and retires the session. Reset all session
 state, including pending syntax, queued input and command memory; late replies
 cannot revive it. Returning to the same field starts fresh in Insert.
