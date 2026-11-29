@@ -124,6 +124,7 @@ public enum FieldSessionFailure: Equatable {
     case caretReadbackUnavailable
     case unsupportedModifiedInput
     case sessionBusy
+    case queueOverflowFailure
 }
 
 extension FieldSessionFailure {
@@ -147,6 +148,8 @@ extension FieldSessionFailure {
             return .unsupportedModifiedInput
         case VU_SESSION_FAILURE_SESSION_BUSY:
             return .sessionBusy
+        case VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE:
+            return .queueOverflowFailure
         default:
             throw SessionError.invalidSessionFailure(code)
         }
