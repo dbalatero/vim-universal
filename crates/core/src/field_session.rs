@@ -2229,6 +2229,75 @@ mod tests {
             assert_ne!(y_op, *x_op);
         }
 
+        #[test]
+        fn duplicate_delivery_reply_leaves_later_typing_queued() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+            let first = press_char(&mut session, 1, 'w');
+            press_char(&mut session, 2, 'i');
+            press_char(&mut session, 3, 'x');
+
+            let snapshot = first.update.requests.into_iter().next().unwrap();
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+            let [
+                PlatformRequest::DiscardInputs { .. },
+                PlatformRequest::DeliverInputs {
+                    session_id,
+                    operation_id: x_op,
+                    ..
+                },
+            ] = completed.requests.as_slice()
+            else {
+                panic!("expected delivery of x");
+            };
+            let delivered = |operation_id| InputDeliveryReply {
+                session_id: *session_id,
+                operation_id,
+                outcome: InputDeliveryOutcome::Delivered,
+            };
+
+            press_char(&mut session, 4, 'y');
+            let after_x = session.handle_input_delivery_reply(delivered(*x_op));
+            let [
+                PlatformRequest::DeliverInputs {
+                    operation_id: y_op,
+                    input_ids,
+                    ..
+                },
+            ] = after_x.requests.as_slice()
+            else {
+                panic!("expected delivery of y");
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(4)]);
+
+            let z = press_char(&mut session, 5, 'z');
+            assert_eq!(z.decision, KeyHandlingDecision::Defer);
+
+            let duplicate =
+                session.handle_input_delivery_reply(delivered(*x_op));
+
+            assert!(duplicate.requests.is_empty());
+            assert_eq!(duplicate.failure, None);
+            assert_eq!(session.execution.operation_id(), Some(*y_op));
+            assert_eq!(
+                session.queued_inputs.front().map(|key| key.id),
+                Some(InputId(5))
+            );
+
+            let after_y = session.handle_input_delivery_reply(delivered(*y_op));
+
+            let [PlatformRequest::DeliverInputs { input_ids, .. }] =
+                after_y.requests.as_slice()
+            else {
+                panic!("expected delivery of z");
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(5)]);
+        }
+
         fn press_char(
             session: &mut FieldSession,
             id: u64,
