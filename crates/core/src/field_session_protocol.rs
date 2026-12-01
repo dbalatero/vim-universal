@@ -65,6 +65,7 @@ pub struct UiState {
 }
 
 /// Defines work that the platform adapter needs to do on behalf of a field session
+#[derive(Debug)]
 pub(crate) enum PlatformRequest {
     /// Acquire the field's text and selection, then report a snapshot reply
     /// back

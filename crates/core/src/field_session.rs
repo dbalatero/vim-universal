@@ -16,6 +16,12 @@ use crate::pending_command::{
     PendingCommand, VimCommand, VimMotion, VimParseResult,
 };
 
+struct QueuedInput {
+    id: InputId,
+    input: KeyInput,
+    facts: FieldInputFacts,
+}
+
 /// Owns Vim state for one interaction with a focused field
 pub struct FieldSession {
     id: FieldSessionId,
@@ -24,7 +30,7 @@ pub struct FieldSession {
     execution: FieldExecutionState,
     next_operation_id: u64,
     lifecycle: FieldSessionLifecycle,
-    queued_inputs: VecDeque<(InputId, KeyInput)>,
+    queued_inputs: VecDeque<QueuedInput>,
     input_suspended_after_overflow: bool,
 }
 
@@ -50,6 +56,9 @@ enum FieldExecutionState {
         expected_position: Utf16Offset,
         planning_text: Vec<u16>,
     },
+    AwaitingFieldDelivery {
+        operation_id: OperationId,
+    },
 }
 
 const MAX_QUEUED_INPUTS: usize = 64;
@@ -59,7 +68,8 @@ impl FieldExecutionState {
         match self {
             Self::Idle => None,
             Self::AwaitingFieldSnapshot { operation_id, .. }
-            | Self::AwaitingCaretChange { operation_id, .. } => {
+            | Self::AwaitingCaretChange { operation_id, .. }
+            | Self::AwaitingFieldDelivery { operation_id, .. } => {
                 Some(*operation_id)
             }
         }
@@ -117,7 +127,14 @@ impl FieldSession {
         }
 
         let busy = !matches!(&self.execution, FieldExecutionState::Idle);
-        if !self.queued_inputs.is_empty() || (busy && self.mode == Mode::Normal)
+        let awaiting_field_delivery = matches!(
+            &self.execution,
+            FieldExecutionState::AwaitingFieldDelivery { .. }
+        );
+
+        if !self.queued_inputs.is_empty()
+            || (busy && self.mode == Mode::Normal)
+            || awaiting_field_delivery
         {
             if self.queued_inputs.len() >= MAX_QUEUED_INPUTS {
                 // Mark suspended
@@ -136,7 +153,11 @@ impl FieldSession {
                 };
             }
 
-            self.queued_inputs.push_back((input_id, input));
+            self.queued_inputs.push_back(QueuedInput {
+                id: input_id,
+                input,
+                facts,
+            });
 
             return KeyResponse {
                 decision: KeyHandlingDecision::Defer,
@@ -161,10 +182,7 @@ impl FieldSession {
 
         match self.mode {
             Mode::Insert => {
-                if matches!(input.key, Key::Escape)
-                    && !input.modifiers.has_non_shift_modifiers()
-                    && facts.permits_normal_entry()
-                {
+                if Self::is_requesting_normal_entry(input, facts) {
                     let request = self.request_field_snapshot(
                         FieldOperationPurpose::EnterNormalMode,
                     );
@@ -190,6 +208,15 @@ impl FieldSession {
             }
             Mode::Normal => self.handle_normal_input(input),
         }
+    }
+
+    fn is_requesting_normal_entry(
+        input: KeyInput,
+        facts: FieldInputFacts,
+    ) -> bool {
+        matches!(input.key, Key::Escape)
+            && !input.modifiers.has_non_shift_modifiers()
+            && facts.permits_normal_entry()
     }
 
     fn handle_normal_input(&mut self, input: KeyInput) -> KeyResponse {
@@ -520,7 +547,7 @@ impl FieldSession {
         let input_ids: Vec<InputId> = self
             .queued_inputs
             .drain(0..)
-            .map(|(input_id, _)| input_id)
+            .map(|queued_input| queued_input.id)
             .collect();
 
         if input_ids.is_empty() {
@@ -537,37 +564,78 @@ impl FieldSession {
         let mut failure = None;
         let mut requests = Vec::new();
 
-        // Keep processing keys while idle and in normal
-        // mode. This allows something like '2w' in the queue
-        // to drain properly: since the `2` doesn't request
-        // anything from the host adapter, we need to keep
-        // processing keys until we hit the `w` which
-        // will ask for a field snapshot back.
-        //
-        // TODO(VIM-39): If a queued `i` enters Insert mode, request host
-        // delivery for the remaining input. Until then it stays queued, and
-        // overflow here can leave the session suspended with no platform reply
-        // outstanding.
-        while self.mode == Mode::Normal
-            && matches!(self.execution, FieldExecutionState::Idle)
-        {
+        // Keep processing keys while idle and in normal mode. This allows
+        // something like '2w' in the queue to drain properly: since the `2`
+        // doesn't request anything from the host adapter, we need to keep
+        // processing keys until we hit the `w` which will ask for a field
+        // snapshot back.
+        while matches!(self.execution, FieldExecutionState::Idle) {
             // Handle any queued up inputs, if any
-            let Some((input_id, input)) = self.queued_inputs.pop_front() else {
+            let Some(queued) = self.queued_inputs.pop_front() else {
                 break;
             };
 
-            let response = self.handle_normal_input(input);
+            match self.mode {
+                Mode::Normal => {
+                    let response = self.handle_normal_input(queued.input);
 
-            // Since we handled the queued input here, we
-            // tell the host to discard the held key event.
-            requests.push(PlatformRequest::DiscardInputs {
-                session_id: self.id,
-                input_ids: vec![input_id],
-            });
+                    requests.push(PlatformRequest::DiscardInputs {
+                        session_id: self.id,
+                        input_ids: vec![queued.id],
+                    });
 
-            // Add in any other requests from the response
-            requests.extend(response.update.requests);
-            failure = failure.or(response.update.failure);
+                    requests.extend(response.update.requests);
+                    failure = failure.or(response.update.failure);
+                }
+
+                // We hit an ESC key in the queue for example
+                Mode::Insert
+                    if Self::is_requesting_normal_entry(
+                        queued.input,
+                        queued.facts,
+                    ) =>
+                {
+                    requests.push(PlatformRequest::DiscardInputs {
+                        session_id: self.id,
+                        input_ids: vec![queued.id],
+                    });
+                    requests.push(self.request_field_snapshot(
+                        FieldOperationPurpose::EnterNormalMode,
+                    ));
+                }
+
+                Mode::Insert => {
+                    let mut input_ids = vec![queued.id];
+                    let drain_count = self
+                        .queued_inputs
+                        .iter()
+                        .take_while(|queued| {
+                            !Self::is_requesting_normal_entry(
+                                queued.input,
+                                queued.facts,
+                            )
+                        })
+                        .count();
+
+                    input_ids.extend(
+                        self.queued_inputs
+                            .drain(..drain_count)
+                            .map(|next| next.id),
+                    );
+
+                    let operation_id = self.allocate_operation_id();
+                    self.execution =
+                        FieldExecutionState::AwaitingFieldDelivery {
+                            operation_id,
+                        };
+
+                    requests.push(PlatformRequest::DeliverInputs {
+                        session_id: self.id,
+                        operation_id,
+                        input_ids,
+                    });
+                }
+            }
         }
 
         FieldSessionUpdate {
@@ -1943,7 +2011,122 @@ mod tests {
         }
 
         #[test]
-        fn later_typing_waits_behind_queued_insert_input() {
+        fn finishing_word_motion_requests_delivery_of_queued_insert_input() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+
+            let w_press = press_char(&mut session, 1, 'w');
+            let insert_press = press_char(&mut session, 2, 'i');
+            let x_char_press = press_char(&mut session, 3, 'x');
+            let y_char_press = press_char(&mut session, 4, 'y');
+
+            assert_eq!(w_press.decision, KeyHandlingDecision::Consume);
+            assert_eq!(insert_press.decision, KeyHandlingDecision::Defer);
+            assert_eq!(x_char_press.decision, KeyHandlingDecision::Defer);
+            assert_eq!(y_char_press.decision, KeyHandlingDecision::Defer);
+
+            let w_completed = finish_word_motion(
+                &mut session,
+                &mut field,
+                w_press.update.requests.into_iter().next().unwrap(),
+            );
+
+            assert_eq!(field.caret, 4);
+
+            let requests = w_completed.requests.as_slice();
+            let [
+                PlatformRequest::DiscardInputs {
+                    input_ids: discarded_ids,
+                    ..
+                },
+                PlatformRequest::DeliverInputs {
+                    input_ids: delivered_ids,
+                    operation_id: deliver_operation_id,
+                    ..
+                },
+            ] = requests
+            else {
+                panic!(
+                    "expected a discard followed by a delivery, got {requests:#?}"
+                );
+            };
+
+            assert_eq!(discarded_ids.as_slice(), [InputId(2)]);
+            assert_eq!(delivered_ids.as_slice(), [InputId(3), InputId(4)]);
+
+            let FieldExecutionState::AwaitingFieldDelivery {
+                operation_id: actual_operation_id,
+            } = session.execution
+            else {
+                panic!(
+                    "Expected session execution state to be AwaitingFieldDelivery"
+                );
+            };
+
+            assert_eq!(&actual_operation_id, deliver_operation_id);
+        }
+
+        #[test]
+        fn queued_escape_after_insert_requests_normal_entry_snapshot() {
+            let mut session = normal_session();
+            let mut field = FakeField {
+                text: "one two".encode_utf16().collect(),
+                caret: 0,
+            };
+            let escape = KeyInput {
+                key: Key::Escape,
+                modifiers: Modifiers::default(),
+            };
+
+            let first = press_char(&mut session, 1, 'w');
+            let insert = press_char(&mut session, 2, 'i');
+            let escape = session.handle_input_key(
+                InputId(3),
+                escape,
+                supported_field_facts(),
+            );
+
+            assert_eq!(insert.decision, KeyHandlingDecision::Defer);
+            assert_eq!(escape.decision, KeyHandlingDecision::Defer);
+
+            let snapshot = first.update.requests.into_iter().next().unwrap();
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            let requests = completed.requests.as_slice();
+            let [
+                discards @ ..,
+                PlatformRequest::ReadFieldSnapshot { operation_id, .. },
+            ] = requests
+            else {
+                panic!("expected a normal-entry snapshot, got {requests:#?}");
+            };
+            let mut discarded_ids = Vec::new();
+            for request in discards {
+                let PlatformRequest::DiscardInputs { input_ids, .. } = request
+                else {
+                    panic!("expected retained input discard, got {request:?}");
+                };
+                discarded_ids.extend_from_slice(input_ids);
+            }
+
+            assert_eq!(discarded_ids, [InputId(2), InputId(3)]);
+            assert!(session.queued_inputs.is_empty());
+            assert_eq!(completed.ui_state.mode, Mode::Insert);
+            assert!(matches!(
+                session.execution,
+                FieldExecutionState::AwaitingFieldSnapshot {
+                    operation_id: pending_id,
+                    purpose: FieldOperationPurpose::EnterNormalMode,
+                } if pending_id == *operation_id
+            ));
+        }
+
+        #[test]
+        fn later_typing_waits_for_pending_insert_delivery() {
             let mut session = normal_session();
             let mut field = FakeField {
                 text: "one two".encode_utf16().collect(),
@@ -1962,23 +2145,31 @@ mod tests {
                 finish_word_motion(&mut session, &mut field, snapshot);
 
             assert_eq!(completed.ui_state.mode, Mode::Insert);
-            assert_only_discard(&completed, InputId(2));
-            assert_eq!(
-                session.queued_inputs.front().map(|(id, _)| *id),
-                Some(InputId(3))
-            );
+            let requests = completed.requests.as_slice();
+            let [
+                PlatformRequest::DiscardInputs { .. },
+                PlatformRequest::DeliverInputs { input_ids, .. },
+            ] = requests
+            else {
+                panic!("expected discard then delivery, got {requests:#?}");
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(3)]);
+            assert!(session.queued_inputs.is_empty());
 
             let later = press_char(&mut session, 4, 'y');
 
             assert_eq!(
                 later.decision,
                 KeyHandlingDecision::Defer,
-                "y must wait behind retained x"
+                "y must wait for delivery of x"
             );
             assert!(later.update.requests.is_empty());
-            let queued: Vec<_> =
-                session.queued_inputs.iter().map(|(id, _)| *id).collect();
-            assert_eq!(queued, [InputId(3), InputId(4)]);
+            let queued: Vec<_> = session
+                .queued_inputs
+                .iter()
+                .map(|queued_input| queued_input.id)
+                .collect();
+            assert_eq!(queued, [InputId(4)]);
         }
 
         fn press_char(
