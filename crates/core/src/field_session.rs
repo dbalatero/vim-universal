@@ -3,8 +3,9 @@ use std::collections::VecDeque;
 use crate::field_session_protocol::{
     CaretChangeOutcome, CaretChangeReply, FieldInputFacts, FieldSessionFailure,
     FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
-    FieldSnapshotReply, InputId, KeyHandlingDecision, KeyInput, KeyResponse,
-    Mode, OperationId, PlatformRequest, UiState,
+    FieldSnapshotReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
+    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
+    PlatformRequest, UiState,
 };
 use crate::key::Key;
 use crate::motion::{
@@ -97,6 +98,46 @@ impl FieldSession {
         }
     }
 
+    fn empty_update(&self) -> FieldSessionUpdate {
+        FieldSessionUpdate {
+            ui_state: self.ui_state(),
+            requests: Vec::new(),
+            failure: None,
+        }
+    }
+
+    pub fn handle_input_delivery_reply(
+        &mut self,
+        reply: InputDeliveryReply,
+    ) -> FieldSessionUpdate {
+        // Return early if retired
+        if self.is_retired() {
+            return self.empty_update();
+        }
+
+        // Ensure we're waiting on this reply at all
+        let session_matches = reply.session_id == self.id;
+        let operation_matches =
+            Some(reply.operation_id) == self.execution.operation_id();
+        let awaiting_delivery_reply = matches!(
+            &self.execution,
+            FieldExecutionState::AwaitingFieldDelivery { .. }
+        );
+        let matches =
+            session_matches && operation_matches && awaiting_delivery_reply;
+
+        if !matches {
+            return self.empty_update();
+        }
+
+        match reply.outcome {
+            InputDeliveryOutcome::Delivered => {
+                self.execution = FieldExecutionState::Idle;
+                self.drain_queued_normal_keys()
+            }
+        }
+    }
+
     pub fn handle_input_key(
         &mut self,
         input_id: InputId,
@@ -107,11 +148,7 @@ impl FieldSession {
             // If this session is retired, we should passthru keys to the OS
             return KeyResponse {
                 decision: KeyHandlingDecision::PassThrough,
-                update: FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: None,
-                },
+                update: self.empty_update(),
             };
         }
 
@@ -161,11 +198,7 @@ impl FieldSession {
 
             return KeyResponse {
                 decision: KeyHandlingDecision::Defer,
-                update: FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: None,
-                },
+                update: self.empty_update(),
             };
         }
 
@@ -199,11 +232,7 @@ impl FieldSession {
 
                 KeyResponse {
                     decision: KeyHandlingDecision::PassThrough,
-                    update: FieldSessionUpdate {
-                        ui_state: self.ui_state(),
-                        requests: Vec::new(),
-                        failure: None,
-                    },
+                    update: self.empty_update(),
                 }
             }
             Mode::Normal => self.handle_normal_input(input),
@@ -247,11 +276,7 @@ impl FieldSession {
             || !self
                 .matches_snapshot_request(reply.session_id, reply.operation_id)
         {
-            return FieldSessionUpdate {
-                ui_state: self.ui_state(),
-                requests: Vec::new(),
-                failure: None,
-            };
+            return self.empty_update();
         }
 
         let previous_execution =
@@ -2127,6 +2152,10 @@ mod tests {
 
         #[test]
         fn later_typing_waits_for_pending_insert_delivery() {
+            use crate::field_session_protocol::{
+                InputDeliveryOutcome, InputDeliveryReply,
+            };
+
             let mut session = normal_session();
             let mut field = FakeField {
                 text: "one two".encode_utf16().collect(),
@@ -2148,7 +2177,11 @@ mod tests {
             let requests = completed.requests.as_slice();
             let [
                 PlatformRequest::DiscardInputs { .. },
-                PlatformRequest::DeliverInputs { input_ids, .. },
+                PlatformRequest::DeliverInputs {
+                    session_id: x_session,
+                    operation_id: x_op,
+                    input_ids,
+                },
             ] = requests
             else {
                 panic!("expected discard then delivery, got {requests:#?}");
@@ -2170,6 +2203,30 @@ mod tests {
                 .map(|queued_input| queued_input.id)
                 .collect();
             assert_eq!(queued, [InputId(4)]);
+
+            let acknowledged =
+                session.handle_input_delivery_reply(InputDeliveryReply {
+                    session_id: *x_session,
+                    operation_id: *x_op,
+                    outcome: InputDeliveryOutcome::Delivered,
+                });
+
+            let requests = acknowledged.requests.as_slice();
+            let &[
+                PlatformRequest::DeliverInputs {
+                    session_id: y_session,
+                    operation_id: y_op,
+                    ref input_ids,
+                },
+            ] = requests
+            else {
+                panic!(
+                    "expected delivery of y after x was delivered, got {requests:#?}"
+                );
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(4)]);
+            assert_eq!(y_session, *x_session);
+            assert_ne!(y_op, *x_op);
         }
 
         fn press_char(

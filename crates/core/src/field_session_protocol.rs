@@ -151,6 +151,16 @@ pub enum CaretChangeOutcome<'text> {
     Unresolved,
 }
 
+pub(crate) enum InputDeliveryOutcome {
+    Delivered,
+}
+
+pub(crate) struct InputDeliveryReply {
+    pub session_id: FieldSessionId,
+    pub operation_id: OperationId,
+    pub outcome: InputDeliveryOutcome,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldSessionFailure {
     /// The adapter refused the caret change before making any change,
