@@ -198,6 +198,10 @@ public final class FieldSessionController {
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)
                     }
+                case .deliverInputs:
+                    // TODO(VIM-39): Deliver the retained events & report the
+                    // outcome to Rust
+                    break
                 }
             }
         }

@@ -1244,6 +1244,11 @@ mod tests {
                             "unexpected discard while fulfilling a field motion"
                         )
                     }
+                    PlatformRequest::DeliverInputs { .. } => {
+                        panic!(
+                            "unexpected deliver while fulfilling a field motion"
+                        )
+                    }
                 }
             }
         }

@@ -172,6 +172,11 @@ public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
     case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
     case discardInputs(sessionId: UInt64, inputIds: [UInt64])
+    case deliverInputs(
+        sessionId: UInt64,
+        operationId: UInt64,
+        inputIds: [UInt64]
+    )
 }
 
 extension PlatformRequest {
@@ -196,6 +201,17 @@ extension PlatformRequest {
 
             self = .discardInputs(
                 sessionId: raw.session_id,
+                inputIds: Array(ids),
+            )
+        case VU_REQUEST_DELIVER_INPUTS:
+            let ids = UnsafeBufferPointer(
+                start: raw.input_ids,
+                count: raw.input_ids_len
+            )
+
+            self = .deliverInputs(
+                sessionId: raw.session_id,
+                operationId: raw.operation_id,
                 inputIds: Array(ids),
             )
         default:
