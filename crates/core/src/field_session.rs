@@ -130,11 +130,15 @@ impl FieldSession {
             return self.empty_update();
         }
 
-        self.execution = FieldExecutionState::Idle;
-
         match reply.outcome {
-            InputDeliveryOutcome::Delivered => self.drain_queued_normal_keys(),
+            InputDeliveryOutcome::Delivered => {
+                self.execution = FieldExecutionState::Idle;
+
+                self.drain_queued_normal_keys()
+            }
             InputDeliveryOutcome::Refused | InputDeliveryOutcome::Partial => {
+                self.execution = FieldExecutionState::Idle;
+
                 FieldSessionUpdate {
                     requests: self
                         .discard_queued_inputs()
@@ -143,6 +147,7 @@ impl FieldSession {
                     ..self.empty_update()
                 }
             }
+            InputDeliveryOutcome::Unresolved => self.empty_update(),
         }
     }
 
@@ -2170,6 +2175,112 @@ mod tests {
                 press_char(&mut session, 3, 'y').decision,
                 KeyHandlingDecision::PassThrough
             );
+        }
+
+        // The host applied x, but the adapter cannot confirm that yet.
+        // Keep its event until confirmation or retirement.
+        fn report_unresolved_x(
+            session: &mut FieldSession,
+            field: &mut FakeField,
+        ) -> InputDeliveryReply {
+            let first = field.type_char(session, 1, 'w');
+            for (id, key) in [(2, 'i'), (3, 'x')] {
+                assert_eq!(
+                    field.type_char(session, id, key).decision,
+                    KeyHandlingDecision::Defer
+                );
+            }
+            let [snapshot] = first
+                .update
+                .requests
+                .try_into()
+                .expect("one snapshot request");
+            let completed = finish_word_motion(session, field, snapshot);
+            let [discard, delivery] = completed
+                .requests
+                .try_into()
+                .expect("discard then delivery");
+            assert!(field.execute(session, discard).is_none());
+
+            let PlatformRequest::DeliverInputs {
+                session_id,
+                operation_id,
+                input_ids,
+            } = delivery
+            else {
+                panic!("expected delivery of x");
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(3)]);
+            assert_eq!(field.retained, [(InputId(3), 'x')]);
+            field.insert_char(field.retained[0].1);
+
+            let unresolved =
+                session.handle_input_delivery_reply(InputDeliveryReply {
+                    session_id,
+                    operation_id,
+                    outcome: InputDeliveryOutcome::Unresolved,
+                });
+            assert!(unresolved.requests.is_empty());
+            assert_eq!(unresolved.failure, None);
+
+            InputDeliveryReply {
+                session_id,
+                operation_id,
+                outcome: InputDeliveryOutcome::Delivered,
+            }
+        }
+
+        #[test]
+        fn unresolved_input_delivery_waits_for_confirmation_before_delivering_y()
+         {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            let confirmation = report_unresolved_x(&mut session, &mut field);
+
+            let later = field.type_char(&mut session, 4, 'y');
+            assert_eq!(later.decision, KeyHandlingDecision::Defer);
+            assert!(later.update.requests.is_empty());
+            assert_eq!(field.marked_text(), "one x|two");
+
+            field.take_retained(InputId(3));
+            let confirmed = session.handle_input_delivery_reply(confirmation);
+            let [delivery] =
+                confirmed.requests.try_into().expect("one delivery for y");
+            let finished = field.fulfill(&mut session, delivery);
+
+            assert!(finished.requests.is_empty());
+            assert_eq!(finished.failure, None);
+            assert_eq!(field.marked_text(), "one xy|two");
+            assert!(field.retained.is_empty());
+        }
+
+        #[test]
+        fn retiring_unresolved_input_delivery_discards_y_and_ignores_late_confirmation()
+         {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            let late_confirmation =
+                report_unresolved_x(&mut session, &mut field);
+            let later = field.type_char(&mut session, 4, 'y');
+            assert_eq!(later.decision, KeyHandlingDecision::Defer);
+
+            let retired = session.retire();
+            field.take_retained(InputId(3));
+            assert_only_discard(&retired, InputId(4));
+            let [discard] =
+                retired.requests.try_into().expect("one discard for y");
+            assert!(field.execute(&mut session, discard).is_none());
+            assert!(field.retained.is_empty());
+
+            let ignored =
+                session.handle_input_delivery_reply(late_confirmation);
+            assert!(ignored.requests.is_empty());
+            assert_eq!(ignored.failure, None);
+            assert_eq!(field.marked_text(), "one x|two");
+
+            let fresh = field.type_char(&mut session, 5, 'z');
+            assert_eq!(fresh.decision, KeyHandlingDecision::PassThrough);
+            assert_eq!(field.marked_text(), "one xz|two");
         }
 
         #[test]
