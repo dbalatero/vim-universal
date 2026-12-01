@@ -1295,15 +1295,67 @@ mod tests {
         struct FakeField {
             text: Vec<u16>,
             caret: u64,
+            retained: Vec<(InputId, char)>,
         }
 
         impl FakeField {
+            fn new(text: &str, caret: u64) -> Self {
+                Self {
+                    text: text.encode_utf16().collect(),
+                    caret,
+                    retained: Vec::new(),
+                }
+            }
+
+            fn type_char(
+                &mut self,
+                session: &mut FieldSession,
+                id: u64,
+                key: char,
+            ) -> KeyResponse {
+                let response = press_char(session, id, key);
+                match response.decision {
+                    KeyHandlingDecision::Defer => {
+                        self.retained.push((InputId(id), key))
+                    }
+                    KeyHandlingDecision::PassThrough => self.insert_char(key),
+                    KeyHandlingDecision::Consume => {}
+                }
+                response
+            }
+
+            fn insert_char(&mut self, key: char) {
+                let at = self.caret as usize;
+                let mut buffer = [0; 2];
+                let units = key.encode_utf16(&mut buffer);
+                self.text.splice(at..at, units.iter().copied());
+                self.caret += units.len() as u64;
+            }
+
+            fn take_retained(&mut self, id: InputId) -> char {
+                let index = self
+                    .retained
+                    .iter()
+                    .position(|(held, _)| *held == id)
+                    .unwrap_or_else(|| panic!("no retained input for {id:?}"));
+                self.retained.remove(index).1
+            }
+
             fn fulfill(
                 &mut self,
                 session: &mut FieldSession,
                 request: PlatformRequest,
             ) -> FieldSessionUpdate {
-                match request {
+                self.execute(session, request)
+                    .expect("expected a request with a reply")
+            }
+
+            fn execute(
+                &mut self,
+                session: &mut FieldSession,
+                request: PlatformRequest,
+            ) -> Option<FieldSessionUpdate> {
+                let update = match request {
                     PlatformRequest::ReadFieldSnapshot {
                         session_id,
                         operation_id,
@@ -1332,17 +1384,36 @@ mod tests {
                             },
                         })
                     }
-                    PlatformRequest::DiscardInputs { .. } => {
-                        panic!(
-                            "unexpected discard while fulfilling a field motion"
+                    PlatformRequest::DiscardInputs {
+                        session_id,
+                        input_ids,
+                    } => {
+                        assert_eq!(session_id, session.id);
+                        for id in input_ids {
+                            self.take_retained(id);
+                        }
+                        return None;
+                    }
+                    PlatformRequest::DeliverInputs {
+                        session_id,
+                        operation_id,
+                        input_ids,
+                    } => {
+                        assert_eq!(session_id, session.id);
+                        for id in input_ids {
+                            let key = self.take_retained(id);
+                            self.insert_char(key);
+                        }
+                        session.handle_input_delivery_reply(
+                            InputDeliveryReply {
+                                session_id,
+                                operation_id,
+                                outcome: InputDeliveryOutcome::Delivered,
+                            },
                         )
                     }
-                    PlatformRequest::DeliverInputs { .. } => {
-                        panic!(
-                            "unexpected deliver while fulfilling a field motion"
-                        )
-                    }
-                }
+                };
+                Some(update)
             }
         }
 
@@ -1376,10 +1447,7 @@ mod tests {
         #[test]
         fn escape_enters_normal_only_after_verified_caret_change() {
             let mut session = FieldSession::new(FieldSessionId(1));
-            let mut field = FakeField {
-                text: "abc".encode_utf16().collect(),
-                caret: 2,
-            };
+            let mut field = FakeField::new("abc", 2);
 
             let response = session.handle_input_key(
                 InputId(1),
@@ -1436,10 +1504,7 @@ mod tests {
         #[test]
         fn escape_find_i_then_insert_and_host_typing_complete_mode_loop() {
             let mut session = FieldSession::new(FieldSessionId(1));
-            let mut field = FakeField {
-                text: "abic".encode_utf16().collect(),
-                caret: 1,
-            };
+            let mut field = FakeField::new("abic", 1);
 
             let response = session.handle_input_key(
                 InputId(1),
@@ -1544,10 +1609,7 @@ mod tests {
         #[test]
         fn busy_normal_key_is_deferred() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two three".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two three", 0);
 
             let first = session.handle_input_key(
                 InputId(1),
@@ -1607,10 +1669,7 @@ mod tests {
         #[test]
         fn no_match_snapshot_reply_drains_queued_normal_key() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
 
             // We queue up `fzw`.
             //   - fz will not find a z char, so it will do nothing
@@ -1654,10 +1713,7 @@ mod tests {
         #[test]
         fn drains_queued_count_and_word_motion_after_caret_completion() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two three four".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two three four", 0);
 
             let first = session.handle_input_key(
                 InputId(1),
@@ -1714,10 +1770,7 @@ mod tests {
         #[test]
         fn refused_caret_change_discards_queued_input() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first.update.requests.into_iter().next().unwrap();
             let planned = field.fulfill(&mut session, snapshot);
@@ -1816,10 +1869,7 @@ mod tests {
                 [("w", None, 'w'), ("fz", Some('f'), 'z')]
             {
                 let mut session = normal_session();
-                let mut field = FakeField {
-                    text: "one two".encode_utf16().collect(),
-                    caret: 0,
-                };
+                let mut field = FakeField::new("one two", 0);
                 if let Some(key) = prefix {
                     press_char(&mut session, 1, key);
                 }
@@ -1871,10 +1921,7 @@ mod tests {
         #[test]
         fn refused_caret_change_after_overflow_retires_session() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first
                 .update
@@ -1925,10 +1972,7 @@ mod tests {
         #[test]
         fn queue_overflow_preserves_an_already_dispatched_caret_move() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two three".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two three", 0);
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first
                 .update
@@ -2036,12 +2080,55 @@ mod tests {
         }
 
         #[test]
+        fn rapid_3feix_delivers_retained_x_after_the_verified_find() {
+            let mut field = FakeField::new("e e e e", 0);
+            let mut session = normal_session();
+
+            for (id, key) in [(1, '3'), (2, 'f')] {
+                let prefix = field.type_char(&mut session, id, key);
+                assert_eq!(prefix.decision, KeyHandlingDecision::Consume);
+                assert!(prefix.update.requests.is_empty());
+            }
+            let find = field.type_char(&mut session, 3, 'e');
+            assert_eq!(find.decision, KeyHandlingDecision::Consume);
+            let [snapshot] =
+                find.update.requests.try_into().expect("one find request");
+
+            for (id, key) in [(4, 'i'), (5, 'x')] {
+                let deferred = field.type_char(&mut session, id, key);
+                assert_eq!(deferred.decision, KeyHandlingDecision::Defer);
+                assert!(deferred.update.requests.is_empty());
+            }
+            assert_eq!(field.retained, [(InputId(4), 'i'), (InputId(5), 'x')]);
+
+            let planned = field.fulfill(&mut session, snapshot);
+            let [move_caret] =
+                planned.requests.try_into().expect("one caret move");
+            let verified = field.fulfill(&mut session, move_caret);
+
+            assert_eq!(field.caret, 6);
+            assert_eq!(verified.failure, None);
+            assert_eq!(verified.ui_state.mode, Mode::Insert);
+            let [discard, deliver] =
+                verified.requests.try_into().expect("discard then deliver");
+            assert!(field.execute(&mut session, discard).is_none());
+            assert_eq!(field.retained, [(InputId(5), 'x')]);
+            assert_eq!(String::from_utf16(&field.text).unwrap(), "e e e e");
+
+            let acknowledged = field.fulfill(&mut session, deliver);
+
+            assert_eq!(String::from_utf16(&field.text).unwrap(), "e e e xe");
+            assert_eq!(field.caret, 7);
+            assert!(field.retained.is_empty());
+            assert_eq!(acknowledged.failure, None);
+            assert!(acknowledged.requests.is_empty());
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+
+        #[test]
         fn finishing_word_motion_requests_delivery_of_queued_insert_input() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
 
             let w_press = press_char(&mut session, 1, 'w');
             let insert_press = press_char(&mut session, 2, 'i');
@@ -2097,10 +2184,7 @@ mod tests {
         #[test]
         fn queued_escape_after_insert_requests_normal_entry_snapshot() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
             let escape = KeyInput {
                 key: Key::Escape,
                 modifiers: Modifiers::default(),
@@ -2157,10 +2241,7 @@ mod tests {
             };
 
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
             let first = press_char(&mut session, 1, 'w');
             for (id, key) in [(2, 'i'), (3, 'x')] {
                 assert_eq!(
@@ -2232,10 +2313,7 @@ mod tests {
         #[test]
         fn duplicate_delivery_reply_leaves_later_typing_queued() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two", 0);
             let first = press_char(&mut session, 1, 'w');
             press_char(&mut session, 2, 'i');
             press_char(&mut session, 3, 'x');
@@ -2313,10 +2391,7 @@ mod tests {
         #[test]
         fn queued_escape_cancels_the_count_before_the_next_word_motion() {
             let mut session = normal_session();
-            let mut field = FakeField {
-                text: "one two three four".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field = FakeField::new("one two three four", 0);
             let escape = KeyInput {
                 key: Key::Escape,
                 modifiers: Modifiers::default(),
@@ -2369,10 +2444,7 @@ mod tests {
         fn counted_word_motions_request_a_snapshot_then_move_the_caret() {
             for (key, origin, expected) in [('w', 0, 8), ('b', 14, 4)] {
                 let mut session = normal_session();
-                let mut field = FakeField {
-                    text: "one two three four".encode_utf16().collect(),
-                    caret: origin,
-                };
+                let mut field = FakeField::new("one two three four", origin);
 
                 let prefix = session.handle_input_key(
                     InputId(1),
@@ -2423,10 +2495,7 @@ mod tests {
             // UTF-16 offsets: emoji 0..2, e at 3, e+accent at 5..7, e at 8.
             for (command, origin) in [('f', 0), ('F', 9)] {
                 let mut session = normal_session();
-                let mut field = FakeField {
-                    text: "😀 e e\u{301} e".encode_utf16().collect(),
-                    caret: origin,
-                };
+                let mut field = FakeField::new("😀 e e\u{301} e", origin);
                 for (id, character, display) in [
                     (1, '2', "2".to_string()),
                     (2, command, format!("2{command}")),
@@ -2644,10 +2713,7 @@ mod tests {
         #[test]
         fn dispatched_caret_move_finishes_on_original_field_after_retirement() {
             let mut session_a = normal_session();
-            let mut field_a = FakeField {
-                text: "one two".encode_utf16().collect(),
-                caret: 0,
-            };
+            let mut field_a = FakeField::new("one two", 0);
             let motion = session_a.handle_input_key(
                 InputId(1),
                 KeyInput::for_char('w'),
@@ -2668,10 +2734,7 @@ mod tests {
 
             session_a.retire();
             let session_b = FieldSession::new(FieldSessionId(2));
-            let field_b = FakeField {
-                text: "another field".encode_utf16().collect(),
-                caret: 0,
-            };
+            let field_b = FakeField::new("another field", 0);
 
             // The adapter completes the request using the field and session
             // captured at dispatch, even though B now has focus.
