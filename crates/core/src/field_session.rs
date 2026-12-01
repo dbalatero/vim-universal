@@ -1475,6 +1475,15 @@ mod tests {
                         input_ids,
                     } => {
                         assert_eq!(session_id, session.id);
+
+                        if session.is_retired() {
+                            for id in input_ids {
+                                self.take_retained(id);
+                            }
+
+                            return None;
+                        }
+
                         for id in input_ids {
                             let key = self.take_retained(id);
                             self.insert_char(key);
@@ -2318,6 +2327,69 @@ mod tests {
             assert_eq!(finished.failure, None);
             assert_eq!(field.marked_text(), "one xy|two");
             assert!(field.retained.is_empty());
+        }
+
+        #[test]
+        fn focus_change_before_delivery_discards_old_field_input() {
+            // Both sessions retain input 3. Leave the delivery requests
+            // unexecuted so the two adapter-owned events coexist.
+            fn pending_delivery(
+                field: &mut FakeField,
+                session: &mut FieldSession,
+                motion: char,
+                key: char,
+            ) -> PlatformRequest {
+                let first = field.type_char(session, 1, motion);
+                for (id, key) in [(2, 'i'), (3, key)] {
+                    assert_eq!(
+                        field.type_char(session, id, key).decision,
+                        KeyHandlingDecision::Defer
+                    );
+                }
+                let [snapshot] =
+                    first.update.requests.try_into().expect("one snapshot");
+                let completed = finish_word_motion(session, field, snapshot);
+                let [discard, delivery] = completed
+                    .requests
+                    .try_into()
+                    .expect("discard then delivery");
+                assert!(field.execute(session, discard).is_none());
+                assert_eq!(field.retained, [(InputId(3), key)]);
+                delivery
+            }
+
+            let mut session_a = normal_session();
+            let mut field_a = FakeField::from_marked_text("|one two");
+            let delivery_a =
+                pending_delivery(&mut field_a, &mut session_a, 'w', 'x');
+            let y = field_a.type_char(&mut session_a, 4, 'y');
+            assert_eq!(y.decision, KeyHandlingDecision::Defer);
+
+            let retired = session_a.retire();
+            let mut session_b = FieldSession::new(FieldSessionId(2));
+            session_b.mode = Mode::Normal;
+            let mut field_b = FakeField::from_marked_text("other|");
+            let delivery_b =
+                pending_delivery(&mut field_b, &mut session_b, 'b', 'z');
+
+            // A's outstanding work reaches the adapter after focus moved to B.
+            assert_only_discard(&retired, InputId(4));
+            let [discard_y] =
+                retired.requests.try_into().expect("discard queued y");
+            assert!(field_a.execute(&mut session_a, discard_y).is_none());
+            if let Some(update) = field_a.execute(&mut session_a, delivery_a) {
+                assert!(update.requests.is_empty());
+            }
+
+            assert_eq!(field_a.marked_text(), "one |two");
+            assert!(field_a.retained.is_empty());
+            assert_eq!(field_b.marked_text(), "|other");
+            assert_eq!(field_b.retained, [(InputId(3), 'z')]);
+
+            let completed = field_b.fulfill(&mut session_b, delivery_b);
+            assert!(completed.requests.is_empty());
+            assert!(field_b.retained.is_empty());
+            assert_eq!(field_b.marked_text(), "z|other");
         }
 
         #[test]
