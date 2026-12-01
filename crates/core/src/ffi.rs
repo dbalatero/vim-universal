@@ -694,19 +694,39 @@ impl FieldSessionFailure {
 const VU_REQUEST_READ_FIELD_SNAPSHOT: u32 = 0;
 const VU_REQUEST_SET_CARET: u32 = 1;
 const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
+const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
 
 #[repr(C)]
 pub struct VUPlatformRequest {
     pub request_type: u32,
     pub session_id: u64,
+
+    // Not used for DISCARD_INPUTS
     pub operation_id: u64,
 
     // Used for SET_CARET
     pub caret_position: u64,
 
-    // Used for DISCARD_INPUTS
+    // Used for DISCARD_INPUTS, DELIVER_INPUTS
     pub input_ids: *const u64,
     pub input_ids_len: usize,
+}
+
+fn to_ffi_input_ids(input_ids: Vec<InputId>) -> (usize, *const u64) {
+    let ids = input_ids
+        .into_iter()
+        .map(|id| id.0)
+        .collect::<Vec<u64>>()
+        .into_boxed_slice();
+
+    let input_ids_len = ids.len();
+    let input_ids = if ids.is_empty() {
+        std::ptr::null()
+    } else {
+        Box::into_raw(ids) as *const u64
+    };
+
+    (input_ids_len, input_ids)
 }
 
 impl VUPlatformRequest {
@@ -743,18 +763,7 @@ impl VUPlatformRequest {
                 session_id,
                 input_ids,
             } => {
-                let ids = input_ids
-                    .into_iter()
-                    .map(|id| id.0)
-                    .collect::<Vec<u64>>()
-                    .into_boxed_slice();
-
-                let input_ids_len = ids.len();
-                let input_ids = if ids.is_empty() {
-                    std::ptr::null()
-                } else {
-                    Box::into_raw(ids) as *const u64
-                };
+                let (input_ids_len, input_ids) = to_ffi_input_ids(input_ids);
 
                 VUPlatformRequest {
                     request_type: VU_REQUEST_DISCARD_INPUTS,
@@ -765,6 +774,24 @@ impl VUPlatformRequest {
                     // Unused
                     caret_position: 0,
                     operation_id: 0,
+                }
+            }
+            PlatformRequest::DeliverInputs {
+                session_id,
+                operation_id,
+                input_ids,
+            } => {
+                let (input_ids_len, input_ids) = to_ffi_input_ids(input_ids);
+
+                VUPlatformRequest {
+                    request_type: VU_REQUEST_DELIVER_INPUTS,
+                    session_id: session_id.0,
+                    operation_id: operation_id.0,
+                    input_ids,
+                    input_ids_len,
+
+                    // Unused
+                    caret_position: 0,
                 }
             }
         }

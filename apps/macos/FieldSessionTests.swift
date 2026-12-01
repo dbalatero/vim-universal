@@ -128,6 +128,7 @@ final class FieldSessionTests: XCTestCase {
 
         enum UnexpectedRequest: Error {
             case discardInputs
+            case deliverInputs
         }
 
         func fulfill(_ request: PlatformRequest) throws -> FieldSessionUpdate {
@@ -155,6 +156,8 @@ final class FieldSessionTests: XCTestCase {
                 )
             case .discardInputs:
                 throw UnexpectedRequest.discardInputs
+            case .deliverInputs:
+                throw UnexpectedRequest.deliverInputs
             }
         }
 
