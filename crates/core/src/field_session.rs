@@ -134,10 +134,15 @@ impl FieldSession {
 
         match reply.outcome {
             InputDeliveryOutcome::Delivered => self.drain_queued_normal_keys(),
-            InputDeliveryOutcome::Refused => FieldSessionUpdate {
-                requests: self.discard_queued_inputs().into_iter().collect(),
-                ..self.empty_update()
-            },
+            InputDeliveryOutcome::Refused | InputDeliveryOutcome::Partial => {
+                FieldSessionUpdate {
+                    requests: self
+                        .discard_queued_inputs()
+                        .into_iter()
+                        .collect(),
+                    ..self.empty_update()
+                }
+            }
         }
     }
 
@@ -2224,6 +2229,72 @@ mod tests {
             let next = field.type_char(&mut session, 5, 'z');
             assert_eq!(next.decision, KeyHandlingDecision::PassThrough);
             assert_eq!(field.marked_text(), "one z|two");
+        }
+
+        #[test]
+        fn partial_delivery_keeps_the_delivered_prefix_and_discards_later_typing()
+         {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            let first = field.type_char(&mut session, 1, 'w');
+            for (id, key) in [(2, 'i'), (3, 'x'), (4, 'y')] {
+                assert_eq!(
+                    field.type_char(&mut session, id, key).decision,
+                    KeyHandlingDecision::Defer
+                );
+            }
+
+            let [snapshot] = first
+                .update
+                .requests
+                .try_into()
+                .expect("one snapshot request");
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+            let [discard, delivery] = completed
+                .requests
+                .try_into()
+                .expect("discard then delivery");
+            assert!(field.execute(&mut session, discard).is_none());
+
+            let PlatformRequest::DeliverInputs {
+                session_id,
+                operation_id,
+                input_ids,
+            } = delivery
+            else {
+                panic!("expected a delivery request, got {delivery:?}");
+            };
+            let [x, y] = input_ids.try_into().expect("two inputs in the batch");
+            assert_eq!([x, y], [InputId(3), InputId(4)]);
+            let later = field.type_char(&mut session, 5, 'z');
+            assert_eq!(later.decision, KeyHandlingDecision::Defer);
+            assert!(later.update.requests.is_empty());
+
+            // The adapter inserted x and knows it never sent y.
+            let key = field.take_retained(x);
+            field.insert_char(key);
+            field.take_retained(y);
+            let partial =
+                session.handle_input_delivery_reply(InputDeliveryReply {
+                    session_id,
+                    operation_id,
+                    outcome: InputDeliveryOutcome::Partial,
+                });
+
+            assert_eq!(field.marked_text(), "one x|two");
+            assert_eq!(field.retained, [(InputId(5), 'z')]);
+            assert_only_discard(&partial, InputId(5));
+
+            let [discard] =
+                partial.requests.try_into().expect("one discard request");
+            assert!(field.execute(&mut session, discard).is_none());
+            assert!(field.retained.is_empty());
+            assert_eq!(field.marked_text(), "one x|two");
+
+            let next = field.type_char(&mut session, 6, 'a');
+            assert_eq!(next.decision, KeyHandlingDecision::PassThrough);
+            assert_eq!(field.marked_text(), "one xa|two");
         }
 
         #[test]

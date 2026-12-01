@@ -158,6 +158,10 @@ pub enum CaretChangeOutcome<'text> {
 pub(crate) enum InputDeliveryOutcome {
     Delivered,
     Refused,
+
+    /// The adapter delivered a nonempty prefix, then released the unsent
+    /// remainder. At least one input was left unsent.
+    Partial,
 }
 
 pub(crate) struct InputDeliveryReply {
