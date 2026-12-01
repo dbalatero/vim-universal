@@ -130,11 +130,14 @@ impl FieldSession {
             return self.empty_update();
         }
 
+        self.execution = FieldExecutionState::Idle;
+
         match reply.outcome {
-            InputDeliveryOutcome::Delivered => {
-                self.execution = FieldExecutionState::Idle;
-                self.drain_queued_normal_keys()
-            }
+            InputDeliveryOutcome::Delivered => self.drain_queued_normal_keys(),
+            InputDeliveryOutcome::Refused => FieldSessionUpdate {
+                requests: self.discard_queued_inputs().into_iter().collect(),
+                ..self.empty_update()
+            },
         }
     }
 
@@ -1323,6 +1326,33 @@ mod tests {
                 }
             }
 
+            fn refuse_delivery(
+                &mut self,
+                session: &mut FieldSession,
+                delivery: PlatformRequest,
+            ) -> FieldSessionUpdate {
+                let PlatformRequest::DeliverInputs {
+                    session_id,
+                    operation_id,
+                    input_ids,
+                } = delivery
+                else {
+                    panic!("expected a delivery request, got {delivery:?}");
+                };
+
+                assert_eq!(session_id, session.id);
+
+                for id in input_ids {
+                    self.take_retained(id);
+                }
+
+                session.handle_input_delivery_reply(InputDeliveryReply {
+                    session_id,
+                    operation_id,
+                    outcome: InputDeliveryOutcome::Refused,
+                })
+            }
+
             fn marked_text(&self) -> String {
                 let mut marked = self.text.clone();
                 let marker = u16::from(b'|');
@@ -2138,6 +2168,65 @@ mod tests {
         }
 
         #[test]
+        fn refused_delivery_discards_later_typing() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+
+            // enter wix
+            let first = field.type_char(&mut session, 1, 'w');
+            for (id, key) in [(2, 'i'), (3, 'x')] {
+                assert_eq!(
+                    field.type_char(&mut session, id, key).decision,
+                    KeyHandlingDecision::Defer
+                );
+            }
+
+            let [snapshot] = first
+                .update
+                .requests
+                .try_into()
+                .expect("one snapshot request");
+
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            let [discard, delivery] = completed
+                .requests
+                .try_into()
+                .expect("discard then delivery");
+
+            assert!(field.execute(&mut session, discard).is_none());
+            assert!(matches!(
+                &delivery,
+                PlatformRequest::DeliverInputs { input_ids, .. }
+                    if input_ids.as_slice() == [InputId(3)]
+            ));
+
+            let later = field.type_char(&mut session, 4, 'y');
+
+            assert_eq!(later.decision, KeyHandlingDecision::Defer);
+            assert!(later.update.requests.is_empty());
+            assert_eq!(field.marked_text(), "one |two");
+            assert_eq!(field.retained, [(InputId(3), 'x'), (InputId(4), 'y')]);
+
+            let refused = field.refuse_delivery(&mut session, delivery);
+
+            assert_eq!(field.retained, [(InputId(4), 'y')]);
+            assert_only_discard(&refused, InputId(4));
+
+            let [discard] =
+                refused.requests.try_into().expect("one discard request");
+            assert!(field.execute(&mut session, discard).is_none());
+
+            assert!(field.retained.is_empty());
+            assert_eq!(field.marked_text(), "one |two");
+
+            let next = field.type_char(&mut session, 5, 'z');
+            assert_eq!(next.decision, KeyHandlingDecision::PassThrough);
+            assert_eq!(field.marked_text(), "one z|two");
+        }
+
+        #[test]
         fn rapid_3feix_delivers_retained_x_after_the_verified_find() {
             let mut field = FakeField::from_marked_text("|e e e e");
             let mut session = normal_session();
@@ -2365,6 +2454,60 @@ mod tests {
             assert_eq!(input_ids.as_slice(), [InputId(4)]);
             assert_eq!(y_session, *x_session);
             assert_ne!(y_op, *x_op);
+        }
+
+        #[test]
+        fn wrong_session_delivery_reply_leaves_later_typing_queued() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            let first = press_char(&mut session, 1, 'w');
+            press_char(&mut session, 2, 'i');
+            press_char(&mut session, 3, 'x');
+
+            let [snapshot] = first
+                .update
+                .requests
+                .try_into()
+                .expect("one snapshot request");
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+            let [
+                PlatformRequest::DiscardInputs { .. },
+                PlatformRequest::DeliverInputs {
+                    session_id,
+                    operation_id,
+                    input_ids,
+                },
+            ] = completed.requests.as_slice()
+            else {
+                panic!("expected delivery of x");
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(3)]);
+            let y = press_char(&mut session, 4, 'y');
+            assert_eq!(y.decision, KeyHandlingDecision::Defer);
+
+            let delivered = |session_id| InputDeliveryReply {
+                session_id,
+                operation_id: *operation_id,
+                outcome: InputDeliveryOutcome::Delivered,
+            };
+            let other_session = FieldSessionId(2);
+            assert_ne!(*session_id, other_session);
+            let ignored =
+                session.handle_input_delivery_reply(delivered(other_session));
+
+            assert!(ignored.requests.is_empty());
+            assert_eq!(ignored.failure, None);
+
+            let accepted =
+                session.handle_input_delivery_reply(delivered(*session_id));
+
+            let [PlatformRequest::DeliverInputs { input_ids, .. }] =
+                accepted.requests.as_slice()
+            else {
+                panic!("expected delivery of y after the matching reply");
+            };
+            assert_eq!(input_ids.as_slice(), [InputId(4)]);
         }
 
         #[test]

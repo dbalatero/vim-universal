@@ -82,6 +82,10 @@ pub(crate) enum PlatformRequest {
         session_id: FieldSessionId,
         input_ids: Vec<InputId>,
     },
+    /// Deliver these adapter-held inputs in order to the original field.
+    /// If the adapter definitively refuses the whole batch before delivering
+    /// any input, it releases this batch's retained events before replying.
+    /// Rust then issues `DiscardInputs` for inputs still in its queue.
     DeliverInputs {
         session_id: FieldSessionId,
         operation_id: OperationId,
@@ -153,6 +157,7 @@ pub enum CaretChangeOutcome<'text> {
 
 pub(crate) enum InputDeliveryOutcome {
     Delivered,
+    Refused,
 }
 
 pub(crate) struct InputDeliveryReply {
