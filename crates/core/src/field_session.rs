@@ -1294,17 +1294,52 @@ mod tests {
         // modeled field state, rather than echoing a verification verdict.
         struct FakeField {
             text: Vec<u16>,
-            caret: u64,
+            selection: std::ops::Range<usize>,
             retained: Vec<(InputId, char)>,
         }
 
         impl FakeField {
-            fn new(text: &str, caret: u64) -> Self {
+            /// A single pipe marks the caret; two pipes enclose selected text.
+            fn from_marked_text(marked: &str) -> Self {
+                let parts: Vec<_> = marked.split('|').collect();
+                let (before, selected, after) = match parts.as_slice() {
+                    &[before, after] => (before, "", after),
+                    &[before, selected, after] => (before, selected, after),
+                    _ => panic!(
+                        "expected one caret or two selection markers in {marked:?}"
+                    ),
+                };
+
+                let mut text: Vec<_> = before.encode_utf16().collect();
+                let start = text.len();
+                text.extend(selected.encode_utf16());
+                let selection = start..text.len();
+                text.extend(after.encode_utf16());
+
                 Self {
-                    text: text.encode_utf16().collect(),
-                    caret,
+                    text,
+                    selection,
                     retained: Vec::new(),
                 }
+            }
+
+            fn marked_text(&self) -> String {
+                let mut marked = self.text.clone();
+                let marker = u16::from(b'|');
+                if !self.selection.is_empty() {
+                    marked.insert(self.selection.end, marker);
+                }
+                marked.insert(self.selection.start, marker);
+                String::from_utf16(&marked).expect("valid marked field text")
+            }
+
+            fn snapshot(&self) -> FieldSnapshot<'_> {
+                FieldSnapshot::new(
+                    &self.text,
+                    self.selection.start as u64,
+                    self.selection.len() as u64,
+                )
+                .expect("valid fake field selection")
             }
 
             fn type_char(
@@ -1325,11 +1360,12 @@ mod tests {
             }
 
             fn insert_char(&mut self, key: char) {
-                let at = self.caret as usize;
                 let mut buffer = [0; 2];
                 let units = key.encode_utf16(&mut buffer);
-                self.text.splice(at..at, units.iter().copied());
-                self.caret += units.len() as u64;
+                self.text
+                    .splice(self.selection.clone(), units.iter().copied());
+                let caret = self.selection.start + units.len();
+                self.selection = caret..caret;
             }
 
             fn take_retained(&mut self, id: InputId) -> char {
@@ -1362,25 +1398,20 @@ mod tests {
                     } => session.handle_snapshot_reply(FieldSnapshotReply {
                         session_id,
                         operation_id,
-                        result: Ok(FieldSnapshot::new(
-                            &self.text, self.caret, 0,
-                        )
-                        .unwrap()),
+                        result: Ok(self.snapshot()),
                     }),
                     PlatformRequest::SetCaret {
                         session_id,
                         operation_id,
                         position,
                     } => {
-                        self.caret = position.0;
+                        let caret = usize::try_from(position.0).unwrap();
+                        self.selection = caret..caret;
                         session.handle_caret_change_reply(CaretChangeReply {
                             session_id,
                             operation_id,
                             outcome: CaretChangeOutcome::Finished {
-                                readback: Ok(FieldSnapshot::new(
-                                    &self.text, self.caret, 0,
-                                )
-                                .unwrap()),
+                                readback: Ok(self.snapshot()),
                             },
                         })
                     }
@@ -1417,6 +1448,25 @@ mod tests {
             }
         }
 
+        #[test]
+        fn typing_replaces_the_marked_selection_in_utf16() {
+            let mut field = FakeField::from_marked_text("😀|a🌱|z");
+            let mut session = FieldSession::new(FieldSessionId(1));
+
+            assert_eq!(field.marked_text(), "😀|a🌱|z");
+            let snapshot = field.snapshot();
+            assert_eq!(snapshot.selection().start(), 2);
+            assert_eq!(snapshot.selection().length(), 3);
+
+            let response = field.type_char(&mut session, 1, '🍎');
+
+            assert_eq!(response.decision, KeyHandlingDecision::PassThrough);
+            assert_eq!(field.marked_text(), "😀🍎|z");
+            let snapshot = field.snapshot();
+            assert_eq!(snapshot.selection().start(), 4);
+            assert_eq!(snapshot.selection().length(), 0);
+        }
+
         fn normal_session() -> FieldSession {
             let mut session = FieldSession::new(FieldSessionId(1));
             // Explicit fake-harness precondition; native activation is VIM-36.
@@ -1447,7 +1497,7 @@ mod tests {
         #[test]
         fn escape_enters_normal_only_after_verified_caret_change() {
             let mut session = FieldSession::new(FieldSessionId(1));
-            let mut field = FakeField::new("abc", 2);
+            let mut field = FakeField::from_marked_text("ab|c");
 
             let response = session.handle_input_key(
                 InputId(1),
@@ -1480,7 +1530,7 @@ mod tests {
             assert_eq!(update.ui_state.mode, Mode::Insert);
             assert!(update.ui_state.pending_input.is_empty());
             assert_eq!(session.ui_state().mode, Mode::Insert);
-            assert_eq!(field.caret, 2);
+            assert_eq!(field.marked_text(), "ab|c");
             assert!(matches!(
                 update.requests.as_slice(),
                 [PlatformRequest::SetCaret {
@@ -1495,7 +1545,7 @@ mod tests {
                 update.requests.into_iter().next().unwrap(),
             );
 
-            assert_eq!(field.caret, 1);
+            assert_eq!(field.marked_text(), "a|bc");
             assert_unchanged_update(&update);
             assert_eq!(session.ui_state().mode, Mode::Normal);
             assert!(matches!(session.execution, FieldExecutionState::Idle));
@@ -1504,7 +1554,7 @@ mod tests {
         #[test]
         fn escape_find_i_then_insert_and_host_typing_complete_mode_loop() {
             let mut session = FieldSession::new(FieldSessionId(1));
-            let mut field = FakeField::new("abic", 1);
+            let mut field = FakeField::from_marked_text("a|bic");
 
             let response = session.handle_input_key(
                 InputId(1),
@@ -1525,7 +1575,7 @@ mod tests {
             );
 
             assert_unchanged_update(&update);
-            assert_eq!(field.caret, 0);
+            assert_eq!(field.marked_text(), "|abic");
 
             let prefix = session.handle_input_key(
                 InputId(2),
@@ -1562,7 +1612,7 @@ mod tests {
             );
 
             assert_unchanged_update(&update);
-            assert_eq!(field.caret, 2);
+            assert_eq!(field.marked_text(), "ab|ic");
 
             let insert = session.handle_input_key(
                 InputId(4),
@@ -1577,7 +1627,7 @@ mod tests {
             assert_eq!(insert.update.failure, None);
             assert_eq!(session.ui_state().mode, Mode::Insert);
             assert!(matches!(session.execution, FieldExecutionState::Idle));
-            assert_eq!(field.caret, 2);
+            assert_eq!(field.marked_text(), "ab|ic");
 
             // Rust passes typing through; the host performs text insertion.
             for (index, character) in "fix".chars().enumerate() {
@@ -1609,7 +1659,7 @@ mod tests {
         #[test]
         fn busy_normal_key_is_deferred() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two three", 0);
+            let mut field = FakeField::from_marked_text("|one two three");
 
             let first = session.handle_input_key(
                 InputId(1),
@@ -1635,7 +1685,7 @@ mod tests {
             let after_first =
                 finish_word_motion(&mut session, &mut field, snapshot);
 
-            assert_eq!(field.caret, 4);
+            assert_eq!(field.marked_text(), "one |two three");
             let [discard, next_snapshot] = after_first.requests.try_into()
                 .unwrap_or_else(|requests: Vec<_>| panic!(
                     "expected a discard and a snapshot after the first w, got {} requests",
@@ -1659,7 +1709,7 @@ mod tests {
             let after_second =
                 finish_word_motion(&mut session, &mut field, next_snapshot);
 
-            assert_eq!(field.caret, 8);
+            assert_eq!(field.marked_text(), "one two |three");
             assert!(
                 after_second.requests.is_empty(),
                 "both motions should be finished"
@@ -1669,7 +1719,7 @@ mod tests {
         #[test]
         fn no_match_snapshot_reply_drains_queued_normal_key() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
 
             // We queue up `fzw`.
             //   - fz will not find a z char, so it will do nothing
@@ -1702,7 +1752,7 @@ mod tests {
                 .expect("fz should request a snapshot");
             let after_find = field.fulfill(&mut session, snapshot);
 
-            assert_eq!(field.caret, 0);
+            assert_eq!(field.marked_text(), "|one two");
             assert_eq!(
                 after_find.requests.len(),
                 2,
@@ -1713,7 +1763,7 @@ mod tests {
         #[test]
         fn drains_queued_count_and_word_motion_after_caret_completion() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two three four", 0);
+            let mut field = FakeField::from_marked_text("|one two three four");
 
             let first = session.handle_input_key(
                 InputId(1),
@@ -1739,7 +1789,7 @@ mod tests {
                 .expect("first w should request a snapshot");
             let mut completed =
                 finish_word_motion(&mut session, &mut field, snapshot);
-            assert_eq!(field.caret, 4);
+            assert_eq!(field.marked_text(), "one |two three four");
 
             let Some(snapshot @ PlatformRequest::ReadFieldSnapshot { .. }) =
                 completed.requests.pop()
@@ -1763,14 +1813,18 @@ mod tests {
             let completed =
                 finish_word_motion(&mut session, &mut field, snapshot);
 
-            assert_eq!(field.caret, 14, "2w should move from two to four");
+            assert_eq!(
+                field.marked_text(),
+                "one two three |four",
+                "2w should move from two to four"
+            );
             assert!(completed.requests.is_empty());
         }
 
         #[test]
         fn refused_caret_change_discards_queued_input() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first.update.requests.into_iter().next().unwrap();
             let planned = field.fulfill(&mut session, snapshot);
@@ -1799,7 +1853,7 @@ mod tests {
             );
             assert_only_discard(&refused, InputId(2));
             assert!(session.queued_inputs.is_empty());
-            assert_eq!(field.caret, 0);
+            assert_eq!(field.marked_text(), "|one two");
 
             let late = session.handle_caret_change_reply(CaretChangeReply {
                 session_id: *session_id,
@@ -1869,7 +1923,7 @@ mod tests {
                 [("w", None, 'w'), ("fz", Some('f'), 'z')]
             {
                 let mut session = normal_session();
-                let mut field = FakeField::new("one two", 0);
+                let mut field = FakeField::from_marked_text("|one two");
                 if let Some(key) = prefix {
                     press_char(&mut session, 1, key);
                 }
@@ -1921,7 +1975,7 @@ mod tests {
         #[test]
         fn refused_caret_change_after_overflow_retires_session() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first
                 .update
@@ -1972,7 +2026,7 @@ mod tests {
         #[test]
         fn queue_overflow_preserves_an_already_dispatched_caret_move() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two three", 0);
+            let mut field = FakeField::from_marked_text("|one two three");
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first
                 .update
@@ -2005,11 +2059,15 @@ mod tests {
             } if pending == operation_id),
                 "overflow must preserve the dispatched move"
             );
-            assert_eq!(field.caret, 0);
+            assert_eq!(field.marked_text(), "|one two three");
 
             let completion = field.fulfill(&mut session, caret_move);
 
-            assert_eq!(field.caret, 4, "the original w should finish at two");
+            assert_eq!(
+                field.marked_text(),
+                "one |two three",
+                "the original w should finish at two"
+            );
             assert_ne!(session.execution.operation_id(), Some(operation_id));
             assert!(
                 !completion.requests.iter().any(|request| matches!(
@@ -2081,7 +2139,7 @@ mod tests {
 
         #[test]
         fn rapid_3feix_delivers_retained_x_after_the_verified_find() {
-            let mut field = FakeField::new("e e e e", 0);
+            let mut field = FakeField::from_marked_text("|e e e e");
             let mut session = normal_session();
 
             for (id, key) in [(1, '3'), (2, 'f')] {
@@ -2106,19 +2164,18 @@ mod tests {
                 planned.requests.try_into().expect("one caret move");
             let verified = field.fulfill(&mut session, move_caret);
 
-            assert_eq!(field.caret, 6);
+            assert_eq!(field.marked_text(), "e e e |e");
             assert_eq!(verified.failure, None);
             assert_eq!(verified.ui_state.mode, Mode::Insert);
             let [discard, deliver] =
                 verified.requests.try_into().expect("discard then deliver");
             assert!(field.execute(&mut session, discard).is_none());
             assert_eq!(field.retained, [(InputId(5), 'x')]);
-            assert_eq!(String::from_utf16(&field.text).unwrap(), "e e e e");
+            assert_eq!(field.marked_text(), "e e e |e");
 
             let acknowledged = field.fulfill(&mut session, deliver);
 
-            assert_eq!(String::from_utf16(&field.text).unwrap(), "e e e xe");
-            assert_eq!(field.caret, 7);
+            assert_eq!(field.marked_text(), "e e e x|e");
             assert!(field.retained.is_empty());
             assert_eq!(acknowledged.failure, None);
             assert!(acknowledged.requests.is_empty());
@@ -2128,7 +2185,7 @@ mod tests {
         #[test]
         fn finishing_word_motion_requests_delivery_of_queued_insert_input() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
 
             let w_press = press_char(&mut session, 1, 'w');
             let insert_press = press_char(&mut session, 2, 'i');
@@ -2146,7 +2203,7 @@ mod tests {
                 w_press.update.requests.into_iter().next().unwrap(),
             );
 
-            assert_eq!(field.caret, 4);
+            assert_eq!(field.marked_text(), "one |two");
 
             let requests = w_completed.requests.as_slice();
             let [
@@ -2184,7 +2241,7 @@ mod tests {
         #[test]
         fn queued_escape_after_insert_requests_normal_entry_snapshot() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
             let escape = KeyInput {
                 key: Key::Escape,
                 modifiers: Modifiers::default(),
@@ -2241,7 +2298,7 @@ mod tests {
             };
 
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
             let first = press_char(&mut session, 1, 'w');
             for (id, key) in [(2, 'i'), (3, 'x')] {
                 assert_eq!(
@@ -2313,7 +2370,7 @@ mod tests {
         #[test]
         fn duplicate_delivery_reply_leaves_later_typing_queued() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two", 0);
+            let mut field = FakeField::from_marked_text("|one two");
             let first = press_char(&mut session, 1, 'w');
             press_char(&mut session, 2, 'i');
             press_char(&mut session, 3, 'x');
@@ -2391,7 +2448,7 @@ mod tests {
         #[test]
         fn queued_escape_cancels_the_count_before_the_next_word_motion() {
             let mut session = normal_session();
-            let mut field = FakeField::new("one two three four", 0);
+            let mut field = FakeField::from_marked_text("|one two three four");
             let escape = KeyInput {
                 key: Key::Escape,
                 modifiers: Modifiers::default(),
@@ -2426,7 +2483,7 @@ mod tests {
                 .expect("first w should request a snapshot");
             let mut drained =
                 finish_word_motion(&mut session, &mut field, snapshot);
-            assert_eq!(field.caret, 4);
+            assert_eq!(field.marked_text(), "one |two three four");
 
             let Some(snapshot @ PlatformRequest::ReadFieldSnapshot { .. }) =
                 drained.requests.pop()
@@ -2436,15 +2493,22 @@ mod tests {
             let finished =
                 finish_word_motion(&mut session, &mut field, snapshot);
 
-            assert_eq!(field.caret, 8, "Escape should cancel 2 before w runs");
+            assert_eq!(
+                field.marked_text(),
+                "one two |three four",
+                "Escape should cancel 2 before w runs"
+            );
             assert!(finished.requests.is_empty());
         }
 
         #[test]
         fn counted_word_motions_request_a_snapshot_then_move_the_caret() {
-            for (key, origin, expected) in [('w', 0, 8), ('b', 14, 4)] {
+            for (key, initial, expected_offset, expected_text) in [
+                ('w', "|one two three four", 8, "one two |three four"),
+                ('b', "one two three |four", 4, "one |two three four"),
+            ] {
                 let mut session = normal_session();
-                let mut field = FakeField::new("one two three four", origin);
+                let mut field = FakeField::from_marked_text(initial);
 
                 let prefix = session.handle_input_key(
                     InputId(1),
@@ -2478,13 +2542,13 @@ mod tests {
                     [PlatformRequest::SetCaret {
                         position: Utf16Offset(position),
                         ..
-                    }] if *position == expected
+                    }] if *position == expected_offset
                 ));
 
                 let set_caret = update.requests.into_iter().next().unwrap();
                 let completion = field.fulfill(&mut session, set_caret);
 
-                assert_eq!(field.caret, expected);
+                assert_eq!(field.marked_text(), expected_text);
                 assert_unchanged_update(&completion);
             }
         }
@@ -2493,9 +2557,11 @@ mod tests {
         fn verifies_counted_unicode_finds_in_both_directions_with_fake_adapter()
         {
             // UTF-16 offsets: emoji 0..2, e at 3, e+accent at 5..7, e at 8.
-            for (command, origin) in [('f', 0), ('F', 9)] {
+            for (command, initial) in
+                [('f', "|😀 e e\u{301} e"), ('F', "😀 e e\u{301} e|")]
+            {
                 let mut session = normal_session();
-                let mut field = FakeField::new("😀 e e\u{301} e", origin);
+                let mut field = FakeField::from_marked_text(initial);
                 for (id, character, display) in [
                     (1, '2', "2".to_string()),
                     (2, command, format!("2{command}")),
@@ -2527,7 +2593,7 @@ mod tests {
                     response.update.requests.into_iter().next().unwrap();
                 let update = field.fulfill(&mut session, request);
                 assert_eq!(update.failure, None);
-                assert_eq!(field.caret, origin);
+                assert_eq!(field.marked_text(), initial);
                 // Independently expected position, not computed by the planner.
                 assert!(matches!(
                     update.requests.as_slice(),
@@ -2545,7 +2611,7 @@ mod tests {
                     &mut session,
                     update.requests.into_iter().next().unwrap(),
                 );
-                assert_eq!(field.caret, 5);
+                assert_eq!(field.marked_text(), "😀 e |e\u{301} e");
                 assert_unchanged_update(&update);
                 assert!(matches!(session.execution, FieldExecutionState::Idle));
                 assert!(!session.is_retired());
@@ -2713,7 +2779,7 @@ mod tests {
         #[test]
         fn dispatched_caret_move_finishes_on_original_field_after_retirement() {
             let mut session_a = normal_session();
-            let mut field_a = FakeField::new("one two", 0);
+            let mut field_a = FakeField::from_marked_text("|one two");
             let motion = session_a.handle_input_key(
                 InputId(1),
                 KeyInput::for_char('w'),
@@ -2730,18 +2796,18 @@ mod tests {
                     ..
                 }
             ));
-            assert_eq!(field_a.caret, 0);
+            assert_eq!(field_a.marked_text(), "|one two");
 
             session_a.retire();
             let session_b = FieldSession::new(FieldSessionId(2));
-            let field_b = FakeField::new("another field", 0);
+            let field_b = FakeField::from_marked_text("|another field");
 
             // The adapter completes the request using the field and session
             // captured at dispatch, even though B now has focus.
             let completion = field_a.fulfill(&mut session_a, caret_request);
 
-            assert_eq!(field_a.caret, 4);
-            assert_eq!(field_b.caret, 0);
+            assert_eq!(field_a.marked_text(), "one |two");
+            assert_eq!(field_b.marked_text(), "|another field");
             assert_eq!(session_b.ui_state().mode, Mode::Insert);
             assert!(completion.requests.is_empty());
             assert_eq!(completion.failure, None);
