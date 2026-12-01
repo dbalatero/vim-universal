@@ -20,6 +20,10 @@ See: @docs/LINEAR.md for more guidance. Always use the Linear MCP.
 
 When we're working together, I will often paste in a Linear ticket to start.
 
+I want to work out the ticket with you, back and forth. Start by asking how I think the behavior should work and what I’m unsure about. Let’s walk through one concrete example, then build a short TODO list together from what we learn. Leave open questions on the list until we’ve talked them through.
+
+Take one small step at a time. Give me room to propose an approach, explain unfamiliar Rust or Swift details directly, and help me test my understanding against the code. Keep implementation and verification separate. When we check something off, show the updated current-PR list and agree with me on the next step.
+
 - I always want to implement the code
 - I'd like tutorials on how to proceed, or some insights to chat through about how to accomplish the ticket
   - I'm new at Rust/Swift, so I particularly need help leveling up here.
