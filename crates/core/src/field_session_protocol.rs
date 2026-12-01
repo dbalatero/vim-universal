@@ -162,6 +162,9 @@ pub(crate) enum InputDeliveryOutcome {
     /// The adapter delivered a nonempty prefix, then released the unsent
     /// remainder. At least one input was left unsent.
     Partial,
+
+    /// The adapter cannot yet establish whether the delivery finished.
+    Unresolved,
 }
 
 pub(crate) struct InputDeliveryReply {
