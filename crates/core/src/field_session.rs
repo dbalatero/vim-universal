@@ -188,8 +188,12 @@ impl FieldSession {
         {
             if self.queued_inputs.len() >= MAX_QUEUED_INPUTS {
                 // Mark suspended
-                self.input_suspended_after_overflow = true;
-                let discard = self.discard_queued_inputs();
+                let discard = if awaiting_field_delivery {
+                    None
+                } else {
+                    self.input_suspended_after_overflow = true;
+                    self.discard_queued_inputs()
+                };
 
                 return KeyResponse {
                     decision: KeyHandlingDecision::Consume,
@@ -1925,6 +1929,68 @@ mod tests {
             }
 
             (overflow_id, press_char(session, overflow_id, 'w'))
+        }
+
+        #[test]
+        fn overflow_during_pending_delivery_preserves_the_full_queue() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            let first = field.type_char(&mut session, 1, 'w');
+            for (id, key) in [(2, 'i'), (3, 'x')] {
+                assert_eq!(
+                    field.type_char(&mut session, id, key).decision,
+                    KeyHandlingDecision::Defer
+                );
+            }
+
+            let [snapshot] = first
+                .update
+                .requests
+                .try_into()
+                .expect("one snapshot request");
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+            let [discard, delivery] = completed
+                .requests
+                .try_into()
+                .expect("discard then delivery");
+            assert!(field.execute(&mut session, discard).is_none());
+
+            let first_queued_id = 4;
+            let (overflow_id, overflow) =
+                overflow_queue(&mut session, first_queued_id);
+
+            assert_eq!(overflow.decision, KeyHandlingDecision::Consume);
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+            assert!(
+                overflow.update.requests.is_empty(),
+                "overflow issued {:?}",
+                overflow.update.requests
+            );
+
+            let acknowledged = field.fulfill(&mut session, delivery);
+
+            assert_eq!(field.marked_text(), "one x|two");
+            let [PlatformRequest::DeliverInputs { input_ids, .. }] =
+                acknowledged.requests.as_slice()
+            else {
+                panic!(
+                    "expected one delivery for the full queue, got {:?}",
+                    acknowledged.requests
+                );
+            };
+            let expected_ids: Vec<_> =
+                (first_queued_id..overflow_id).map(InputId).collect();
+            assert_eq!(input_ids, &expected_ids);
+
+            let fresh = field.type_char(&mut session, overflow_id + 1, 'z');
+
+            assert_eq!(fresh.decision, KeyHandlingDecision::Defer);
+            assert_eq!(fresh.update.failure, None);
+            assert!(fresh.update.requests.is_empty());
         }
 
         #[test]
