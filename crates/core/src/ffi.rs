@@ -5,8 +5,9 @@ use crate::{
     field_session_protocol::{
         CaretChangeOutcome, CaretChangeReply, CompositionState,
         FieldInputFacts, FieldSessionFailure, FieldSessionId,
-        FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply, InputId,
-        KeyHandlingDecision, KeyResponse, OperationId, PlatformRequest,
+        FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
+        InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
+        KeyResponse, OperationId, PlatformRequest,
     },
     field_snapshot::FieldSnapshot,
 };
@@ -22,6 +23,7 @@ const VU_STATUS_INVALID_KEY_INPUT: u32 = 6;
 const VU_STATUS_INVALID_FIELD_INPUT_FACTS: u32 = 7;
 const VU_STATUS_INVALID_SNAPSHOT_REPLY: u32 = 8;
 const VU_STATUS_INVALID_CARET_CHANGE_REPLY: u32 = 9;
+const VU_STATUS_INVALID_INPUT_DELIVERY_REPLY: u32 = 10;
 
 fn session_registry_error_status(error: SessionRegistryError) -> u32 {
     match error {
@@ -135,6 +137,42 @@ impl VUFieldSnapshotReply {
             }),
             _ => Err(VU_STATUS_INVALID_SNAPSHOT_REPLY),
         }
+    }
+}
+
+const VU_INPUT_DELIVERY_OUTCOME_DELIVERED: u32 = 0;
+const VU_INPUT_DELIVERY_OUTCOME_REFUSED: u32 = 1;
+const VU_INPUT_DELIVERY_OUTCOME_PARTIAL: u32 = 2;
+const VU_INPUT_DELIVERY_OUTCOME_UNRESOLVED: u32 = 3;
+
+#[repr(C)]
+pub struct VUInputDeliveryReply {
+    session_id: u64,
+    operation_id: u64,
+    outcome: u32,
+}
+
+impl InputDeliveryOutcome {
+    pub(crate) fn from_ffi(outcome: u32) -> Result<Self, u32> {
+        match outcome {
+            VU_INPUT_DELIVERY_OUTCOME_DELIVERED => Ok(Self::Delivered),
+            VU_INPUT_DELIVERY_OUTCOME_REFUSED => Ok(Self::Refused),
+            VU_INPUT_DELIVERY_OUTCOME_PARTIAL => Ok(Self::Partial),
+            VU_INPUT_DELIVERY_OUTCOME_UNRESOLVED => Ok(Self::Unresolved),
+            _ => Err(VU_STATUS_INVALID_INPUT_DELIVERY_REPLY),
+        }
+    }
+}
+
+impl VUInputDeliveryReply {
+    fn decode(self) -> Result<InputDeliveryReply, u32> {
+        let outcome = InputDeliveryOutcome::from_ffi(self.outcome)?;
+
+        Ok(InputDeliveryReply {
+            outcome,
+            session_id: FieldSessionId(self.session_id),
+            operation_id: OperationId(self.operation_id),
+        })
     }
 }
 
@@ -605,6 +643,36 @@ pub unsafe extern "C" fn vu_session_reply_to_caret_change(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn vu_session_reply_to_input_delivery(
+    handle: VUSessionHandle,
+    reply: VUInputDeliveryReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        let reply = reply.decode()?;
+
+        let update = session_registry()
+            .with_session(handle, |session| {
+                session.handle_input_delivery_reply(reply)
+            })
+            .map_err(session_registry_error_status)?;
+
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
 /// Submits a neutral key to the session and returns its decision and owned session update.
 ///
 /// The caller assigns an input ID unique within the session, including failed
@@ -924,6 +992,106 @@ mod tests {
             });
         }
         cases
+    }
+
+    mod vu_session_reply_to_input_delivery {
+        use super::*;
+
+        use crate::field_session::test_support::prepare_pending_delivery;
+
+        #[test]
+        fn decodes_each_delivery_outcome_tag() {
+            use InputDeliveryOutcome::*;
+            use std::mem::discriminant;
+
+            for (tag, expected) in [
+                (VU_INPUT_DELIVERY_OUTCOME_DELIVERED, Delivered),
+                (VU_INPUT_DELIVERY_OUTCOME_REFUSED, Refused),
+                (VU_INPUT_DELIVERY_OUTCOME_PARTIAL, Partial),
+                (VU_INPUT_DELIVERY_OUTCOME_UNRESOLVED, Unresolved),
+            ] {
+                let decoded = InputDeliveryOutcome::from_ffi(tag).unwrap();
+                assert_eq!(
+                    discriminant(&decoded),
+                    discriminant(&expected),
+                    "tag {tag}"
+                );
+            }
+        }
+
+        #[test]
+        fn unknown_delivery_outcome_returns_a_freeable_error() {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+            // SAFETY: the create result owns this standalone UI state.
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+            let result = vu_session_reply_to_input_delivery(
+                created.handle,
+                VUInputDeliveryReply {
+                    session_id: created.handle,
+                    operation_id: 0,
+                    outcome: u32::MAX,
+                },
+            );
+
+            assert_eq!(result.status, VU_STATUS_INVALID_INPUT_DELIVERY_REPLY);
+            assert_eq!(result.update.ui_state.status, result.status);
+            assert_eq!(result.update.requests_len, 0);
+            assert!(result.update.requests.is_null());
+            // SAFETY: the caller owns the update even on error and frees it once.
+            unsafe { vu_owned_session_update_free(result.update) };
+            assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+        }
+
+        #[test]
+        fn delivered_receipt_returns_next_queued_input() {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+
+            let handle = created.handle;
+
+            // SAFETY: the create result owns this UI state; free it once we
+            // don't need it
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+            let (session_id, x_operation_id) = session_registry()
+                .with_session(handle, prepare_pending_delivery)
+                .ok()
+                .expect("test session should be registered");
+
+            let result = vu_session_reply_to_input_delivery(
+                handle,
+                VUInputDeliveryReply {
+                    session_id,
+                    operation_id: x_operation_id,
+                    outcome: VU_INPUT_DELIVERY_OUTCOME_DELIVERED,
+                },
+            );
+
+            assert_eq!(result.status, VU_STATUS_OK);
+            let update = result.update;
+
+            assert_eq!(update.requests_len, 1);
+            assert!(!update.requests.is_null());
+            // SAFETY: the live update owns the one-element request array.
+            let request = unsafe { &*update.requests };
+
+            assert_eq!(request.request_type, VU_REQUEST_DELIVER_INPUTS);
+            assert_eq!(request.session_id, session_id);
+            assert_ne!(request.operation_id, x_operation_id);
+
+            assert_eq!(request.input_ids_len, 1);
+            assert!(!request.input_ids.is_null());
+            // SAFETY: this request has one input ID, owned by the live update.
+            assert_eq!(unsafe { *request.input_ids }, 4); // y
+
+            // SAFETY: all reads are finished, free the owning update exactly
+            // once.
+            unsafe { vu_owned_session_update_free(update) };
+
+            assert_eq!(vu_session_release(handle), VU_STATUS_OK);
+        }
     }
 
     mod field_input_facts_decode {
