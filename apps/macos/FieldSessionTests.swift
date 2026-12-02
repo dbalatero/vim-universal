@@ -211,6 +211,89 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertTrue(typing.update.requests.isEmpty)
     }
 
+    func testDeliveredReceiptRequestsNextDeferredInput() throws {
+        let session = try FieldSession()
+        let facts = supportedFieldFacts()
+        let text = "one two"
+        var caret = 0
+
+        enum MotionSetupError: Error { case expectedSnapshot, expectedCaret }
+
+        func finishMotion(_ response: FieldKeyResponse) throws
+            -> FieldSessionUpdate
+        {
+            let snapshot = try XCTUnwrap(response.update.requests.first)
+            guard
+                case .readFieldSnapshot(let sessionId, let operationId) =
+                    snapshot
+            else {
+                throw MotionSetupError.expectedSnapshot
+            }
+            let planned = try session.replyToSnapshot(
+                sessionId: sessionId,
+                operationId: operationId,
+                outcome: .available(
+                    text: text,
+                    selection: NSRange(location: caret, length: 0)
+                )
+            )
+            let move = try XCTUnwrap(planned.requests.first)
+            guard case .setCaret(let target, let operation, let offset) = move
+            else {
+                throw MotionSetupError.expectedCaret
+            }
+            caret = Int(offset)
+            return try session.replyToCaretChange(
+                sessionId: target,
+                operationId: operation,
+                outcome: .finished(
+                    readback: .available(
+                        text: text,
+                        selection: NSRange(location: caret, length: 0)
+                    )
+                )
+            )
+        }
+
+        let entered = try finishMotion(session.submitKey(.escape, facts: facts))
+        XCTAssertEqual(entered.uiState.mode, .normal)
+        let motion = try session.submitKey(.character("w"), facts: facts)
+        let i = try session.submitKey(.character("i"), facts: facts)
+        let x = try session.submitKey(.character("x"), facts: facts)
+        XCTAssertEqual(i.decision, .deferInput)
+        XCTAssertEqual(x.decision, .deferInput)
+
+        let completed = try finishMotion(motion)
+        guard completed.requests.count == 2,
+            case .discardInputs(_, let discarded) = completed.requests[0],
+            case .deliverInputs(let sessionId, let xOperation, let batch) =
+                completed.requests[1]
+        else {
+            return XCTFail("Expected to discard i and request delivery of x")
+        }
+        XCTAssertEqual(discarded, [i.inputId])
+        XCTAssertEqual(batch, [x.inputId])
+
+        let y = try session.submitKey(.character("y"), facts: facts)
+        XCTAssertEqual(y.decision, .deferInput)
+        XCTAssertTrue(y.update.requests.isEmpty)
+
+        let acknowledged = try session.replyToInputDelivery(
+            sessionId: sessionId,
+            operationId: xOperation,
+            outcome: .delivered
+        )
+
+        XCTAssertNil(acknowledged.failure)
+        guard acknowledged.requests.count == 1,
+            case .deliverInputs(let target, let yOperation, let nextBatch) =
+                acknowledged.requests[0]
+        else { return XCTFail("Expected one delivery request for y") }
+        XCTAssertEqual(target, sessionId)
+        XCTAssertNotEqual(yOperation, xOperation)
+        XCTAssertEqual(nextBatch, [y.inputId])
+    }
+
     func testInvalidSnapshotCompletesAcquisitionAndAllowsTyping() throws {
         for location in [-1, 4] {
             let session = try FieldSession()

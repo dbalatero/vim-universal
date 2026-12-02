@@ -179,6 +179,13 @@ public enum PlatformRequest {
     )
 }
 
+public enum InputDeliveryOutcome {
+    case delivered
+    case refused
+    case partial
+    case unresolved
+}
+
 extension PlatformRequest {
     init(_ raw: VUPlatformRequest) throws {
         switch raw.request_type {
@@ -384,6 +391,48 @@ public final class FieldSession {
                 outcome: .acquisitionFailed
             )
         }
+
+        guard raw.status == VU_STATUS_OK else {
+            if raw.status == VU_STATUS_INVALID_HANDLE {
+                self.handle = nil
+            }
+            throw SessionError.apiFailure(raw.status)
+        }
+
+        let update = try decodeSessionUpdate(raw.update)
+        self.uiState = update.uiState
+        return update
+    }
+
+    public func replyToInputDelivery(
+        sessionId: UInt64,
+        operationId: UInt64,
+        outcome: InputDeliveryOutcome
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
+
+        let rawOutcome: UInt32
+
+        switch outcome {
+        case .delivered:
+            rawOutcome = VU_INPUT_DELIVERY_OUTCOME_DELIVERED
+        case .refused:
+            rawOutcome = VU_INPUT_DELIVERY_OUTCOME_REFUSED
+        case .partial:
+            rawOutcome = VU_INPUT_DELIVERY_OUTCOME_PARTIAL
+        case .unresolved:
+            rawOutcome = VU_INPUT_DELIVERY_OUTCOME_UNRESOLVED
+        }
+
+        let raw = vu_session_reply_to_input_delivery(
+            handle,
+            VUInputDeliveryReply(
+                session_id: sessionId,
+                operation_id: operationId,
+                outcome: rawOutcome
+            )
+        )
+        defer { vu_owned_session_update_free(raw.update) }
 
         guard raw.status == VU_STATUS_OK else {
             if raw.status == VU_STATUS_INVALID_HANDLE {
