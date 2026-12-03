@@ -75,13 +75,64 @@ final class FieldSessionControllerTests: XCTestCase {
         )
     }
 
-    private func postsAfterDeferredX(switchFocus: Bool) async throws
+    func testTypingYDuringXDeliveryDefersYThenPostsBothInOrder() async throws {
+        let y = try XCTUnwrap(
+            CGEvent(keyboardEventSource: nil, virtualKey: 16, keyDown: true)
+        )
+        var decision: KeyHandlingDecision?
+
+        let posts = try await postsAfterDeferredX(switchFocus: false) { controller in
+            decision = controller.handleKey(.character("y"), targetPID: getpid(), event: y)
+        }
+
+        XCTAssertEqual(decision, .deferInput)
+        XCTAssertEqual(posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) }, [7, 16])
+    }
+
+    func testUnfocusedFieldRefusesXDeliveryAndDiscardsQueuedY() throws {
+        let controller = FieldSessionController(postEvent: { _, _ in
+            XCTFail("A retained event was posted after focus changed")
+        })
+        let adapter = SnapshotProbeField()
+        let facts = try XCTUnwrap(adapter.readInputFacts())
+        let session = try FieldSession()
+        let original = FieldSessionController.FocusedField(
+            adapter: adapter, session: session, facts: facts, processID: getpid()
+        )
+        var field = BridgeTestField(text: "one two")
+        _ = try field.finishMotion(session.submitKey(.escape, facts: facts), in: session)
+        let w = try session.submitKey(.character("w"), facts: facts)
+        _ = try session.submitKey(.character("i"), facts: facts)
+        let x = try session.submitKey(.character("x"), facts: facts)
+        let delivery = try field.finishMotion(w, in: session)
+        let y = try session.submitKey(.character("y"), facts: facts)
+        XCTAssertEqual(y.decision, .deferInput)
+        original.retainedEvents[x.inputId] = try XCTUnwrap(CGEvent(source: nil))
+        original.retainedEvents[y.inputId] = try XCTUnwrap(CGEvent(source: nil))
+
+        try controller.focusChanged(to: SnapshotProbeField())
+        let update = try controller.fulfillPlatformRequests(in: delivery, for: original)
+
+        guard update.requests.count == 1,
+            case .discardInputs(_, let discarded) = update.requests[0]
+        else { return XCTFail("Expected Rust to discard queued y after x was refused") }
+        XCTAssertEqual(discarded, [y.inputId])
+        XCTAssertTrue(original.retainedEvents.isEmpty)
+    }
+
+    private func postsAfterDeferredX(
+        switchFocus: Bool,
+        onFirstPost: ((FieldSessionController) -> Void)? = nil
+    ) async throws
         -> [(event: CGEvent, pid: pid_t)]
     {
         var posts: [(event: CGEvent, pid: pid_t)] = []
+        var duringFirstPost: (() -> Void)?
         let controller = FieldSessionController(postEvent: { event, pid in
             posts.append((event, pid))
+            if posts.count == 1 { duringFirstPost?() }
         })
+        duringFirstPost = { [unowned controller] in onFirstPost?(controller) }
         let a = SnapshotProbeField()
         let b = SnapshotProbeField()
         let text = "one two"
