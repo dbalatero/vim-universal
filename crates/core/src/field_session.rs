@@ -797,18 +797,13 @@ impl FieldSession {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::supported_field_facts;
     use super::*;
     use crate::field_session_protocol::{CompositionState, Modifiers};
-
-    fn supported_field_facts() -> FieldInputFacts {
-        FieldInputFacts {
-            can_read_text_and_selection: true,
-            can_set_selection: true,
-            is_password: false,
-            composition: CompositionState::Inactive,
-        }
-    }
 
     mod normal_entry_flow {
         use super::*;
@@ -1304,202 +1299,11 @@ mod tests {
     }
 
     mod session_flow {
+        use super::super::test_support::{
+            FakeField, finish_word_motion, pending_delivery, press_char,
+        };
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
-
-        // A plain-text fake adapter. It executes requests and reports its own
-        // modeled field state, rather than echoing a verification verdict.
-        struct FakeField {
-            text: Vec<u16>,
-            selection: std::ops::Range<usize>,
-            retained: Vec<(InputId, char)>,
-        }
-
-        impl FakeField {
-            /// A single pipe marks the caret; two pipes enclose selected text.
-            fn from_marked_text(marked: &str) -> Self {
-                let parts: Vec<_> = marked.split('|').collect();
-                let (before, selected, after) = match parts.as_slice() {
-                    &[before, after] => (before, "", after),
-                    &[before, selected, after] => (before, selected, after),
-                    _ => panic!(
-                        "expected one caret or two selection markers in {marked:?}"
-                    ),
-                };
-
-                let mut text: Vec<_> = before.encode_utf16().collect();
-                let start = text.len();
-                text.extend(selected.encode_utf16());
-                let selection = start..text.len();
-                text.extend(after.encode_utf16());
-
-                Self {
-                    text,
-                    selection,
-                    retained: Vec::new(),
-                }
-            }
-
-            fn refuse_delivery(
-                &mut self,
-                session: &mut FieldSession,
-                delivery: PlatformRequest,
-            ) -> FieldSessionUpdate {
-                let PlatformRequest::DeliverInputs {
-                    session_id,
-                    operation_id,
-                    input_ids,
-                } = delivery
-                else {
-                    panic!("expected a delivery request, got {delivery:?}");
-                };
-
-                assert_eq!(session_id, session.id);
-
-                for id in input_ids {
-                    self.take_retained(id);
-                }
-
-                session.handle_input_delivery_reply(InputDeliveryReply {
-                    session_id,
-                    operation_id,
-                    outcome: InputDeliveryOutcome::Refused,
-                })
-            }
-
-            fn marked_text(&self) -> String {
-                let mut marked = self.text.clone();
-                let marker = u16::from(b'|');
-                if !self.selection.is_empty() {
-                    marked.insert(self.selection.end, marker);
-                }
-                marked.insert(self.selection.start, marker);
-                String::from_utf16(&marked).expect("valid marked field text")
-            }
-
-            fn snapshot(&self) -> FieldSnapshot<'_> {
-                FieldSnapshot::new(
-                    &self.text,
-                    self.selection.start as u64,
-                    self.selection.len() as u64,
-                )
-                .expect("valid fake field selection")
-            }
-
-            fn type_char(
-                &mut self,
-                session: &mut FieldSession,
-                id: u64,
-                key: char,
-            ) -> KeyResponse {
-                let response = press_char(session, id, key);
-                match response.decision {
-                    KeyHandlingDecision::Defer => {
-                        self.retained.push((InputId(id), key))
-                    }
-                    KeyHandlingDecision::PassThrough => self.insert_char(key),
-                    KeyHandlingDecision::Consume => {}
-                }
-                response
-            }
-
-            fn insert_char(&mut self, key: char) {
-                let mut buffer = [0; 2];
-                let units = key.encode_utf16(&mut buffer);
-                self.text
-                    .splice(self.selection.clone(), units.iter().copied());
-                let caret = self.selection.start + units.len();
-                self.selection = caret..caret;
-            }
-
-            fn take_retained(&mut self, id: InputId) -> char {
-                let index = self
-                    .retained
-                    .iter()
-                    .position(|(held, _)| *held == id)
-                    .unwrap_or_else(|| panic!("no retained input for {id:?}"));
-                self.retained.remove(index).1
-            }
-
-            fn fulfill(
-                &mut self,
-                session: &mut FieldSession,
-                request: PlatformRequest,
-            ) -> FieldSessionUpdate {
-                self.execute(session, request)
-                    .expect("expected a request with a reply")
-            }
-
-            fn execute(
-                &mut self,
-                session: &mut FieldSession,
-                request: PlatformRequest,
-            ) -> Option<FieldSessionUpdate> {
-                let update = match request {
-                    PlatformRequest::ReadFieldSnapshot {
-                        session_id,
-                        operation_id,
-                    } => session.handle_snapshot_reply(FieldSnapshotReply {
-                        session_id,
-                        operation_id,
-                        result: Ok(self.snapshot()),
-                    }),
-                    PlatformRequest::SetCaret {
-                        session_id,
-                        operation_id,
-                        position,
-                    } => {
-                        let caret = usize::try_from(position.0).unwrap();
-                        self.selection = caret..caret;
-                        session.handle_caret_change_reply(CaretChangeReply {
-                            session_id,
-                            operation_id,
-                            outcome: CaretChangeOutcome::Finished {
-                                readback: Ok(self.snapshot()),
-                            },
-                        })
-                    }
-                    PlatformRequest::DiscardInputs {
-                        session_id,
-                        input_ids,
-                    } => {
-                        assert_eq!(session_id, session.id);
-                        for id in input_ids {
-                            self.take_retained(id);
-                        }
-                        return None;
-                    }
-                    PlatformRequest::DeliverInputs {
-                        session_id,
-                        operation_id,
-                        input_ids,
-                    } => {
-                        assert_eq!(session_id, session.id);
-
-                        if session.is_retired() {
-                            for id in input_ids {
-                                self.take_retained(id);
-                            }
-
-                            return None;
-                        }
-
-                        for id in input_ids {
-                            let key = self.take_retained(id);
-                            self.insert_char(key);
-                        }
-                        session.handle_input_delivery_reply(
-                            InputDeliveryReply {
-                                session_id,
-                                operation_id,
-                                outcome: InputDeliveryOutcome::Delivered,
-                            },
-                        )
-                    }
-                };
-                Some(update)
-            }
-        }
 
         #[test]
         fn typing_replaces_the_marked_selection_in_utf16() {
@@ -1696,17 +1500,6 @@ mod tests {
                 assert!(response.update.requests.is_empty());
                 assert_eq!(response.update.failure, None);
             }
-        }
-
-        fn finish_word_motion(
-            session: &mut FieldSession,
-            field: &mut FakeField,
-            snapshot: PlatformRequest,
-        ) -> FieldSessionUpdate {
-            let planned = field.fulfill(session, snapshot);
-            assert_eq!(planned.requests.len(), 1, "expected one caret move");
-            let caret_move = planned.requests.into_iter().next().unwrap();
-            field.fulfill(session, caret_move)
         }
 
         #[test]
@@ -2333,31 +2126,6 @@ mod tests {
         fn focus_change_before_delivery_discards_old_field_input() {
             // Both sessions retain input 3. Leave the delivery requests
             // unexecuted so the two adapter-owned events coexist.
-            fn pending_delivery(
-                field: &mut FakeField,
-                session: &mut FieldSession,
-                motion: char,
-                key: char,
-            ) -> PlatformRequest {
-                let first = field.type_char(session, 1, motion);
-                for (id, key) in [(2, 'i'), (3, key)] {
-                    assert_eq!(
-                        field.type_char(session, id, key).decision,
-                        KeyHandlingDecision::Defer
-                    );
-                }
-                let [snapshot] =
-                    first.update.requests.try_into().expect("one snapshot");
-                let completed = finish_word_motion(session, field, snapshot);
-                let [discard, delivery] = completed
-                    .requests
-                    .try_into()
-                    .expect("discard then delivery");
-                assert!(field.execute(session, discard).is_none());
-                assert_eq!(field.retained, [(InputId(3), key)]);
-                delivery
-            }
-
             let mut session_a = normal_session();
             let mut field_a = FakeField::from_marked_text("|one two");
             let delivery_a =
@@ -2894,18 +2662,6 @@ mod tests {
                 panic!("expected delivery of z");
             };
             assert_eq!(input_ids.as_slice(), [InputId(5)]);
-        }
-
-        fn press_char(
-            session: &mut FieldSession,
-            id: u64,
-            key: char,
-        ) -> KeyResponse {
-            session.handle_input_key(
-                InputId(id),
-                KeyInput::for_char(key),
-                supported_field_facts(),
-            )
         }
 
         #[test]

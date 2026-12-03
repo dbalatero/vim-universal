@@ -13,6 +13,7 @@ rust_library(
         "src/ffi.rs",
         "src/ffi/session_registry.rs",
         "src/field_session.rs",
+        "src/field_session/test_support.rs",
         "src/field_session_protocol.rs",
         "src/field_snapshot.rs",
         "src/key.rs",
