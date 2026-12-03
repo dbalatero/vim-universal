@@ -51,6 +51,98 @@ final class FieldSessionControllerTests: XCTestCase {
 
     // MARK: - focusChanged
 
+    func testDeferredDeliveryPostsRetainedXOnceWhileFieldStaysFocused()
+        async throws
+    {
+        let posts = try await postsAfterDeferredX(switchFocus: false)
+
+        XCTAssertEqual(posts.count, 1)
+        let posted = try XCTUnwrap(posts.first)
+        XCTAssertEqual(posted.pid, getpid())
+        XCTAssertEqual(posted.event.type, .keyDown)
+        XCTAssertEqual(posted.event.getIntegerValueField(.keyboardEventKeycode), 7)
+        XCTAssertEqual(posted.event.timestamp, 123_456)
+    }
+
+    func testFocusChangeBeforeDeferredDeliveryDoesNotPostToEitherField()
+        async throws
+    {
+        let posts = try await postsAfterDeferredX(switchFocus: true)
+
+        XCTAssertTrue(
+            posts.isEmpty,
+            "A's retained x must never be posted after B takes focus"
+        )
+    }
+
+    private func postsAfterDeferredX(switchFocus: Bool) async throws
+        -> [(event: CGEvent, pid: pid_t)]
+    {
+        var posts: [(event: CGEvent, pid: pid_t)] = []
+        let controller = FieldSessionController(postEvent: { event, pid in
+            posts.append((event, pid))
+        })
+        let a = SnapshotProbeField()
+        let b = SnapshotProbeField()
+        let text = "one two"
+        var caret = 0
+        var switchedFocus = false
+
+        a.onReadSnapshot = {
+            .available(
+                text: text,
+                selection: NSRange(location: caret, length: 0)
+            )
+        }
+        a.onSetCaret = { offset in
+            caret = Int(offset)
+            if caret == 4 && switchFocus {
+                // Switch after w moves the caret, before Rust's delivery request is dispatched.
+                do {
+                    try controller.focusChanged(to: b)
+                    switchedFocus = true
+                } catch {
+                    XCTFail("Could not switch to field B: \(error)")
+                }
+            }
+            return .finished(
+                readback: .available(
+                    text: text,
+                    selection: NSRange(location: caret, length: 0)
+                )
+            )
+        }
+        defer { a.onSetCaret = nil }
+        try controller.focusChanged(to: a)
+
+        func keyDown(_ keyCode: CGKeyCode) throws -> CGEvent {
+            try XCTUnwrap(
+                CGEvent(
+                    keyboardEventSource: nil,
+                    virtualKey: keyCode,
+                    keyDown: true
+                )
+            )
+        }
+        func press(_ key: FieldKey, _ event: CGEvent) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(try press(.escape, keyDown(53)), .consume)
+        await waitForQueuedKeyWork()
+        XCTAssertEqual(try press(.character("w"), keyDown(13)), .consume)
+        XCTAssertEqual(try press(.character("i"), keyDown(34)), .deferInput)
+        let x = try keyDown(7)
+        x.timestamp = 123_456
+        XCTAssertEqual(press(.character("x"), x), .deferInput)
+        XCTAssertTrue(posts.isEmpty, "Delivery must wait for the caret move")
+
+        await waitForQueuedKeyWork()
+        XCTAssertEqual(caret, 4)
+        XCTAssertEqual(switchedFocus, switchFocus)
+        return posts
+    }
+
     func testDuplicateFocusPreservesPendingFind() async throws {
         let (element, editor) = try await testAXField(
             "a😀i",
@@ -303,6 +395,7 @@ final class FieldSessionControllerTests: XCTestCase {
 
 private final class SnapshotProbeField: FieldAdapter {
     var onReadSnapshot: () -> FieldSnapshotOutcome = { .acquisitionFailed }
+    var onSetCaret: ((UInt64) -> CaretChangeOutcome)?
 
     func readSnapshot() -> FieldSnapshotOutcome { onReadSnapshot() }
 
@@ -316,6 +409,7 @@ private final class SnapshotProbeField: FieldAdapter {
     }
 
     func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome {
+        if let onSetCaret { return onSetCaret(offset) }
         XCTFail("A failed snapshot should finish without moving the caret")
         return .refusedBeforeChange
     }
