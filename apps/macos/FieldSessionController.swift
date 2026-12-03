@@ -205,14 +205,42 @@ public final class FieldSessionController {
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)
                     }
-                case .deliverInputs(_, _, let inputIds):
+                case .deliverInputs(
+                    let sessionId,
+                    let operationId,
+                    let inputIds
+                ):
+                    var postedCount = 0
                     for inputId in inputIds {
-                        if let event = field.retainedEvents.removeValue(
-                            forKey: inputId
-                        ), self.focused?.session === field.session {
-                            postEvent(event, field.processID)
-                        }
+                        guard self.focused?.session === field.session,
+                            let event = field.retainedEvents[inputId]
+                        else { break }
+
+                        postEvent(event, field.processID)
+                        postedCount += 1
                     }
+
+                    // Ensure we always clean retained events
+                    for inputId in inputIds {
+                        field.retainedEvents.removeValue(forKey: inputId)
+                    }
+
+                    let outcome: InputDeliveryOutcome
+                    if postedCount == inputIds.count {
+                        outcome = .delivered
+                    } else if postedCount == 0 {
+                        outcome = .refused
+                    } else {
+                        outcome = .partial
+                    }
+
+                    pendingUpdates.append(
+                        try field.session.replyToInputDelivery(
+                            sessionId: sessionId,
+                            operationId: operationId,
+                            outcome: outcome
+                        )
+                    )
                 }
             }
         }
