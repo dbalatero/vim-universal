@@ -18,6 +18,7 @@ extern "C" {
 #define VU_STATUS_INVALID_FIELD_INPUT_FACTS 7U
 #define VU_STATUS_INVALID_SNAPSHOT_REPLY 8U
 #define VU_STATUS_INVALID_CARET_CHANGE_REPLY 9U
+#define VU_STATUS_INVALID_INPUT_DELIVERY_REPLY 10U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -204,6 +205,21 @@ typedef struct {
   VUFieldSnapshot readback;
 } VUCaretChangeReply;
 
+#define VU_INPUT_DELIVERY_OUTCOME_DELIVERED 0U
+#define VU_INPUT_DELIVERY_OUTCOME_REFUSED 1U
+// Terminal: the adapter confirmed delivery of a nonempty prefix and released
+// the nonempty remainder, all of which it knows was never sent.
+#define VU_INPUT_DELIVERY_OUTCOME_PARTIAL 2U
+// Use when any input's delivery is still uncertain, even after a confirmed
+// prefix. Rust keeps the operation pending for a later definitive receipt.
+#define VU_INPUT_DELIVERY_OUTCOME_UNRESOLVED 3U
+
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  uint32_t outcome;
+} VUInputDeliveryReply;
+
 typedef struct {
   uint32_t status;
   VUOwnedSessionUpdate update;
@@ -221,6 +237,10 @@ VUSessionUpdateResult vu_session_reply_to_snapshot(VUSessionHandle handle,
 VUSessionUpdateResult
 vu_session_reply_to_caret_change(VUSessionHandle handle,
                                  VUCaretChangeReply reply);
+
+VUSessionUpdateResult
+vu_session_reply_to_input_delivery(VUSessionHandle handle,
+                                   VUInputDeliveryReply reply);
 
 /**
  * Frees the pending-text buffer owned by the ui_state returned from
