@@ -43,8 +43,15 @@ public final class FieldSessionController {
     // Shows a statusline below the field when actively in Vim mode(s)
     private let statusline = FieldStatusline()
 
-    public init() {
+    private let postEvent: (CGEvent, pid_t) -> Void
+
+    public convenience init() {
+        self.init(postEvent: { event, pid in event.postToPid(pid) })
+    }
+
+    public init(postEvent: @escaping (CGEvent, pid_t) -> Void) {
         focused = nil
+        self.postEvent = postEvent
     }
 
     public func focusChanged(to field: (any FieldAdapter)?) throws {
@@ -198,10 +205,14 @@ public final class FieldSessionController {
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)
                     }
-                case .deliverInputs:
-                    // TODO(VIM-39): Deliver the retained events & report the
-                    // outcome to Rust
-                    break
+                case .deliverInputs(_, _, let inputIds):
+                    for inputId in inputIds {
+                        if let event = field.retainedEvents.removeValue(
+                            forKey: inputId
+                        ), self.focused?.session === field.session {
+                            postEvent(event, field.processID)
+                        }
+                    }
                 }
             }
         }
