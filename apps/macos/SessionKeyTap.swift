@@ -67,6 +67,23 @@ public final class SessionKeyTap {
                 let sessionKeyTap = Unmanaged<SessionKeyTap>.fromOpaque(context)
                     .takeUnretainedValue()
 
+                if type == .tapDisabledByTimeout
+                    || type == .tapDisabledByUserInput
+                {
+                    if let tap = sessionKeyTap.tapHandle {
+                        CGEvent.tapEnable(tap: tap, enable: true)
+
+                        let reason =
+                            type == .tapDisabledByTimeout
+                            ? "timeout" : "user input"
+                        log.notice(
+                            "Re-enabled the keyboard tap after \(reason, privacy: .public)"
+                        )
+                    }
+
+                    return Unmanaged.passUnretained(event)
+                }
+
                 if type == .keyDown {
                     guard let key = fieldKey(from: event) else {
                         return Unmanaged.passUnretained(event)
