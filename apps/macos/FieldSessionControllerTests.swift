@@ -120,8 +120,27 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertTrue(original.retainedEvents.isEmpty)
     }
 
+    func testFocusChangeWhilePostingXStopsDeliveryBeforeY() async throws {
+        let nextField = SnapshotProbeField()
+        let y = try XCTUnwrap(
+            CGEvent(keyboardEventSource: nil, virtualKey: 16, keyDown: true)
+        )
+
+        let posts = try await postsAfterDeferredX(switchFocus: false, queuedY: y) { controller in
+            do {
+                try controller.focusChanged(to: nextField)
+            } catch {
+                XCTFail("Could not switch focus during delivery: \(error)")
+            }
+        }
+
+        XCTAssertEqual(posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) }, [7])
+        XCTAssertEqual(posts.map(\.pid), [getpid()])
+    }
+
     private func postsAfterDeferredX(
         switchFocus: Bool,
+        queuedY: CGEvent? = nil,
         onFirstPost: ((FieldSessionController) -> Void)? = nil
     ) async throws
         -> [(event: CGEvent, pid: pid_t)]
@@ -186,6 +205,9 @@ final class FieldSessionControllerTests: XCTestCase {
         let x = try keyDown(7)
         x.timestamp = 123_456
         XCTAssertEqual(press(.character("x"), x), .deferInput)
+        if let queuedY {
+            XCTAssertEqual(press(.character("y"), queuedY), .deferInput)
+        }
         XCTAssertTrue(posts.isEmpty, "Delivery must wait for the caret move")
 
         await waitForQueuedKeyWork()
