@@ -78,6 +78,13 @@ pub(crate) enum PlatformRequest {
         operation_id: OperationId,
         position: Utf16Offset,
     },
+    /// Delete `length` UTF-16 code units beginning at `start`.
+    DeleteRange {
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+        start: Utf16Offset,
+        length: u64,
+    },
     DiscardInputs {
         session_id: FieldSessionId,
         input_ids: Vec<InputId>,

@@ -175,6 +175,7 @@ final class FieldSessionTests: XCTestCase {
         var caret = 1
 
         enum UnexpectedRequest: Error {
+            case deleteRange
             case discardInputs
             case deliverInputs
         }
@@ -202,6 +203,8 @@ final class FieldSessionTests: XCTestCase {
                         )
                     )
                 )
+            case .deleteRange:
+                throw UnexpectedRequest.deleteRange
             case .discardInputs:
                 throw UnexpectedRequest.discardInputs
             case .deliverInputs:

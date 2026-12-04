@@ -763,6 +763,7 @@ const VU_REQUEST_READ_FIELD_SNAPSHOT: u32 = 0;
 const VU_REQUEST_SET_CARET: u32 = 1;
 const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
 const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
+const VU_REQUEST_DELETE_RANGE: u32 = 4;
 
 #[repr(C)]
 pub struct VUPlatformRequest {
@@ -778,6 +779,10 @@ pub struct VUPlatformRequest {
     // Used for DISCARD_INPUTS, DELIVER_INPUTS
     pub input_ids: *const u64,
     pub input_ids_len: usize,
+
+    // Used for DELETE_RANGE (UTF-16 code units)
+    pub range_start: u64,
+    pub range_length: u64,
 }
 
 fn to_ffi_input_ids(input_ids: Vec<InputId>) -> (usize, *const u64) {
@@ -805,6 +810,8 @@ impl VUPlatformRequest {
                 operation_id,
             } => VUPlatformRequest {
                 request_type: VU_REQUEST_READ_FIELD_SNAPSHOT,
+                range_start: 0,
+                range_length: 0,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
 
@@ -819,11 +826,28 @@ impl VUPlatformRequest {
                 position,
             } => VUPlatformRequest {
                 request_type: VU_REQUEST_SET_CARET,
+                range_start: 0,
+                range_length: 0,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
                 caret_position: position.0,
 
                 // unused:
+                input_ids: std::ptr::null(),
+                input_ids_len: 0,
+            },
+            PlatformRequest::DeleteRange {
+                session_id,
+                operation_id,
+                start,
+                length,
+            } => VUPlatformRequest {
+                request_type: VU_REQUEST_DELETE_RANGE,
+                session_id: session_id.0,
+                operation_id: operation_id.0,
+                range_start: start.0,
+                range_length: length,
+                caret_position: 0,
                 input_ids: std::ptr::null(),
                 input_ids_len: 0,
             },
@@ -835,6 +859,8 @@ impl VUPlatformRequest {
 
                 VUPlatformRequest {
                     request_type: VU_REQUEST_DISCARD_INPUTS,
+                    range_start: 0,
+                    range_length: 0,
                     session_id: session_id.0,
                     input_ids,
                     input_ids_len,
@@ -853,6 +879,8 @@ impl VUPlatformRequest {
 
                 VUPlatformRequest {
                     request_type: VU_REQUEST_DELIVER_INPUTS,
+                    range_start: 0,
+                    range_length: 0,
                     session_id: session_id.0,
                     operation_id: operation_id.0,
                     input_ids,
