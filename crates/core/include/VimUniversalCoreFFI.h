@@ -60,6 +60,7 @@ typedef struct {
 #define VU_REQUEST_SET_CARET 1U
 #define VU_REQUEST_DISCARD_INPUTS 2U
 #define VU_REQUEST_DELIVER_INPUTS 3U
+#define VU_REQUEST_DELETE_RANGE 4U
 
 typedef struct {
   uint32_t request_type; // VU_REQUEST_*
@@ -67,7 +68,7 @@ typedef struct {
   // Field session ID the request belongs to
   uint64_t session_id;
 
-  // Operation ID for READ_FIELD_SNAPSHOT, SET_CARET, and DELIVER_INPUTS.
+  // Operation ID for READ_FIELD_SNAPSHOT, SET_CARET, DELETE_RANGE, and DELIVER_INPUTS.
   // Zero for DISCARD_INPUTS.
   uint64_t operation_id;
 
@@ -78,6 +79,10 @@ typedef struct {
   // Valid until the owning update is freed.
   const uint64_t *input_ids;
   size_t input_ids_len;
+
+  // Start and length in UTF-16 code units for DELETE_RANGE. Zero otherwise.
+  uint64_t range_start;
+  uint64_t range_length;
 } VUPlatformRequest;
 
 #define VU_SESSION_FAILURE_NONE 0U

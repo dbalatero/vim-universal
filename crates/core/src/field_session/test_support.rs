@@ -154,6 +154,9 @@ impl FakeField {
                     },
                 })
             }
+            PlatformRequest::DeleteRange { .. } => {
+                panic!("fake field cannot execute DeleteRange yet")
+            }
             PlatformRequest::DiscardInputs {
                 session_id,
                 input_ids,
