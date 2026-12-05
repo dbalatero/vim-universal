@@ -288,3 +288,39 @@ pub(crate) fn prepare_pending_delivery(
     };
     (session_id.0, operation_id.0)
 }
+
+pub(super) fn queue_motion_behind_deletion(
+    session: &mut FieldSession,
+    field: &mut FakeField,
+) -> PlatformRequest {
+    press_char(session, 1, 'd');
+    let motion = press_char(session, 2, 'w');
+    let snapshot = motion.update.requests.into_iter().next().unwrap();
+    let pending = field.fulfill(session, snapshot);
+    let [deletion @ PlatformRequest::DeleteRange { .. }]: [_; 1] =
+        pending.requests.try_into().unwrap()
+    else {
+        panic!("expected dw to request a deletion");
+    };
+
+    let later = field.type_char(session, 3, 'w');
+    assert_eq!(later.decision, KeyHandlingDecision::Defer);
+    assert!(later.update.requests.is_empty());
+    deletion
+}
+
+pub(crate) fn prepare_pending_deletion(
+    session: &mut FieldSession,
+) -> (u64, u64) {
+    session.mode = Mode::Normal;
+    let mut field = FakeField::from_marked_text("|one two three");
+    let PlatformRequest::DeleteRange {
+        session_id,
+        operation_id,
+        ..
+    } = queue_motion_behind_deletion(session, &mut field)
+    else {
+        unreachable!()
+    };
+    (session_id.0, operation_id.0)
+}

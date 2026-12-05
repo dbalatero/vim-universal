@@ -3,7 +3,7 @@ mod session_registry;
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
     field_session_protocol::{
-        CaretChangeOutcome, CaretChangeReply, CompositionState,
+        CaretChangeOutcome, CaretChangeReply, CompositionState, DeletionReply,
         FieldInputFacts, FieldSessionFailure, FieldSessionId,
         FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
         InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
@@ -88,6 +88,31 @@ impl VUFieldSnapshot {
         FieldSnapshot::new(text, self.selection.start, self.selection.length)
             .map_err(|_| VU_STATUS_INVALID_SNAPSHOT)
     }
+
+    /// Only AVAILABLE reads the text buffer.
+    ///
+    /// # Safety
+    ///
+    /// For AVAILABLE with non-null `text` and `1..=MAX_UTF16_UNITS` units,
+    /// `text` must point to `text_len` initialized, readable `u16` values
+    /// in one allocation, aligned for `u16`. Keep that allocation alive and
+    /// its contents unchanged for as long as the returned snapshot is used.
+    unsafe fn decode_outcome(
+        &self,
+        outcome: u32,
+    ) -> Result<Result<FieldSnapshot<'_>, FieldSnapshotFailure>, u32> {
+        match outcome {
+            // SAFETY: The caller guarantees the buffer is valid for this borrow.
+            VU_SNAPSHOT_OUTCOME_AVAILABLE => Ok(Ok(unsafe { self.decode()? })),
+            VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED => {
+                Ok(Err(FieldSnapshotFailure::AcquisitionFailed))
+            }
+            VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE => {
+                Ok(Err(FieldSnapshotFailure::TargetUnavailable))
+            }
+            _ => Err(VU_STATUS_INVALID_SNAPSHOT_REPLY),
+        }
+    }
 }
 
 const VU_SNAPSHOT_OUTCOME_AVAILABLE: u32 = 0;
@@ -112,32 +137,21 @@ impl VUFieldSnapshotReply {
     /// [`VUFieldSnapshot::decode`]'s contract until the returned reply is
     /// consumed and the session finishes using the borrowed text.
     unsafe fn decode(&self) -> Result<FieldSnapshotReply<'_>, u32> {
-        match self.outcome {
-            VU_SNAPSHOT_OUTCOME_AVAILABLE => {
-                // SAFETY: The reply caller guarantees the snapshot borrow above.
-                let snapshot = unsafe { self.snapshot.decode() };
-                match snapshot {
-                    Ok(snapshot) => Ok(FieldSnapshotReply {
-                        session_id: FieldSessionId(self.session_id),
-                        operation_id: OperationId(self.operation_id),
-                        result: Ok(snapshot),
-                    }),
-                    Err(error_code) => Err(error_code),
-                }
-            }
-            VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED => Ok(FieldSnapshotReply {
-                session_id: FieldSessionId(self.session_id),
-                operation_id: OperationId(self.operation_id),
-                result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            }),
-            VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE => Ok(FieldSnapshotReply {
-                session_id: FieldSessionId(self.session_id),
-                operation_id: OperationId(self.operation_id),
-                result: Err(FieldSnapshotFailure::TargetUnavailable),
-            }),
-            _ => Err(VU_STATUS_INVALID_SNAPSHOT_REPLY),
-        }
+        Ok(FieldSnapshotReply {
+            session_id: FieldSessionId(self.session_id),
+            operation_id: OperationId(self.operation_id),
+            // SAFETY: The caller guarantees the snapshot buffer contract.
+            result: unsafe { self.snapshot.decode_outcome(self.outcome)? },
+        })
     }
+}
+
+#[repr(C)]
+pub struct VUDeletionReply {
+    session_id: u64,
+    operation_id: u64,
+    readback_outcome: u32,
+    readback: VUFieldSnapshot,
 }
 
 const VU_INPUT_DELIVERY_OUTCOME_DELIVERED: u32 = 0;
@@ -214,17 +228,9 @@ impl VUCaretChangeReply {
                 })
             }
             VU_CARET_CHANGE_OUTCOME_FINISHED => {
-                let readback = match self.readback_outcome {
-                    VU_SNAPSHOT_OUTCOME_AVAILABLE => {
-                        Ok(unsafe { self.readback.decode()? })
-                    }
-                    VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED => {
-                        Err(FieldSnapshotFailure::AcquisitionFailed)
-                    }
-                    VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE => {
-                        Err(FieldSnapshotFailure::TargetUnavailable)
-                    }
-                    _ => return Err(VU_STATUS_INVALID_SNAPSHOT_REPLY),
+                // SAFETY: The caller guarantees the finished readback buffer contract.
+                let readback = unsafe {
+                    self.readback.decode_outcome(self.readback_outcome)?
                 };
 
                 Ok(CaretChangeReply {
@@ -643,6 +649,48 @@ pub unsafe extern "C" fn vu_session_reply_to_caret_change(
     }
 }
 
+/// Reports the original field's readback after a deletion attempt finishes.
+///
+/// # Safety
+///
+/// For AVAILABLE, the caller must uphold the UTF-16 buffer contract of
+/// `VUFieldSnapshot::decode` until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_session_reply_to_deletion(
+    handle: VUSessionHandle,
+    reply: VUDeletionReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: The caller keeps the readback valid until the call returns.
+        let readback =
+            unsafe { reply.readback.decode_outcome(reply.readback_outcome)? };
+        let reply = DeletionReply {
+            session_id: FieldSessionId(reply.session_id),
+            operation_id: OperationId(reply.operation_id),
+            readback,
+        };
+
+        let update = session_registry()
+            .with_session(handle, |session| {
+                session.handle_deletion_reply(reply)
+            })
+            .map_err(session_registry_error_status)?;
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn vu_session_reply_to_input_delivery(
     handle: VUSessionHandle,
@@ -1024,6 +1072,64 @@ mod tests {
             });
         }
         cases
+    }
+
+    #[test]
+    fn deletion_readback_resumes_queued_motion_through_abi() {
+        use crate::field_session::test_support::prepare_pending_deletion;
+
+        let created = vu_session_create();
+        assert_eq!(created.status, VU_STATUS_OK);
+        // SAFETY: the create result owns this standalone UI state.
+        unsafe { vu_owned_ui_state_free(created.ui_state) };
+        let (session_id, operation_id) = session_registry()
+            .with_session(created.handle, prepare_pending_deletion)
+            .ok()
+            .expect("registered test session");
+
+        let text: Vec<u16> = "two three".encode_utf16().collect();
+        let reply = |outcome| VUDeletionReply {
+            session_id,
+            operation_id,
+            readback_outcome: outcome,
+            readback: VUFieldSnapshot {
+                text: text.as_ptr(),
+                text_len: text.len(),
+                selection: VUSelection {
+                    start: 0,
+                    length: 0,
+                },
+            },
+        };
+
+        // SAFETY: the UTF-16 buffer remains alive across both calls.
+        let invalid = unsafe {
+            vu_session_reply_to_deletion(created.handle, reply(u32::MAX))
+        };
+        assert_eq!(invalid.status, VU_STATUS_INVALID_SNAPSHOT_REPLY);
+        // SAFETY: an error result also owns its update.
+        unsafe { vu_owned_session_update_free(invalid.update) };
+
+        let result = unsafe {
+            vu_session_reply_to_deletion(
+                created.handle,
+                reply(VU_SNAPSHOT_OUTCOME_AVAILABLE),
+            )
+        };
+        assert_eq!(result.status, VU_STATUS_OK);
+        assert_eq!(result.update.failure, VU_SESSION_FAILURE_NONE);
+        assert_eq!(result.update.requests_len, 2);
+        // SAFETY: the live update owns the two requests.
+        let requests =
+            unsafe { std::slice::from_raw_parts(result.update.requests, 2) };
+        assert_eq!(requests[0].request_type, VU_REQUEST_DISCARD_INPUTS);
+        assert_eq!(requests[1].request_type, VU_REQUEST_READ_FIELD_SNAPSHOT);
+        assert_eq!(requests[1].session_id, session_id);
+        assert_ne!(requests[1].operation_id, operation_id);
+
+        // SAFETY: the caller owns this update and is finished reading it.
+        unsafe { vu_owned_session_update_free(result.update) };
+        assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
     }
 
     mod vu_session_reply_to_input_delivery {

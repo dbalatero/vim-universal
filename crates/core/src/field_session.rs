@@ -1417,6 +1417,7 @@ mod tests {
     mod session_flow {
         use super::super::test_support::{
             FakeField, finish_word_motion, pending_delivery, press_char,
+            queue_motion_behind_deletion,
         };
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
@@ -2912,26 +2913,6 @@ mod tests {
                 );
                 assert_eq!(*expected_caret, Utf16Offset(start));
             }
-        }
-
-        fn queue_motion_behind_deletion(
-            session: &mut FieldSession,
-            field: &mut FakeField,
-        ) -> PlatformRequest {
-            press_char(session, 1, 'd');
-            let motion = press_char(session, 2, 'w');
-            let snapshot = motion.update.requests.into_iter().next().unwrap();
-            let pending = field.fulfill(session, snapshot);
-            let [deletion @ PlatformRequest::DeleteRange { .. }]: [_; 1] =
-                pending.requests.try_into().unwrap()
-            else {
-                panic!("expected dw to request a deletion");
-            };
-
-            let later = field.type_char(session, 3, 'w');
-            assert_eq!(later.decision, KeyHandlingDecision::Defer);
-            assert!(later.update.requests.is_empty());
-            deletion
         }
 
         #[test]
