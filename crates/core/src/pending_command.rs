@@ -8,6 +8,7 @@ enum PendingCommandState {
 pub(crate) struct PendingCommand {
     count: Option<u32>,
     state: PendingCommandState,
+    pending_operator: Option<VimOperator>,
 }
 
 const MAX_COUNT: u32 = 999_999_999;
@@ -17,6 +18,7 @@ impl PendingCommand {
         Self {
             count: None,
             state: PendingCommandState::ReadingCommand,
+            pending_operator: None,
         }
     }
 
@@ -36,7 +38,12 @@ impl PendingCommand {
             }
         };
 
-        format!("{count}{suffix}")
+        let operator = match &self.pending_operator {
+            Some(VimOperator::Delete) => "d",
+            None => "",
+        };
+
+        format!("{count}{operator}{suffix}")
     }
 
     pub fn handle_key(&mut self, key: Key) -> VimParseResult {
@@ -54,43 +61,32 @@ impl PendingCommand {
                     return VimParseResult::Pending;
                 }
 
-                let direction = match key {
+                let count = self.count.unwrap_or(1);
+                match key {
                     Key::Character('b') => {
-                        let motion = VimMotion::WordBackward {
-                            count: self.count.unwrap_or(1),
-                        };
-
-                        *self = Self::new();
-                        return VimParseResult::Complete(VimCommand::Move(
-                            motion,
-                        ));
+                        self.complete_motion(VimMotion::WordBackward { count })
                     }
-                    Key::Character('f') => FindDirection::Forward,
-                    Key::Character('F') => FindDirection::Backward,
+                    Key::Character('d') => {
+                        self.begin_operator(VimOperator::Delete)
+                    }
+                    Key::Character('f') => {
+                        self.await_find_target(FindDirection::Forward)
+                    }
+                    Key::Character('F') => {
+                        self.await_find_target(FindDirection::Backward)
+                    }
                     Key::Character('i') => {
                         *self = Self::new();
-                        return VimParseResult::Complete(
-                            VimCommand::EnterInsertMode,
-                        );
+                        VimParseResult::Complete(VimCommand::EnterInsertMode)
                     }
                     Key::Character('w') => {
-                        let motion = VimMotion::WordForward {
-                            count: self.count.unwrap_or(1),
-                        };
-
-                        *self = Self::new();
-                        return VimParseResult::Complete(VimCommand::Move(
-                            motion,
-                        ));
+                        self.complete_motion(VimMotion::WordForward { count })
                     }
                     _ => {
                         *self = Self::new();
-                        return VimParseResult::Unsupported;
+                        VimParseResult::Unsupported
                     }
-                };
-
-                self.state = PendingCommandState::AwaitFindTarget { direction };
-                VimParseResult::Pending
+                }
             }
             PendingCommandState::AwaitFindTarget { direction } => {
                 let target = match key {
@@ -105,16 +101,37 @@ impl PendingCommand {
                     }
                 };
 
-                let motion = VimMotion::FindCharacter {
+                self.complete_motion(VimMotion::FindCharacter {
                     count: self.count.unwrap_or(1),
                     direction: *direction,
                     target,
-                };
-
-                *self = Self::new();
-                VimParseResult::Complete(VimCommand::Move(motion))
+                })
             }
         }
+    }
+
+    fn await_find_target(
+        &mut self,
+        direction: FindDirection,
+    ) -> VimParseResult {
+        self.state = PendingCommandState::AwaitFindTarget { direction };
+        VimParseResult::Pending
+    }
+
+    fn begin_operator(&mut self, operator: VimOperator) -> VimParseResult {
+        self.pending_operator = Some(operator);
+        VimParseResult::Pending
+    }
+
+    fn complete_motion(&mut self, motion: VimMotion) -> VimParseResult {
+        let command = match self.pending_operator.take() {
+            Some(operator) => VimCommand::Operate { operator, motion },
+            None => VimCommand::Move(motion),
+        };
+
+        *self = Self::new();
+
+        VimParseResult::Complete(command)
     }
 
     fn try_extend_count(&mut self, key: Key) -> bool {
@@ -137,6 +154,10 @@ impl PendingCommand {
 
         false
     }
+}
+
+pub(crate) enum VimOperator {
+    Delete,
 }
 
 /// A motion that can move the caret or supply a range to an operator.
@@ -163,6 +184,11 @@ pub(crate) enum VimCommand {
 
     /// Move the caret using a motion without an operator.
     Move(VimMotion),
+
+    Operate {
+        operator: VimOperator,
+        motion: VimMotion,
+    },
 }
 
 pub(crate) enum VimParseResult {
@@ -185,6 +211,24 @@ mod tests {
 
     mod handle_key {
         use super::*;
+
+        #[test]
+        fn dw_completes_delete_with_word_forward_motion() {
+            let mut pending = PendingCommand::new();
+            let prefix = pending.handle_key(Key::Character('d'));
+
+            assert!(matches!(prefix, VimParseResult::Pending));
+            assert_eq!(pending.display_text(), "d");
+
+            let result = pending.handle_key(Key::Character('w'));
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Delete,
+                    motion: VimMotion::WordForward { count: 1 },
+                })
+            ));
+        }
 
         #[test]
         fn plain_b_uses_count_one_after_a_counted_b() {

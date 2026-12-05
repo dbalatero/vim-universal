@@ -1,20 +1,22 @@
 use std::collections::VecDeque;
 
+use icu_segmenter::GraphemeClusterSegmenter;
+
 use crate::field_session_protocol::{
-    CaretChangeOutcome, CaretChangeReply, FieldInputFacts, FieldSessionFailure,
-    FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
-    FieldSnapshotReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
-    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
-    PlatformRequest, UiState,
+    CaretChangeOutcome, CaretChangeReply, DeletionReply, FieldInputFacts,
+    FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
+    FieldSnapshotFailure, FieldSnapshotReply, InputDeliveryOutcome,
+    InputDeliveryReply, InputId, KeyHandlingDecision, KeyInput, KeyResponse,
+    Mode, OperationId, PlatformRequest, UiState,
 };
 use crate::key::Key;
 use crate::motion::{
-    Utf16Offset, find_char_position, word_backward_position,
-    word_forward_position,
+    MotionEndpoint, MotionRange, Utf16Offset, find_char_position,
+    word_backward_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    PendingCommand, VimCommand, VimMotion, VimParseResult,
+    PendingCommand, VimCommand, VimMotion, VimOperator, VimParseResult,
 };
 
 struct QueuedInput {
@@ -60,6 +62,11 @@ enum FieldExecutionState {
     AwaitingFieldDelivery {
         operation_id: OperationId,
     },
+    AwaitingDeletion {
+        operation_id: OperationId,
+        expected_text: Vec<u16>,
+        expected_caret: Utf16Offset,
+    },
 }
 
 const MAX_QUEUED_INPUTS: usize = 64;
@@ -70,6 +77,7 @@ impl FieldExecutionState {
             Self::Idle => None,
             Self::AwaitingFieldSnapshot { operation_id, .. }
             | Self::AwaitingCaretChange { operation_id, .. }
+            | Self::AwaitingDeletion { operation_id, .. }
             | Self::AwaitingFieldDelivery { operation_id, .. } => {
                 Some(*operation_id)
             }
@@ -395,53 +403,44 @@ impl FieldSession {
                     };
                 }
 
-                let VimCommand::Move(motion) = &command else {
-                    unreachable!("only movements request a field snapshot");
+                let motion = match &command {
+                    VimCommand::Move(motion)
+                    | VimCommand::Operate { motion, .. } => motion,
+                    VimCommand::EnterInsertMode => {
+                        unreachable!(
+                            "entering Insert mode does not request a snapshot"
+                        );
+                    }
                 };
 
                 let text = snapshot.text();
                 let origin = Utf16Offset(snapshot.selection().start());
+                let range = resolve_motion_range(motion, text, origin);
 
-                let destination = match motion {
-                    VimMotion::WordBackward { count } => {
-                        word_backward_position(text, origin, *count as usize)
-                            .map(Some)
-                            .map_err(|_| {
-                                FieldSessionFailure::InvalidPlanningContext
-                            })
-                    }
-                    VimMotion::FindCharacter {
-                        count,
-                        direction,
-                        target,
-                    } => find_char_position(
-                        text,
-                        origin,
-                        *target,
-                        *direction,
-                        *count as usize,
-                    )
-                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
-                    VimMotion::WordForward { count } => {
-                        word_forward_position(text, origin, *count as usize)
-                            .map(Some)
-                            .map_err(|_| {
-                                FieldSessionFailure::InvalidPlanningContext
-                            })
-                    }
-                };
-
-                let requests = match destination {
+                let requests = match range {
                     Ok(_) if self.input_suspended_after_overflow => {
                         self.input_suspended_after_overflow = false;
                         Vec::new()
                     }
-                    Ok(Some(position)) => {
-                        vec![self.request_caret_change(
-                            FieldOperationPurpose::ExecuteCommand(command),
-                            position,
-                            snapshot.text(),
-                        )]
+                    Ok(Some(range)) => {
+                        let request = match &command {
+                            VimCommand::Move(_) => self.request_caret_change(
+                                FieldOperationPurpose::ExecuteCommand(command),
+                                range.destination,
+                                snapshot.text(),
+                            ),
+                            VimCommand::Operate {
+                                operator: VimOperator::Delete,
+                                ..
+                            } => self.request_delete_range(text, range),
+                            VimCommand::EnterInsertMode => {
+                                unreachable!(
+                                    "entering Insert mode does not request a snapshot"
+                                );
+                            }
+                        };
+
+                        vec![request]
                     }
                     Ok(None) => return self.drain_queued_normal_keys(),
                     Err(_) => {
@@ -582,6 +581,47 @@ impl FieldSession {
             ui_state: self.ui_state(),
             requests,
             failure,
+        }
+    }
+
+    pub fn handle_deletion_reply(
+        &mut self,
+        reply: DeletionReply<'_>,
+    ) -> FieldSessionUpdate {
+        let FieldExecutionState::AwaitingDeletion {
+            operation_id,
+            expected_text,
+            expected_caret,
+        } = &self.execution
+        else {
+            return self.empty_update();
+        };
+        if reply.session_id != self.id || reply.operation_id != *operation_id {
+            return self.empty_update();
+        }
+
+        let failure = match reply.readback {
+            Ok(snapshot)
+                if snapshot.text() == expected_text.as_slice()
+                    && snapshot.selection().start() == expected_caret.0
+                    && snapshot.selection().length() == 0 =>
+            {
+                self.execution = FieldExecutionState::Idle;
+                self.input_suspended_after_overflow = false;
+                return self.drain_queued_normal_keys();
+            }
+            Ok(_) => FieldSessionFailure::DeletionReadbackMismatch,
+            Err(FieldSnapshotFailure::AcquisitionFailed) => {
+                FieldSessionFailure::SnapshotAcquisitionFailed
+            }
+            Err(FieldSnapshotFailure::TargetUnavailable) => {
+                FieldSessionFailure::FieldTargetUnavailable
+            }
+        };
+
+        FieldSessionUpdate {
+            failure: Some(failure),
+            ..self.retire()
         }
     }
 
@@ -742,7 +782,9 @@ impl FieldSession {
 
         let platform_requests = match parsed {
             VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
-            VimParseResult::Complete(command @ VimCommand::Move(_)) => {
+            VimParseResult::Complete(
+                command @ (VimCommand::Move(_) | VimCommand::Operate { .. }),
+            ) => {
                 vec![self.request_field_snapshot(
                     FieldOperationPurpose::ExecuteCommand(command),
                 )]
@@ -773,6 +815,49 @@ impl FieldSession {
         id
     }
 
+    fn request_delete_range(
+        &mut self,
+        text: &[u16],
+        range: MotionRange,
+    ) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
+        // origin and destination can be either something like (0, 4) or (4, 0)
+        // depending on direction, so we have to figure out which is the lower
+        // or upper value
+        let lower = range.origin.0.min(range.destination.0);
+        let upper = range.origin.0.max(range.destination.0);
+
+        let end = match range.endpoint {
+            MotionEndpoint::Exclusive => upper,
+            MotionEndpoint::Inclusive => {
+                let tail = &text[upper as usize..];
+                let width = GraphemeClusterSegmenter::new()
+                    .segment_utf16(tail)
+                    .nth(1) // grab the next boundary after `upper` position
+                    .unwrap_or(0); // 0 if we're at EOF
+
+                upper + width as u64
+            }
+        };
+
+        let expected_text =
+            [&text[..lower as usize], &text[end as usize..]].concat();
+
+        self.execution = FieldExecutionState::AwaitingDeletion {
+            operation_id,
+            expected_text,
+            expected_caret: Utf16Offset(lower),
+        };
+
+        PlatformRequest::DeleteRange {
+            session_id: self.id,
+            operation_id,
+            start: Utf16Offset(lower),
+            length: end - lower,
+        }
+    }
+
     fn request_caret_change(
         &mut self,
         purpose: FieldOperationPurpose,
@@ -792,6 +877,37 @@ impl FieldSession {
             session_id: self.id,
             operation_id,
             position,
+        }
+    }
+}
+
+fn resolve_motion_range(
+    motion: &VimMotion,
+    text: &[u16],
+    origin: Utf16Offset,
+) -> Result<Option<MotionRange>, FieldSessionFailure> {
+    match motion {
+        VimMotion::WordBackward { count } => {
+            word_backward_position(text, origin, *count as usize)
+                .map(Some)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
+        VimMotion::FindCharacter {
+            count,
+            direction,
+            target,
+        } => find_char_position(
+            text,
+            origin,
+            *target,
+            *direction,
+            *count as usize,
+        )
+        .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+        VimMotion::WordForward { count } => {
+            word_forward_position(text, origin, *count as usize)
+                .map(Some)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
     }
 }
@@ -2718,6 +2834,212 @@ mod tests {
                 "Escape should cancel 2 before w runs"
             );
             assert!(finished.requests.is_empty());
+        }
+
+        #[test]
+        fn delete_word_requests_a_snapshot_only_after_the_motion() {
+            let mut session = normal_session();
+
+            let prefix = press_char(&mut session, 1, 'd');
+
+            assert_eq!(prefix.decision, KeyHandlingDecision::Consume);
+            assert_eq!(prefix.update.ui_state.pending_input, "d");
+            assert!(prefix.update.requests.is_empty());
+
+            let motion = press_char(&mut session, 2, 'w');
+
+            assert_eq!(motion.decision, KeyHandlingDecision::Consume);
+            assert_eq!(motion.update.ui_state.mode, Mode::Normal);
+            assert!(motion.update.ui_state.pending_input.is_empty());
+            assert!(matches!(
+                motion.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: FieldSessionId(1),
+                    ..
+                }]
+            ));
+        }
+
+        #[test]
+        fn word_deletes_request_the_expected_utf16_range() {
+            for (motion_key, initial, start, expected_length, remaining) in [
+                ('w', "|one two", 0, 4, "two"),
+                ('b', "one |two", 0, 4, "two"),
+                ('w', "|one", 0, 3, ""),
+                ('w', "|😀😀", 0, 4, ""),
+                ('w', "😀 |two three", 3, 4, "😀 three"),
+            ] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(initial);
+
+                press_char(&mut session, 1, 'd');
+                let motion = press_char(&mut session, 2, motion_key);
+                let snapshot = motion
+                    .update
+                    .requests
+                    .into_iter()
+                    .next()
+                    .expect("word deletion should request a snapshot");
+                let update = field.fulfill(&mut session, snapshot);
+
+                assert!(
+                    matches!(
+                        update.requests.as_slice(),
+                        [PlatformRequest::DeleteRange {
+                            session_id: FieldSessionId(1),
+                            start: Utf16Offset(offset),
+                            length,
+                            ..
+                        }] if *offset == start && *length == expected_length
+                    ),
+                    "d{motion_key} on {initial:?}: unexpected delete request {:?}",
+                    update.requests
+                );
+
+                let FieldExecutionState::AwaitingDeletion {
+                    expected_text,
+                    expected_caret,
+                    ..
+                } = &session.execution
+                else {
+                    panic!(
+                        "expected a pending deletion for d{motion_key} on {initial:?}"
+                    );
+                };
+                assert_eq!(
+                    expected_text,
+                    &remaining.encode_utf16().collect::<Vec<_>>()
+                );
+                assert_eq!(*expected_caret, Utf16Offset(start));
+            }
+        }
+
+        fn queue_motion_behind_deletion(
+            session: &mut FieldSession,
+            field: &mut FakeField,
+        ) -> PlatformRequest {
+            press_char(session, 1, 'd');
+            let motion = press_char(session, 2, 'w');
+            let snapshot = motion.update.requests.into_iter().next().unwrap();
+            let pending = field.fulfill(session, snapshot);
+            let [deletion @ PlatformRequest::DeleteRange { .. }]: [_; 1] =
+                pending.requests.try_into().unwrap()
+            else {
+                panic!("expected dw to request a deletion");
+            };
+
+            let later = field.type_char(session, 3, 'w');
+            assert_eq!(later.decision, KeyHandlingDecision::Defer);
+            assert!(later.update.requests.is_empty());
+            deletion
+        }
+
+        #[test]
+        fn later_motion_waits_for_verified_deletion() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two three");
+            let deletion =
+                queue_motion_behind_deletion(&mut session, &mut field);
+            let PlatformRequest::DeleteRange {
+                session_id,
+                operation_id,
+                ..
+            } = deletion
+            else {
+                unreachable!()
+            };
+
+            for (target, operation) in [
+                (FieldSessionId(session_id.0 + 1), operation_id),
+                (session_id, OperationId(operation_id.0 + 1)),
+            ] {
+                let ignored = session.handle_deletion_reply(DeletionReply {
+                    session_id: target,
+                    operation_id: operation,
+                    readback: Ok(field.snapshot()),
+                });
+                assert_unchanged_update(&ignored);
+            }
+
+            let resumed = field.fulfill(&mut session, deletion);
+            assert_eq!(field.marked_text(), "|two three");
+            assert_eq!(resumed.failure, None);
+            let [
+                discard,
+                snapshot @ PlatformRequest::ReadFieldSnapshot { .. },
+            ]: [_; 2] = resumed.requests.try_into().unwrap()
+            else {
+                panic!("expected a discard and a fresh snapshot for queued w");
+            };
+
+            let duplicate = session.handle_deletion_reply(DeletionReply {
+                session_id,
+                operation_id,
+                readback: Ok(field.snapshot()),
+            });
+            assert_unchanged_update(&duplicate);
+
+            field.execute(&mut session, discard);
+            assert!(field.retained.is_empty());
+            finish_word_motion(&mut session, &mut field, snapshot);
+            assert_eq!(field.marked_text(), "two |three");
+        }
+
+        #[test]
+        fn unverified_deletion_retires_and_discards_queued_motion() {
+            for (observed, failure) in [
+                (
+                    Ok("|one two three"),
+                    FieldSessionFailure::DeletionReadbackMismatch,
+                ),
+                (
+                    Ok("t|wo three"),
+                    FieldSessionFailure::DeletionReadbackMismatch,
+                ),
+                (
+                    Ok("|t|wo three"),
+                    FieldSessionFailure::DeletionReadbackMismatch,
+                ),
+                (
+                    Err(FieldSnapshotFailure::AcquisitionFailed),
+                    FieldSessionFailure::SnapshotAcquisitionFailed,
+                ),
+                (
+                    Err(FieldSnapshotFailure::TargetUnavailable),
+                    FieldSessionFailure::FieldTargetUnavailable,
+                ),
+            ] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("|one two three");
+                let PlatformRequest::DeleteRange {
+                    session_id,
+                    operation_id,
+                    ..
+                } = queue_motion_behind_deletion(&mut session, &mut field)
+                else {
+                    unreachable!()
+                };
+                let observed_field;
+                let readback = match observed {
+                    Ok(marked) => {
+                        observed_field = FakeField::from_marked_text(marked);
+                        Ok(observed_field.snapshot())
+                    }
+                    Err(error) => Err(error),
+                };
+
+                let update = session.handle_deletion_reply(DeletionReply {
+                    session_id,
+                    operation_id,
+                    readback,
+                });
+
+                assert_eq!(update.failure, Some(failure));
+                assert!(session.is_retired());
+                assert!(matches!(update.requests.as_slice(),
+                    [PlatformRequest::DiscardInputs { input_ids, .. }] if input_ids == &[InputId(3)]
+                ));
+            }
         }
 
         #[test]
