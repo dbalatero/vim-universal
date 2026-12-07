@@ -143,6 +143,13 @@ pub struct FieldSnapshotReply<'text> {
     pub result: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
 }
 
+/// Readback after the adapter has finished its deletion attempt.
+pub struct DeletionReply<'text> {
+    pub session_id: FieldSessionId,
+    pub operation_id: OperationId,
+    pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
+}
+
 pub struct CaretChangeReply<'text> {
     pub session_id: FieldSessionId,
     pub operation_id: OperationId,
@@ -202,6 +209,9 @@ pub enum FieldSessionFailure {
     /// The attempt finished, but observed text or selection differed
     /// from the expected result, such as after an external edit.
     CaretReadbackMismatch,
+
+    /// The observed text or selection differs from the planned deletion.
+    DeletionReadbackMismatch,
 
     /// The attempt finished, but the adapter could not obtain usable
     /// readback, so Rust cannot verify the resulting text and caret.

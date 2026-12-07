@@ -62,11 +62,24 @@ impl WordClass {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MotionEndpoint {
+    Inclusive,
+    Exclusive,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MotionRange {
+    pub(crate) origin: Utf16Offset,
+    pub(crate) destination: Utf16Offset,
+    pub(crate) endpoint: MotionEndpoint,
+}
+
 pub(crate) fn word_backward_position(
     text: &[u16],
     origin: Utf16Offset,
     count: usize,
-) -> Result<Utf16Offset, WordMotionError> {
+) -> Result<MotionRange, WordMotionError> {
     if count == 0 {
         return Err(WordMotionError::InvalidCount);
     }
@@ -76,10 +89,10 @@ pub(crate) fn word_backward_position(
         decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
     }
 
-    let origin = usize::try_from(origin.0)
+    let origin_index = usize::try_from(origin.0)
         .map_err(|_| WordMotionError::InvalidOrigin)?;
 
-    if origin > text.len() {
+    if origin_index > text.len() {
         return Err(WordMotionError::InvalidOrigin);
     }
 
@@ -90,11 +103,11 @@ pub(crate) fn word_backward_position(
     let mut previous_class = None;
 
     for position in positions {
-        if position == origin {
+        if position == origin_index {
             break;
         }
 
-        if position > origin {
+        if position > origin_index {
             return Err(WordMotionError::InvalidOrigin);
         }
 
@@ -122,14 +135,18 @@ pub(crate) fn word_backward_position(
     let index = boundaries.len().saturating_sub(count);
     let target = boundaries.get(index).copied().unwrap_or(0);
 
-    Ok(Utf16Offset(target as u64))
+    Ok(MotionRange {
+        origin,
+        destination: Utf16Offset(target as u64),
+        endpoint: MotionEndpoint::Exclusive,
+    })
 }
 
 pub(crate) fn word_forward_position(
     text: &[u16],
     origin: Utf16Offset,
     count: usize,
-) -> Result<Utf16Offset, WordMotionError> {
+) -> Result<MotionRange, WordMotionError> {
     if count == 0 {
         return Err(WordMotionError::InvalidCount);
     }
@@ -140,7 +157,7 @@ pub(crate) fn word_forward_position(
     }
 
     // Ensure the origin is on a grapheme boundary
-    let origin = usize::try_from(origin.0)
+    let origin_index = usize::try_from(origin.0)
         .map_err(|_| WordMotionError::InvalidOrigin)?;
 
     let segmenter = GraphemeClusterSegmenter::new();
@@ -149,16 +166,16 @@ pub(crate) fn word_forward_position(
     // prior to it
     let mut positions = segmenter
         .segment_utf16(text)
-        .skip_while(|&position| position < origin)
+        .skip_while(|&position| position < origin_index)
         .peekable();
 
-    if positions.peek() != Some(&origin) {
+    if positions.peek() != Some(&origin_index) {
         return Err(WordMotionError::InvalidOrigin);
     }
 
     let mut remaining = count; // how many matches we have left to find
     let mut previous_class = None;
-    let mut last_seen_position = origin as u64;
+    let mut last_seen_position = origin_index as u64;
 
     for position in positions {
         let mut chars = char::decode_utf16(text[position..].iter().copied());
@@ -177,7 +194,11 @@ pub(crate) fn word_forward_position(
             if starts_word {
                 remaining -= 1;
                 if remaining == 0 {
-                    return Ok(Utf16Offset(position as u64));
+                    return Ok(MotionRange {
+                        origin,
+                        destination: Utf16Offset(position as u64),
+                        endpoint: MotionEndpoint::Exclusive,
+                    });
                 }
             }
         }
@@ -188,10 +209,18 @@ pub(crate) fn word_forward_position(
 
     // If we ended on a line break, we need to advance the cursor by 1
     if let Some(WordClass::LineBreak) = previous_class {
-        return Ok(Utf16Offset(text.len() as u64));
+        return Ok(MotionRange {
+            origin,
+            destination: Utf16Offset(text.len() as u64),
+            endpoint: MotionEndpoint::Exclusive,
+        });
     }
 
-    Ok(Utf16Offset(last_seen_position))
+    Ok(MotionRange {
+        origin,
+        destination: Utf16Offset(last_seen_position),
+        endpoint: MotionEndpoint::Inclusive,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +265,7 @@ pub(crate) fn find_char_position(
     target: char,
     direction: FindDirection,
     occurrence: usize,
-) -> Result<Option<Utf16Offset>, FindCharPositionError> {
+) -> Result<Option<MotionRange>, FindCharPositionError> {
     if occurrence == 0 {
         return Err(FindCharPositionError::InvalidOccurrence);
     }
@@ -251,20 +280,20 @@ pub(crate) fn find_char_position(
     }
 
     // Ensure the origin is on a grapheme boundary
-    let origin = usize::try_from(origin.0)
+    let origin_index = usize::try_from(origin.0)
         .map_err(|_| FindCharPositionError::InvalidOrigin)?;
 
     let segmenter = GraphemeClusterSegmenter::new();
 
     if !segmenter
         .segment_utf16(text)
-        .any(|boundary| boundary == origin)
+        .any(|boundary| boundary == origin_index)
     {
         return Err(FindCharPositionError::InvalidOrigin);
     }
 
     // Figure out the range of text for the current line
-    let line_range = logical_line_range(text, origin);
+    let line_range = logical_line_range(text, origin_index);
     let line_start = line_range.start;
     let line = &text[line_range];
 
@@ -279,8 +308,8 @@ pub(crate) fn find_char_position(
         // Found a single match
         let position = line_start + boundary;
         let in_direction = match direction {
-            FindDirection::Forward => position > origin,
-            FindDirection::Backward => position < origin,
+            FindDirection::Forward => position > origin_index,
+            FindDirection::Backward => position < origin_index,
         };
 
         if in_direction {
@@ -297,7 +326,14 @@ pub(crate) fn find_char_position(
         FindDirection::Backward => matches.len() - occurrence,
     };
 
-    Ok(Some(Utf16Offset(matches[index] as u64)))
+    Ok(Some(MotionRange {
+        origin,
+        destination: Utf16Offset(matches[index] as u64),
+        endpoint: match direction {
+            FindDirection::Forward => MotionEndpoint::Inclusive,
+            FindDirection::Backward => MotionEndpoint::Exclusive,
+        },
+    }))
 }
 
 /// Returns the logical line containing an already-validated origin.
@@ -326,6 +362,20 @@ pub(crate) fn logical_line_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use MotionEndpoint::{Exclusive, Inclusive};
+
+    fn motion_range(
+        origin: u64,
+        destination: u64,
+        endpoint: MotionEndpoint,
+    ) -> MotionRange {
+        MotionRange {
+            origin: Utf16Offset(origin),
+            destination: Utf16Offset(destination),
+            endpoint,
+        }
+    }
 
     mod find_char_position {
         use super::*;
@@ -357,7 +407,7 @@ mod tests {
                 3,
             );
 
-            assert_eq!(result, Ok(Some(Utf16Offset(0))));
+            assert_eq!(result, Ok(Some(motion_range(6, 0, Exclusive))));
         }
 
         #[test]
@@ -372,7 +422,7 @@ mod tests {
                 2,
             );
 
-            assert_eq!(result, Ok(Some(Utf16Offset(4))));
+            assert_eq!(result, Ok(Some(motion_range(0, 4, Inclusive))));
         }
 
         #[test]
@@ -402,7 +452,7 @@ mod tests {
                 1,
             );
 
-            assert_eq!(result, Ok(Some(Utf16Offset(3))));
+            assert_eq!(result, Ok(Some(motion_range(0, 3, Inclusive))));
         }
 
         #[test]
@@ -418,7 +468,7 @@ mod tests {
                 1,
             );
 
-            assert_eq!(result, Ok(Some(Utf16Offset(2))));
+            assert_eq!(result, Ok(Some(motion_range(0, 2, Inclusive))));
         }
 
         #[test]
@@ -480,7 +530,7 @@ mod tests {
                     FindDirection::Backward,
                     2
                 ),
-                Ok(Some(Utf16Offset(0)))
+                Ok(Some(motion_range(4, 0, Exclusive)))
             );
         }
 
@@ -527,9 +577,10 @@ mod tests {
         #[test]
         fn returns_document_offsets_on_later_lines() {
             let text: Vec<u16> = "😀\r\ne x e".encode_utf16().collect();
-            for (direction, expected) in
-                [(FindDirection::Forward, 8), (FindDirection::Backward, 4)]
-            {
+            for (direction, expected, endpoint) in [
+                (FindDirection::Forward, 8, Inclusive),
+                (FindDirection::Backward, 4, Exclusive),
+            ] {
                 assert_eq!(
                     find_char_position(
                         &text,
@@ -538,7 +589,7 @@ mod tests {
                         direction,
                         1
                     ),
-                    Ok(Some(Utf16Offset(expected)))
+                    Ok(Some(motion_range(6, expected, endpoint)))
                 );
             }
         }
@@ -578,7 +629,7 @@ mod tests {
                     FindDirection::Backward,
                     1
                 ),
-                Ok(Some(Utf16Offset(0)))
+                Ok(Some(motion_range(3, 0, Exclusive)))
             );
             assert_eq!(
                 find_char_position(
@@ -604,7 +655,7 @@ mod tests {
                     FindDirection::Backward,
                     1
                 ),
-                Ok(Some(Utf16Offset(2)))
+                Ok(Some(motion_range(5, 2, Exclusive)))
             );
         }
 
@@ -613,9 +664,10 @@ mod tests {
             // U+0600 has the Unicode Prepend property: it joins the following e.
             // That e is ASCII, but is not a valid grapheme start.
             let text: Vec<u16> = "x \u{0600}e e x".encode_utf16().collect();
-            for (origin, direction) in
-                [(0, FindDirection::Forward), (7, FindDirection::Backward)]
-            {
+            for (origin, direction, endpoint) in [
+                (0, FindDirection::Forward, Inclusive),
+                (7, FindDirection::Backward, Exclusive),
+            ] {
                 assert_eq!(
                     find_char_position(
                         &text,
@@ -624,7 +676,7 @@ mod tests {
                         direction,
                         1
                     ),
-                    Ok(Some(Utf16Offset(5)))
+                    Ok(Some(motion_range(origin, 5, endpoint)))
                 );
                 assert_eq!(
                     find_char_position(
@@ -744,7 +796,7 @@ mod tests {
                         FindDirection::Forward,
                         1
                     ),
-                    Ok(Some(Utf16Offset(expected)))
+                    Ok(Some(motion_range(0, expected, Inclusive)))
                 );
             }
         }
@@ -788,8 +840,8 @@ mod tests {
             let first = word_forward_position(&text, Utf16Offset(0), 1);
             let second = word_forward_position(&text, Utf16Offset(0), 2);
 
-            assert_eq!(first, Ok(Utf16Offset(1)));
-            assert_eq!(second, Ok(Utf16Offset(5)));
+            assert_eq!(first, Ok(motion_range(0, 1, Exclusive)));
+            assert_eq!(second, Ok(motion_range(0, 5, Exclusive)));
         }
 
         #[test]
@@ -798,7 +850,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 2);
 
-            assert_eq!(result, Ok(Utf16Offset(2)));
+            assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
 
         #[test]
@@ -807,7 +859,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(1)));
+            assert_eq!(result, Ok(motion_range(0, 1, Exclusive)));
         }
 
         #[test]
@@ -817,8 +869,8 @@ mod tests {
             let first = word_forward_position(&text, Utf16Offset(0), 1);
             let second = word_forward_position(&text, Utf16Offset(0), 2);
 
-            assert_eq!(first, Ok(Utf16Offset(1)));
-            assert_eq!(second, Ok(Utf16Offset(3)));
+            assert_eq!(first, Ok(motion_range(0, 1, Exclusive)));
+            assert_eq!(second, Ok(motion_range(0, 3, Exclusive)));
         }
 
         #[test]
@@ -827,7 +879,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(4)));
+            assert_eq!(result, Ok(motion_range(0, 4, Exclusive)));
         }
 
         #[test]
@@ -836,7 +888,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(2)));
+            assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
 
         #[test]
@@ -845,7 +897,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(2)));
+            assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
 
         #[test]
@@ -854,7 +906,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 2);
 
-            assert_eq!(result, Ok(Utf16Offset(6)));
+            assert_eq!(result, Ok(motion_range(0, 6, Exclusive)));
         }
 
         #[test]
@@ -863,7 +915,16 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(2)));
+            assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
+        }
+
+        #[test]
+        fn forward_word_finding_a_final_word_start_is_exclusive() {
+            let text: Vec<u16> = "one x".encode_utf16().collect();
+
+            let result = word_forward_position(&text, Utf16Offset(1), 1);
+
+            assert_eq!(result, Ok(motion_range(1, 4, Exclusive)));
         }
 
         #[test]
@@ -872,7 +933,7 @@ mod tests {
 
             let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(6)));
+            assert_eq!(result, Ok(motion_range(0, 6, Exclusive)));
         }
 
         #[test]
@@ -887,8 +948,16 @@ mod tests {
                 let first = word_forward_position(&text, Utf16Offset(0), 1);
                 let second = word_forward_position(&text, Utf16Offset(0), 2);
 
-                assert_eq!(first, Ok(Utf16Offset(empty_line)), "w: {input:?}");
-                assert_eq!(second, Ok(Utf16Offset(next_word)), "2w: {input:?}");
+                assert_eq!(
+                    first,
+                    Ok(motion_range(0, empty_line, Exclusive)),
+                    "w: {input:?}"
+                );
+                assert_eq!(
+                    second,
+                    Ok(motion_range(0, next_word, Exclusive)),
+                    "2w: {input:?}"
+                );
             }
         }
 
@@ -901,7 +970,11 @@ mod tests {
 
                 let result = word_forward_position(&text, Utf16Offset(0), 1);
 
-                assert_eq!(result, Ok(Utf16Offset(empty_line)), "{input:?}");
+                assert_eq!(
+                    result,
+                    Ok(motion_range(0, empty_line, Exclusive)),
+                    "{input:?}"
+                );
             }
         }
     }
@@ -915,7 +988,7 @@ mod tests {
 
             let result = word_backward_position(&text, Utf16Offset(6), 1);
 
-            assert_eq!(result, Ok(Utf16Offset(4)));
+            assert_eq!(result, Ok(motion_range(6, 4, Exclusive)));
         }
 
         #[test]
@@ -925,8 +998,8 @@ mod tests {
             let inside = word_backward_position(&text, Utf16Offset(6), 1);
             let at_start = word_backward_position(&text, Utf16Offset(4), 1);
 
-            assert_eq!(inside, Ok(Utf16Offset(4)));
-            assert_eq!(at_start, Ok(Utf16Offset(0)));
+            assert_eq!(inside, Ok(motion_range(6, 4, Exclusive)));
+            assert_eq!(at_start, Ok(motion_range(4, 0, Exclusive)));
         }
 
         #[test]
@@ -937,7 +1010,11 @@ mod tests {
                 let result =
                     word_backward_position(&text, Utf16Offset(9), count);
 
-                assert_eq!(result, Ok(Utf16Offset(expected)), "{count}b");
+                assert_eq!(
+                    result,
+                    Ok(motion_range(9, expected, Exclusive)),
+                    "{count}b"
+                );
             }
         }
 
@@ -955,8 +1032,16 @@ mod tests {
                 let second =
                     word_backward_position(&text, Utf16Offset(origin), 2);
 
-                assert_eq!(first, Ok(Utf16Offset(empty_line)), "{input:?}");
-                assert_eq!(second, Ok(Utf16Offset(0)), "{input:?}");
+                assert_eq!(
+                    first,
+                    Ok(motion_range(origin, empty_line, Exclusive)),
+                    "{input:?}"
+                );
+                assert_eq!(
+                    second,
+                    Ok(motion_range(origin, 0, Exclusive)),
+                    "{input:?}"
+                );
             }
         }
 
@@ -972,7 +1057,7 @@ mod tests {
 
                 assert_eq!(
                     result,
-                    Ok(Utf16Offset(expected)),
+                    Ok(motion_range(origin, expected, Exclusive)),
                     "{input:?}, {origin}"
                 );
             }

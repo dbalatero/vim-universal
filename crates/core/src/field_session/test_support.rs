@@ -154,8 +154,23 @@ impl FakeField {
                     },
                 })
             }
-            PlatformRequest::DeleteRange { .. } => {
-                panic!("fake field cannot execute DeleteRange yet")
+            PlatformRequest::DeleteRange {
+                session_id,
+                operation_id,
+                start,
+                length,
+            } => {
+                assert_eq!(session_id, session.id);
+                let start = usize::try_from(start.0).unwrap();
+                let length = usize::try_from(length).unwrap();
+                self.text.drain(start..start + length);
+                self.selection = start..start;
+
+                session.handle_deletion_reply(DeletionReply {
+                    session_id,
+                    operation_id,
+                    readback: Ok(self.snapshot()),
+                })
             }
             PlatformRequest::DiscardInputs {
                 session_id,

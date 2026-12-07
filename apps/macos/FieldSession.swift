@@ -122,6 +122,7 @@ public enum FieldSessionFailure: Equatable {
     case fieldTargetUnavailable
     case invalidPlanningContext
     case caretReadbackMismatch
+    case deletionReadbackMismatch
     case caretReadbackUnavailable
     case unsupportedModifiedInput
     case sessionBusy
@@ -141,6 +142,8 @@ extension FieldSessionFailure {
             return .fieldTargetUnavailable
         case VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT:
             return .invalidPlanningContext
+        case VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH:
+            return .deletionReadbackMismatch
         case VU_SESSION_FAILURE_CARET_READBACK_MISMATCH:
             return .caretReadbackMismatch
         case VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE:
