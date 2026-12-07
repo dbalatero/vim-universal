@@ -211,6 +211,13 @@ typedef struct {
   VUFieldSnapshot readback;
 } VUCaretChangeReply;
 
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  uint32_t readback_outcome; // VU_SNAPSHOT_OUTCOME_*
+  VUFieldSnapshot readback;
+} VUDeletionReply;
+
 #define VU_INPUT_DELIVERY_OUTCOME_DELIVERED 0U
 #define VU_INPUT_DELIVERY_OUTCOME_REFUSED 1U
 // Terminal: the adapter confirmed delivery of a nonempty prefix and released
@@ -243,6 +250,21 @@ VUSessionUpdateResult vu_session_reply_to_snapshot(VUSessionHandle handle,
 VUSessionUpdateResult
 vu_session_reply_to_caret_change(VUSessionHandle handle,
                                  VUCaretChangeReply reply);
+
+/**
+ * Report the field's text and selection after a deletion attempt. Copy
+ * session_id and operation_id from the DELETE_RANGE request.
+ *
+ * If readback_outcome is AVAILABLE, keep the UTF-16 text readable and
+ * unchanged until this call returns. If the read failed or the field is
+ * gone, set readback_outcome to ACQUISITION_FAILED or TARGET_UNAVAILABLE,
+ * respectively, and zero-initialize readback.
+ *
+ * Unknown outcomes return VU_STATUS_INVALID_SNAPSHOT_REPLY. The caller
+ * must free result.update once with vu_owned_session_update_free, even on error.
+ */
+VUSessionUpdateResult vu_session_reply_to_deletion(VUSessionHandle handle,
+                                                   VUDeletionReply reply);
 
 VUSessionUpdateResult
 vu_session_reply_to_input_delivery(VUSessionHandle handle,
