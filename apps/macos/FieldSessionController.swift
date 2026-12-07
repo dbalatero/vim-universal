@@ -201,6 +201,8 @@ public final class FieldSessionController {
                             )
                         )
                     )
+                case .deleteRange:
+                    throw SessionError.unsupportedDeleteRange
                 case .discardInputs(_, let inputIds):
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)

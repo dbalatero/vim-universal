@@ -68,6 +68,7 @@ public enum SessionError: Error {
     case inputIdExhausted
     case invalidKeyDecision(UInt32)
     case invalidRequestType(UInt32)
+    case unsupportedDeleteRange
     case invalidSessionFailure(UInt32)
     case unexpectedRequestCount(Int)
 }
@@ -171,6 +172,9 @@ public struct FieldKeyResponse {
 public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
     case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
+    case deleteRange(
+        sessionId: UInt64, operationId: UInt64, utf16Start: UInt64, utf16Length: UInt64
+    )
     case discardInputs(sessionId: UInt64, inputIds: [UInt64])
     case deliverInputs(
         sessionId: UInt64,
@@ -199,6 +203,13 @@ extension PlatformRequest {
                 sessionId: raw.session_id,
                 operationId: raw.operation_id,
                 utf16Offset: raw.caret_position
+            )
+        case VU_REQUEST_DELETE_RANGE:
+            self = .deleteRange(
+                sessionId: raw.session_id,
+                operationId: raw.operation_id,
+                utf16Start: raw.range_start,
+                utf16Length: raw.range_length
             )
         case VU_REQUEST_DISCARD_INPUTS:
             let ids = UnsafeBufferPointer(
