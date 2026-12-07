@@ -11,8 +11,9 @@ use crate::field_session_protocol::{
 };
 use crate::key::Key;
 use crate::motion::{
-    MotionEndpoint, MotionRange, Utf16Offset, find_char_position,
-    word_backward_position, word_end_position, word_forward_position,
+    MotionEndpoint, MotionRange, Utf16Offset, WordEndSearch,
+    find_char_position, word_backward_position, word_end_position,
+    word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -66,6 +67,7 @@ enum FieldExecutionState {
         operation_id: OperationId,
         expected_text: Vec<u16>,
         expected_caret: Utf16Offset,
+        mode_after_deletion: Mode,
     },
 }
 
@@ -403,19 +405,9 @@ impl FieldSession {
                     };
                 }
 
-                let motion = match &command {
-                    VimCommand::Move(motion)
-                    | VimCommand::Operate { motion, .. } => motion,
-                    VimCommand::EnterInsertMode => {
-                        unreachable!(
-                            "entering Insert mode does not request a snapshot"
-                        );
-                    }
-                };
-
                 let text = snapshot.text();
                 let origin = Utf16Offset(snapshot.selection().start());
-                let range = resolve_motion_range(motion, text, origin);
+                let range = resolve_command_range(&command, text, origin);
 
                 let requests = match range {
                     Ok(_) if self.input_suspended_after_overflow => {
@@ -432,13 +424,19 @@ impl FieldSession {
                             VimCommand::Operate {
                                 operator: VimOperator::Change,
                                 ..
-                            } => {
-                                unimplemented!("TODO implement change")
-                            }
+                            } => self.request_delete_range(
+                                text,
+                                range,
+                                Mode::Insert, // change goes -> insert mode
+                            ),
                             VimCommand::Operate {
                                 operator: VimOperator::Delete,
                                 ..
-                            } => self.request_delete_range(text, range),
+                            } => self.request_delete_range(
+                                text,
+                                range,
+                                Mode::Normal,
+                            ),
                             VimCommand::EnterInsertMode => {
                                 unreachable!(
                                     "entering Insert mode does not request a snapshot"
@@ -598,6 +596,7 @@ impl FieldSession {
             operation_id,
             expected_text,
             expected_caret,
+            mode_after_deletion,
         } = &self.execution
         else {
             return self.empty_update();
@@ -612,6 +611,7 @@ impl FieldSession {
                     && snapshot.selection().start() == expected_caret.0
                     && snapshot.selection().length() == 0 =>
             {
+                self.mode = *mode_after_deletion;
                 self.execution = FieldExecutionState::Idle;
                 self.input_suspended_after_overflow = false;
                 return self.drain_queued_normal_keys();
@@ -825,6 +825,7 @@ impl FieldSession {
         &mut self,
         text: &[u16],
         range: MotionRange,
+        mode_after_deletion: Mode,
     ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
 
@@ -854,6 +855,7 @@ impl FieldSession {
             operation_id,
             expected_text,
             expected_caret: Utf16Offset(lower),
+            mode_after_deletion,
         };
 
         PlatformRequest::DeleteRange {
@@ -887,22 +889,57 @@ impl FieldSession {
     }
 }
 
-fn resolve_motion_range(
-    motion: &VimMotion,
+fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
+    let Ok(index) = usize::try_from(position.0) else {
+        return false;
+    };
+
+    match text.get(index).copied() {
+        None | Some(0x0000 | 0x0009 | 0x000A | 0x000D | 0x0020) => false,
+        Some(_) => true,
+    }
+}
+
+fn resolve_command_range(
+    command: &VimCommand,
     text: &[u16],
     origin: Utf16Offset,
 ) -> Result<Option<MotionRange>, FieldSessionFailure> {
+    let motion = match command {
+        VimCommand::Operate {
+            operator: VimOperator::Change,
+            motion: VimMotion::WordForward { count },
+        } if is_nonblank_at(text, origin) => {
+            // On a nonblank, `cw` counts word ends, including one under the cursor.
+            return word_end_position(
+                text,
+                origin,
+                WordEndSearch::AtOrAfterOrigin,
+                *count as usize,
+            )
+            .map(Some)
+            .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
+        }
+        VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
+        VimCommand::EnterInsertMode => {
+            unreachable!("entering Insert mode does not request a snapshot");
+        }
+    };
+
     match motion {
         VimMotion::WordBackward { count } => {
             word_backward_position(text, origin, *count as usize)
                 .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
-        VimMotion::WordEnd { count } => {
-            word_end_position(text, origin, *count as usize)
-                .map(Some)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
+        VimMotion::WordEnd { count } => word_end_position(
+            text,
+            origin,
+            WordEndSearch::AfterOrigin,
+            *count as usize,
+        )
+        .map(Some)
+        .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
         VimMotion::FindCharacter {
             count,
             direction,
@@ -2924,6 +2961,63 @@ mod tests {
                 );
                 assert_eq!(*expected_caret, Utf16Offset(start));
             }
+        }
+
+        #[test]
+        fn change_word_on_whitespace_preserves_the_next_word() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("one|  two");
+
+            field.type_char(&mut session, 1, 'c');
+            let motion = field.type_char(&mut session, 2, 'w');
+            let [snapshot]: [_; 1] = motion.update.requests.try_into().unwrap();
+            let planned = field.fulfill(&mut session, snapshot);
+            let [deletion]: [_; 1] = planned.requests.try_into().unwrap();
+
+            let finished = field.fulfill(&mut session, deletion);
+
+            assert_eq!(field.marked_text(), "one|two");
+            assert_eq!(finished.ui_state.mode, Mode::Insert);
+            assert_eq!(finished.failure, None);
+        }
+
+        #[test]
+        fn change_word_delivers_queued_typing_after_verified_deletion() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("on|e two");
+
+            field.type_char(&mut session, 1, 'c');
+            let motion = field.type_char(&mut session, 2, 'w');
+            let [snapshot]: [_; 1] = motion.update.requests.try_into().unwrap();
+            let planned = field.fulfill(&mut session, snapshot);
+            let [deletion @ PlatformRequest::DeleteRange {
+                start: Utf16Offset(2),
+                length: 1,
+                ..
+            }]: [_; 1] = planned.requests.try_into().unwrap()
+            else {
+                panic!("cw should delete only the e under the cursor");
+            };
+
+            let typing = field.type_char(&mut session, 3, 'X');
+            assert_eq!(typing.decision, KeyHandlingDecision::Defer);
+            assert_eq!(typing.update.ui_state.mode, Mode::Normal);
+            assert!(typing.update.requests.is_empty());
+
+            let resumed = field.fulfill(&mut session, deletion);
+            assert_eq!(field.marked_text(), "on| two");
+            assert_eq!(resumed.ui_state.mode, Mode::Insert);
+            let [delivery]: [_; 1] = resumed.requests.try_into().unwrap();
+            assert!(matches!(
+                &delivery,
+                PlatformRequest::DeliverInputs { input_ids, .. }
+                    if input_ids.as_slice() == [InputId(3)]
+            ));
+
+            let finished = field.fulfill(&mut session, delivery);
+            assert_eq!(field.marked_text(), "onX| two");
+            assert!(finished.requests.is_empty());
+            assert_eq!(finished.failure, None);
         }
 
         #[test]
