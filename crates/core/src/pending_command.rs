@@ -73,6 +73,9 @@ impl PendingCommand {
                     Key::Character('d') => {
                         self.begin_operator(VimOperator::Delete)
                     }
+                    Key::Character('e') => {
+                        self.complete_motion(VimMotion::WordEnd { count })
+                    }
                     Key::Character('f') => {
                         self.await_find_target(FindDirection::Forward)
                     }
@@ -171,6 +174,10 @@ pub(crate) enum VimMotion {
     WordBackward {
         count: u32,
     },
+    // e
+    WordEnd {
+        count: u32,
+    },
     // f
     FindCharacter {
         count: u32,
@@ -251,6 +258,24 @@ mod tests {
                     motion: VimMotion::WordForward { count: 1 },
                 })
             ));
+        }
+
+        #[test]
+        fn counted_e_completes_a_word_end_motion() {
+            let mut pending = PendingCommand::new();
+
+            let prefix = pending.handle_key(Key::Character('2'));
+            assert!(matches!(prefix, VimParseResult::Pending));
+
+            let result = pending.handle_key(Key::Character('e'));
+
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Move(
+                    VimMotion::WordEnd { count: 2 }
+                ))
+            ));
+            assert!(pending.display_text().is_empty());
         }
 
         #[test]

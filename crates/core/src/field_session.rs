@@ -12,7 +12,7 @@ use crate::field_session_protocol::{
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, Utf16Offset, find_char_position,
-    word_backward_position, word_forward_position,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -895,6 +895,11 @@ fn resolve_motion_range(
     match motion {
         VimMotion::WordBackward { count } => {
             word_backward_position(text, origin, *count as usize)
+                .map(Some)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
+        VimMotion::WordEnd { count } => {
+            word_end_position(text, origin, *count as usize)
                 .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
@@ -3034,6 +3039,7 @@ mod tests {
             for (key, initial, expected_offset, expected_text) in [
                 ('w', "|one two three four", 8, "one two |three four"),
                 ('b', "one two three |four", 4, "one |two three four"),
+                ('e', "|one two three four", 6, "one tw|o three four"),
             ] {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text(initial);
