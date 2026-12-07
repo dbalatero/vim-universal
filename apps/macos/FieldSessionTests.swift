@@ -14,7 +14,7 @@ private func supportedFieldFacts(
     )
 }
 
-private struct BridgeTestField {
+struct BridgeTestField {
     var text: String
     var caret = 0
 
