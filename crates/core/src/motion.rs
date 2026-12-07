@@ -60,6 +60,10 @@ impl WordClass {
             _ => Self::Punctuation,
         }
     }
+
+    fn is_word(self) -> bool {
+        !matches!(self, Self::Whitespace | Self::LineBreak)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,6 +143,78 @@ pub(crate) fn word_backward_position(
         origin,
         destination: Utf16Offset(target as u64),
         endpoint: MotionEndpoint::Exclusive,
+    })
+}
+
+pub(crate) fn word_end_position(
+    text: &[u16],
+    origin: Utf16Offset,
+    count: usize,
+) -> Result<MotionRange, WordMotionError> {
+    if count == 0 {
+        return Err(WordMotionError::InvalidCount);
+    }
+
+    // Validate UTF-16 without allocating a copy.
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    }
+
+    // Ensure the origin is on a grapheme boundary
+    let origin_index = usize::try_from(origin.0)
+        .map_err(|_| WordMotionError::InvalidOrigin)?;
+
+    let segmenter = GraphemeClusterSegmenter::new();
+
+    // start the segmenter from the passed in `origin` and ignore the chars
+    // prior to it
+    let mut positions = segmenter
+        .segment_utf16(text)
+        .skip_while(|&position| position < origin_index)
+        .peekable();
+
+    if positions.peek() != Some(&origin_index) {
+        return Err(WordMotionError::InvalidOrigin);
+    }
+
+    let mut remaining = count;
+    let mut previous: Option<(WordClass, usize)> = None;
+
+    for position in positions {
+        let mut chars = char::decode_utf16(text[position..].iter().copied());
+        let Some(decoded) = chars.next() else { break };
+        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+
+        let class = WordClass::of(ch);
+
+        if let Some((previous_class, previous_offset)) = previous {
+            let previous_grapheme_ended_word =
+                previous_class.is_word() && previous_class != class;
+
+            let word_end_is_after_origin = previous_offset > origin_index;
+
+            if previous_grapheme_ended_word && word_end_is_after_origin {
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(MotionRange {
+                        origin,
+                        destination: Utf16Offset(previous_offset as u64),
+                        endpoint: MotionEndpoint::Inclusive,
+                    });
+                }
+            }
+        }
+
+        previous = Some((class, position));
+    }
+
+    let destination =
+        previous.map_or(origin, |(_, offset)| Utf16Offset(offset as u64));
+
+    Ok(MotionRange {
+        origin,
+        destination,
+        endpoint: MotionEndpoint::Inclusive,
     })
 }
 
@@ -825,6 +901,83 @@ mod tests {
                     logical_line_range(&text, origin),
                     expected,
                     "{input:?}, {origin}"
+                );
+            }
+        }
+    }
+
+    mod word_end_position {
+        use super::*;
+
+        #[test]
+        fn lands_on_the_last_grapheme_of_the_current_word() {
+            let text: Vec<u16> = "one two".encode_utf16().collect();
+
+            let result = word_end_position(&text, Utf16Offset(0), 1);
+
+            assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
+        }
+
+        #[test]
+        fn skips_the_word_end_under_the_cursor() {
+            let text: Vec<u16> = "one two".encode_utf16().collect();
+
+            let result = word_end_position(&text, Utf16Offset(2), 1);
+
+            assert_eq!(result, Ok(motion_range(2, 6, Inclusive)));
+        }
+
+        #[test]
+        fn count_two_stops_at_the_second_word_end_before_eof() {
+            let text: Vec<u16> = "one two three".encode_utf16().collect();
+
+            let result = word_end_position(&text, Utf16Offset(0), 2);
+
+            assert_eq!(result, Ok(motion_range(0, 6, Inclusive)));
+        }
+
+        #[test]
+        fn stops_at_the_final_word_end_when_the_count_exceeds_remaining_words()
+        {
+            let text: Vec<u16> = "one two".encode_utf16().collect();
+
+            let result = word_end_position(&text, Utf16Offset(4), 2);
+
+            assert_eq!(result, Ok(motion_range(4, 6, Inclusive)));
+        }
+
+        #[test]
+        fn rejects_origin_inside_combining_sequence() {
+            let text: Vec<u16> = "e\u{301}nd".encode_utf16().collect();
+
+            let result = word_end_position(&text, Utf16Offset(1), 1);
+
+            assert_eq!(result, Err(WordMotionError::InvalidOrigin));
+        }
+
+        #[test]
+        fn rejects_zero_count() {
+            let result = word_end_position(&[], Utf16Offset(0), 0);
+
+            assert_eq!(result, Err(WordMotionError::InvalidCount));
+        }
+
+        #[test]
+        fn rejects_unpaired_surrogates_after_the_word_end() {
+            for surrogate in [0xd800, 0xdc00] {
+                let text = [
+                    u16::from(b'a'),
+                    u16::from(b'b'),
+                    u16::from(b' '),
+                    surrogate,
+                ];
+
+                let result = word_end_position(&text, Utf16Offset(0), 1);
+
+                assert_eq!(
+                    result,
+                    Err(WordMotionError::InvalidUtf16),
+                    "unit {surrogate:#x}"
                 );
             }
         }
