@@ -57,7 +57,7 @@ macos_application(
     bundle_id = "com.balatero.VimUniversal",
     bundle_name = "VimUniversal",
     infoplists = ["Info.plist"],
-    minimum_os_version = "11.0",
+    minimum_os_version = "14.0",
     deps = [":app_sources"],
 )
 

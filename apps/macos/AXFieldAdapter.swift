@@ -16,6 +16,12 @@ public protocol FieldAdapter {
     /// Move the caret and report the observed selection.
     func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome
 
+    /// Set a selection range from start, with given length
+    func setSelection(
+        atUTF16Start utf16Start: UInt64,
+        withUTF16Length utf16Length: UInt64
+    ) -> CaretChangeOutcome
+
     /// Return the process ID associated with this
     func readProcessID() -> pid_t?
 }
@@ -119,10 +125,19 @@ public final class AXFieldAdapter: FieldAdapter {
     }
 
     public func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome {
-        guard let location = Int(exactly: offset) else {
-            return .refusedBeforeChange
-        }
-        var range = CFRange(location: location, length: 0)
+        return setSelection(atUTF16Start: offset, withUTF16Length: 0)
+    }
+
+    public func setSelection(
+        atUTF16Start utf16Start: UInt64,
+        withUTF16Length utf16Length: UInt64
+    ) -> CaretChangeOutcome {
+        guard let location = Int(exactly: utf16Start),
+            let length = Int(exactly: utf16Length)
+        else { return .refusedBeforeChange }
+
+        var range = CFRange(location: location, length: length)
+
         guard let value = AXValueCreate(.cfRange, &range) else {
             return .refusedBeforeChange
         }

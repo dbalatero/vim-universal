@@ -12,12 +12,13 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 
 ## 1. Make a useful edit
 
-- [ ] `dw` deletes to the next word start using the existing `w` motion and stays in Normal mode.
+- [x] `dw` deletes to the next word start using the existing `w` motion and stays in Normal mode.
 - [ ] `cw` changes from the caret through the end of the current word and enters Insert. From `|one two`, typing `cwred` gives `red| two`.
 - [ ] `ciw` changes the inner word and enters Insert. Preserve the surrounding spaces and punctuation when changing a word between them.
 - [ ] `diw` deletes the same word and stays in Normal.
-- [ ] Extend `d{motion}` and `c{motion}` to the other existing motions. Try `df,` in the middle of a sentence.
-- [ ] `dd` deletes a whole line. `cc` replaces its contents and leaves you typing on that line.
+- [x] Extend `d{motion}` and `c{motion}` to the other existing motions. Try `df,` in the middle of a sentence.
+- [ ] `dd` deletes a whole line.
+- [ ] `cc` replaces its contents and leaves you typing on that line.
 
 ## 2. Position the caret and edit a line
 
