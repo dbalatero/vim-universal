@@ -430,6 +430,12 @@ impl FieldSession {
                                 snapshot.text(),
                             ),
                             VimCommand::Operate {
+                                operator: VimOperator::Change,
+                                ..
+                            } => {
+                                unimplemented!("TODO implement change")
+                            }
+                            VimCommand::Operate {
                                 operator: VimOperator::Delete,
                                 ..
                             } => self.request_delete_range(text, range),

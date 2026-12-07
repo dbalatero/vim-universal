@@ -39,6 +39,7 @@ impl PendingCommand {
         };
 
         let operator = match &self.pending_operator {
+            Some(VimOperator::Change) => "c",
             Some(VimOperator::Delete) => "d",
             None => "",
         };
@@ -65,6 +66,9 @@ impl PendingCommand {
                 match key {
                     Key::Character('b') => {
                         self.complete_motion(VimMotion::WordBackward { count })
+                    }
+                    Key::Character('c') => {
+                        self.begin_operator(VimOperator::Change)
                     }
                     Key::Character('d') => {
                         self.begin_operator(VimOperator::Delete)
@@ -157,6 +161,7 @@ impl PendingCommand {
 }
 
 pub(crate) enum VimOperator {
+    Change,
     Delete,
 }
 
@@ -211,6 +216,24 @@ mod tests {
 
     mod handle_key {
         use super::*;
+
+        #[test]
+        fn cw_completes_change_with_word_forward_motion() {
+            let mut pending = PendingCommand::new();
+            let prefix = pending.handle_key(Key::Character('c'));
+
+            assert!(matches!(prefix, VimParseResult::Pending));
+            assert_eq!(pending.display_text(), "c");
+
+            let result = pending.handle_key(Key::Character('w'));
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Change,
+                    motion: VimMotion::WordForward { count: 1 },
+                })
+            ));
+        }
 
         #[test]
         fn dw_completes_delete_with_word_forward_motion() {
