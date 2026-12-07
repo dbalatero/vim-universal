@@ -14,7 +14,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 
 - [x] `dw` deletes to the next word start using the existing `w` motion and stays in Normal mode.
 - [x] `e` moves to word end
-- [ ] `cw` changes from the caret through the end of the current word and enters Insert. From `|one two`, typing `cwred` gives `red| two`.
+- [x] `cw` changes from the caret through the end of the current word and enters Insert. From `|one two`, typing `cwred` gives `red| two`.
 - [ ] `ciw` changes the inner word and enters Insert. Preserve the surrounding spaces and punctuation when changing a word between them.
 - [ ] `diw` deletes the same word and stays in Normal.
 - [x] Extend `d{motion}` and `c{motion}` to the other existing motions. Try `df,` in the middle of a sentence.

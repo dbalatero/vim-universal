@@ -79,6 +79,12 @@ pub(crate) struct MotionRange {
     pub(crate) endpoint: MotionEndpoint,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WordEndSearch {
+    AfterOrigin,     // for e, ce
+    AtOrAfterOrigin, // for cw on a non-blank
+}
+
 pub(crate) fn word_backward_position(
     text: &[u16],
     origin: Utf16Offset,
@@ -149,6 +155,7 @@ pub(crate) fn word_backward_position(
 pub(crate) fn word_end_position(
     text: &[u16],
     origin: Utf16Offset,
+    search: WordEndSearch,
     count: usize,
 ) -> Result<MotionRange, WordMotionError> {
     if count == 0 {
@@ -191,9 +198,10 @@ pub(crate) fn word_end_position(
             let previous_grapheme_ended_word =
                 previous_class.is_word() && previous_class != class;
 
-            let word_end_is_after_origin = previous_offset > origin_index;
+            let word_end_in_range = previous_offset > origin_index
+                || search == WordEndSearch::AtOrAfterOrigin;
 
-            if previous_grapheme_ended_word && word_end_is_after_origin {
+            if previous_grapheme_ended_word && word_end_in_range {
                 remaining -= 1;
                 if remaining == 0 {
                     return Ok(MotionRange {
@@ -908,12 +916,14 @@ mod tests {
 
     mod word_end_position {
         use super::*;
+        use WordEndSearch::AfterOrigin;
 
         #[test]
         fn lands_on_the_last_grapheme_of_the_current_word() {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result = word_end_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_end_position(&text, Utf16Offset(0), AfterOrigin, 1);
 
             assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
         }
@@ -922,7 +932,8 @@ mod tests {
         fn skips_the_word_end_under_the_cursor() {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result = word_end_position(&text, Utf16Offset(2), 1);
+            let result =
+                word_end_position(&text, Utf16Offset(2), AfterOrigin, 1);
 
             assert_eq!(result, Ok(motion_range(2, 6, Inclusive)));
         }
@@ -931,7 +942,8 @@ mod tests {
         fn count_two_stops_at_the_second_word_end_before_eof() {
             let text: Vec<u16> = "one two three".encode_utf16().collect();
 
-            let result = word_end_position(&text, Utf16Offset(0), 2);
+            let result =
+                word_end_position(&text, Utf16Offset(0), AfterOrigin, 2);
 
             assert_eq!(result, Ok(motion_range(0, 6, Inclusive)));
         }
@@ -941,7 +953,8 @@ mod tests {
         {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result = word_end_position(&text, Utf16Offset(4), 2);
+            let result =
+                word_end_position(&text, Utf16Offset(4), AfterOrigin, 2);
 
             assert_eq!(result, Ok(motion_range(4, 6, Inclusive)));
         }
@@ -950,14 +963,15 @@ mod tests {
         fn rejects_origin_inside_combining_sequence() {
             let text: Vec<u16> = "e\u{301}nd".encode_utf16().collect();
 
-            let result = word_end_position(&text, Utf16Offset(1), 1);
+            let result =
+                word_end_position(&text, Utf16Offset(1), AfterOrigin, 1);
 
             assert_eq!(result, Err(WordMotionError::InvalidOrigin));
         }
 
         #[test]
         fn rejects_zero_count() {
-            let result = word_end_position(&[], Utf16Offset(0), 0);
+            let result = word_end_position(&[], Utf16Offset(0), AfterOrigin, 0);
 
             assert_eq!(result, Err(WordMotionError::InvalidCount));
         }
@@ -972,7 +986,8 @@ mod tests {
                     surrogate,
                 ];
 
-                let result = word_end_position(&text, Utf16Offset(0), 1);
+                let result =
+                    word_end_position(&text, Utf16Offset(0), AfterOrigin, 1);
 
                 assert_eq!(
                     result,
