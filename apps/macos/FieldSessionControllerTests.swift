@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
-    func testDiscardReleasesInputBeforeReadingSnapshot() throws {
+    func testDiscardReleasesInputBeforeReadingSnapshot() async throws {
         let session = try FieldSession()
         let field = SnapshotProbeField()
         let facts = try XCTUnwrap(field.readInputFacts())
@@ -40,7 +40,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return .acquisitionFailed
         }
 
-        let update = try FieldSessionController().fulfillPlatformRequests(
+        let update = try await FieldSessionController().fulfillPlatformRequests(
             in: batch,
             for: focused,
         )
@@ -89,7 +89,7 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) }, [7, 16])
     }
 
-    func testUnfocusedFieldRefusesXDeliveryAndDiscardsQueuedY() throws {
+    func testUnfocusedFieldRefusesXDeliveryAndDiscardsQueuedY() async throws {
         let controller = FieldSessionController(postEvent: { _, _ in
             XCTFail("A retained event was posted after focus changed")
         })
@@ -111,7 +111,7 @@ final class FieldSessionControllerTests: XCTestCase {
         original.retainedEvents[y.inputId] = try XCTUnwrap(CGEvent(source: nil))
 
         try controller.focusChanged(to: SnapshotProbeField())
-        let update = try controller.fulfillPlatformRequests(in: delivery, for: original)
+        let update = try await controller.fulfillPlatformRequests(in: delivery, for: original)
 
         guard update.requests.count == 1,
             case .discardInputs(_, let discarded) = update.requests[0]
@@ -365,6 +365,81 @@ final class FieldSessionControllerTests: XCTestCase {
 
     // MARK: - handleKey
 
+    func testDeleteWordPostsOneBackspaceAndCompletesInNormalMode() async throws {
+        let (element, editor) = try await testAXField(
+            "one two", multiline: true, selection: NSRange(location: 1, length: 0)
+        )
+        var posts: [CGEventType] = []
+        let controller = FieldSessionController { event, pid in
+            XCTAssertEqual(pid, getpid())
+            XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), 51)
+            XCTAssertEqual(event.flags.rawValue, 0)
+            posts.append(event.type)
+            if event.type == .keyDown {
+                XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 4))
+                editor.deleteBackward(nil)
+            }
+        }
+        try controller.focusChanged(to: AXFieldAdapter(element))
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        try await waitForCaret(at: 0, in: editor)
+
+        XCTAssertEqual(press(.character("d")), .consume)
+        XCTAssertEqual(press(.character("w")), .consume)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while posts.count < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(posts, [.keyDown, .keyUp])
+        XCTAssertEqual(editor.string, "two")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
+        XCTAssertEqual(press(.character("i")), .consume)
+        XCTAssertEqual(press(.character("x")), .passThrough)
+    }
+
+    func testDeleteWordWithCollapsedSelectionSkipsBackspaceAndRetiresSession() async throws {
+        let field = SnapshotProbeField()
+        let snapshot = FieldSnapshotOutcome.available(
+            text: "one two", selection: NSRange(location: 0, length: 0)
+        )
+        field.onReadSnapshot = { snapshot }
+        field.onSetCaret = { _ in .finished(readback: snapshot) }
+        var selectionAttempts = 0
+        field.onSetSelection = { start, length in
+            selectionAttempts += 1
+            XCTAssertEqual(start, 0)
+            XCTAssertEqual(length, 4)
+            return .finished(readback: snapshot)
+        }
+        let controller = FieldSessionController { _, _ in
+            XCTFail("Backspace requires a verified nonempty selection")
+        }
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(press(.character("d")), .consume)
+        XCTAssertEqual(press(.character("w")), .consume)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while selectionAttempts == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(selectionAttempts, 1)
+        XCTAssertEqual(press(.character("w")), .passThrough)
+    }
+
     func testEscapePassesThroughWithoutAFocusedField() throws {
         let event = try XCTUnwrap(CGEvent(source: nil))
         let controller = FieldSessionController()
@@ -469,6 +544,7 @@ final class FieldSessionControllerTests: XCTestCase {
 private final class SnapshotProbeField: FieldAdapter {
     var onReadSnapshot: () -> FieldSnapshotOutcome = { .acquisitionFailed }
     var onSetCaret: ((UInt64) -> CaretChangeOutcome)?
+    var onSetSelection: ((UInt64, UInt64) -> CaretChangeOutcome)?
 
     func readSnapshot() -> FieldSnapshotOutcome { onReadSnapshot() }
 
@@ -484,6 +560,15 @@ private final class SnapshotProbeField: FieldAdapter {
     func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome {
         if let onSetCaret { return onSetCaret(offset) }
         XCTFail("A failed snapshot should finish without moving the caret")
+        return .refusedBeforeChange
+    }
+
+    func setSelection(
+        atUTF16Start start: UInt64,
+        withUTF16Length length: UInt64
+    ) -> CaretChangeOutcome {
+        if let onSetSelection { return onSetSelection(start, length) }
+        XCTFail("Unexpected selection change")
         return .refusedBeforeChange
     }
 

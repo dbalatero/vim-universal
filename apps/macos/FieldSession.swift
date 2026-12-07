@@ -176,7 +176,10 @@ public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
     case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
     case deleteRange(
-        sessionId: UInt64, operationId: UInt64, utf16Start: UInt64, utf16Length: UInt64
+        sessionId: UInt64,
+        operationId: UInt64,
+        utf16Start: UInt64,
+        utf16Length: UInt64
     )
     case discardInputs(sessionId: UInt64, inputIds: [UInt64])
     case deliverInputs(
@@ -351,6 +354,72 @@ public final class FieldSession {
             update: update,
             inputId: inputId,
         )
+    }
+
+    func replyToDeletion(
+        sessionId: UInt64,
+        operationId: UInt64,
+        outcome: FieldSnapshotOutcome
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
+
+        var reply = VUDeletionReply()
+        reply.session_id = sessionId
+        reply.operation_id = operationId
+
+        let raw: VUSessionUpdateResult
+        switch outcome {
+        case .available(let text, let selection):
+            guard let start = UInt64(exactly: selection.location),
+                let length = UInt64(exactly: selection.length)
+            else {
+                return try replyToDeletion(
+                    sessionId: sessionId,
+                    operationId: operationId,
+                    outcome: .acquisitionFailed
+                )
+            }
+
+            reply.readback_outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
+
+            let units = Array(text.utf16)
+            raw = units.withUnsafeBufferPointer { buffer in
+                reply.readback = VUFieldSnapshot(
+                    text: buffer.baseAddress,
+                    text_len: buffer.count,
+                    selection: VUSelection(start: start, length: length)
+                )
+
+                return vu_session_reply_to_deletion(handle, reply)
+            }
+        case .acquisitionFailed:
+            reply.readback_outcome = VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED
+            raw = vu_session_reply_to_deletion(handle, reply)
+        case .targetUnavailable:
+            reply.readback_outcome = VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE
+            raw = vu_session_reply_to_deletion(handle, reply)
+        }
+        defer { vu_owned_session_update_free(raw.update) }
+
+        // A rejected payload leaves this operation waiting for a valid reply.
+        if raw.status == VU_STATUS_INVALID_SNAPSHOT, case .available = outcome {
+            return try replyToDeletion(
+                sessionId: sessionId,
+                operationId: operationId,
+                outcome: .acquisitionFailed
+            )
+        }
+
+        guard raw.status == VU_STATUS_OK else {
+            if raw.status == VU_STATUS_INVALID_HANDLE {
+                self.handle = nil
+            }
+            throw SessionError.apiFailure(raw.status)
+        }
+
+        let update = try decodeSessionUpdate(raw.update)
+        self.uiState = update.uiState
+        return update
     }
 
     func replyToSnapshot(

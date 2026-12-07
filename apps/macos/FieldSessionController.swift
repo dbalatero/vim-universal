@@ -116,12 +116,13 @@ public final class FieldSessionController {
             log.notice(
                 "\(keyKind, privacy: .public): \(decision, privacy: .public), requests: \(response.update.requests.count)"
             )
-            DispatchQueue.main.async {
+
+            Task { @MainActor in
                 // Returning to the same field starts a new session.
                 guard self.focused?.session === focused.session else { return }
 
                 do {
-                    let update = try self.fulfillPlatformRequests(
+                    let update = try await self.fulfillPlatformRequests(
                         in: response.update,
                         for: focused
                     )
@@ -151,6 +152,82 @@ public final class FieldSessionController {
 
     }
 
+    private func deleteRange(
+        in field: FocusedField,
+        start: UInt64,
+        length: UInt64,
+    ) async -> FieldSnapshotOutcome {
+        guard focused?.session === field.session else {
+            return .targetUnavailable
+        }
+
+        let outcome = field.adapter.setSelection(
+            atUTF16Start: start,
+            withUTF16Length: length
+        )
+
+        guard case .finished(let readback) = outcome else {
+            return field.adapter.readSnapshot()
+        }
+
+        guard case .available(let originalText, let selection) = readback,
+            length > 0,
+            UInt64(exactly: selection.location) == start,
+            UInt64(exactly: selection.length) == length
+        else { return readback }
+
+        let backspace: CGKeyCode = 51
+        guard
+            let down = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: backspace,
+                keyDown: true
+            ),
+            let up = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: backspace,
+                keyDown: false
+            )
+        else { return readback }
+
+        down.flags = []
+        up.flags = []
+
+        guard focused?.session === field.session else {
+            return .targetUnavailable
+        }
+
+        postEvent(down, field.processID)
+        postEvent(up, field.processID)
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(100))
+
+        while true {
+            guard focused?.session === field.session else {
+                return .targetUnavailable
+            }
+
+            let latest = field.adapter.readSnapshot()
+            guard case .available(let text, let selection) = latest else {
+                return latest
+            }
+
+            if selection.length == 0
+                && !text.utf16.elementsEqual(originalText.utf16)
+            {
+                return latest
+            }
+            if clock.now >= deadline { return latest }
+
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                return .acquisitionFailed
+            }
+        }
+    }
+
     private func setFocused(_ field: FocusedField?) {
         focused = field
         statusline.update(nil)
@@ -159,7 +236,7 @@ public final class FieldSessionController {
     func fulfillPlatformRequests(
         in initialUpdate: FieldSessionUpdate,
         for field: FocusedField
-    ) throws -> FieldSessionUpdate {
+    ) async throws -> FieldSessionUpdate {
         var pendingUpdates = [initialUpdate]
 
         var lastUpdate = initialUpdate
@@ -201,8 +278,29 @@ public final class FieldSessionController {
                             )
                         )
                     )
-                case .deleteRange:
-                    throw SessionError.unsupportedDeleteRange
+                case .deleteRange(
+                    let sessionId,
+                    let operationId,
+                    let utf16Start,
+                    let utf16Length
+                ):
+                    let readback = await deleteRange(
+                        in: field,
+                        start: utf16Start,
+                        length: utf16Length
+                    )
+
+                    let update = try field.session.replyToDeletion(
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        outcome: readback,
+                    )
+
+                    guard self.focused?.session === field.session else {
+                        return update
+                    }
+
+                    pendingUpdates.append(update)
                 case .discardInputs(_, let inputIds):
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)
