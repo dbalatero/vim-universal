@@ -18,7 +18,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [ ] `ciw` changes the inner word and enters Insert. Preserve the surrounding spaces and punctuation when changing a word between them.
 - [ ] `diw` deletes the same word and stays in Normal.
 - [x] Extend `d{motion}` and `c{motion}` to the other existing motions. Try `df,` in the middle of a sentence.
-- [ ] `dd` deletes a whole line.
+- [x] `dd` deletes a whole line.
 - [ ] `cc` replaces its contents and leaves you typing on that line.
 
 ## 2. Position the caret and edit a line

@@ -449,10 +449,11 @@ pub(crate) struct LineDeletion {
     pub(crate) caret_after_deletion: Utf16Offset,
 }
 
-/// Plan a single `dd` type motion, keeping the grapheme column on the surviving
-/// line.
+/// Delete up to `count` logical lines starting at the caret's line.
+/// Keep the original grapheme column on the surviving line when possible.
 pub(crate) fn plan_line_deletion(
     snapshot: &crate::field_snapshot::FieldSnapshot<'_>,
+    count: u32,
 ) -> Option<LineDeletion> {
     const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
 
@@ -462,7 +463,7 @@ pub(crate) fn plan_line_deletion(
     // Normal-mode dd starts from a single caret. CRLF is one line ending,
     // so a caret between its two units has no valid column.
     let caret_splits_crlf = origin > 0 && text[origin - 1..].starts_with(&CRLF);
-    if snapshot.selection().length() != 0 || caret_splits_crlf {
+    if count == 0 || snapshot.selection().length() != 0 || caret_splits_crlf {
         return None;
     }
 
@@ -476,26 +477,28 @@ pub(crate) fn plan_line_deletion(
         .segment_utf16(&text[line.clone()])
         .position(|boundary| boundary == offset_in_line)?;
 
-    if line.end < text.len() {
-        // Delete through the following line ending. The next line slides
-        // up to the start of the deleted line.
-        let next_start = line.end
-            + if text[line.end..].starts_with(&CRLF) {
+    let mut last_end = line.end;
+    for lines_deleted in 1..=count {
+        if last_end == text.len() {
+            break;
+        }
+        let next_start = last_end
+            + if text[last_end..].starts_with(&CRLF) {
                 2
             } else {
                 1
             };
-
-        // We want to put the caret on the same column as the line we just
-        // deleted from:
         let next_line = logical_line_range(text, next_start);
-        let caret =
-            line.start + offset_at_grapheme_column(&text[next_line], column);
-
-        return Some(LineDeletion {
-            range: line.start..next_start,
-            caret_after_deletion: Utf16Offset(caret as u64),
-        });
+        if lines_deleted == count {
+            // The next surviving line slides up to the start of the deletion.
+            let caret = line.start
+                + offset_at_grapheme_column(&text[next_line], column);
+            return Some(LineDeletion {
+                range: line.start..next_start,
+                caret_after_deletion: Utf16Offset(caret as u64),
+            });
+        }
+        last_end = next_line.end;
     }
 
     if line.start > 0 {
@@ -508,20 +511,19 @@ pub(crate) fn plan_line_deletion(
                 1
             };
 
-        // Move the caret to the same column that we deleted from
         let previous_line = logical_line_range(text, previous_end);
         let caret = previous_line.start
             + offset_at_grapheme_column(&text[previous_line], column);
 
         return Some(LineDeletion {
-            range: previous_end..line.end,
+            range: previous_end..text.len(),
             caret_after_deletion: Utf16Offset(caret as u64),
         });
     }
 
-    // Deleting the only line leaves an empty field.
+    // Deleting every line leaves an empty field.
     Some(LineDeletion {
-        range: line,
+        range: 0..text.len(),
         caret_after_deletion: Utf16Offset(0),
     })
 }
@@ -1020,7 +1022,7 @@ mod tests {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
 
-                let plan = plan_line_deletion(&snapshot).unwrap();
+                let plan = plan_line_deletion(&snapshot, 1).unwrap();
 
                 assert_eq!(plan.range, deleted, "{input:?}");
                 assert_eq!(
@@ -1032,6 +1034,37 @@ mod tests {
         }
 
         #[test]
+        fn counted_deletion_keeps_the_original_column_and_stops_at_eof() {
+            for (input, origin, count, deleted, caret) in [
+                ("one\ntwo\nthree\nfour", 5, 2, 4..14, 5),
+                ("one\r\ntwo\r\n\r\nfour", 6, 2, 5..12, 6),
+                ("one\ntwo\nthree", 5, 2, 3..13, 1),
+                ("one\ntwo\nthree", 5, u32::MAX, 3..13, 1),
+                ("one\ntwo\n", 1, u32::MAX, 0..8, 0),
+            ] {
+                let text: Vec<_> = input.encode_utf16().collect();
+                let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
+
+                let plan = plan_line_deletion(&snapshot, count).unwrap();
+
+                assert_eq!(plan.range, deleted, "{input:?}");
+                assert_eq!(
+                    plan.caret_after_deletion,
+                    Utf16Offset(caret),
+                    "{input:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_zero_lines() {
+            let text: Vec<_> = "abc".encode_utf16().collect();
+            let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
+
+            assert!(plan_line_deletion(&snapshot, 0).is_none());
+        }
+
+        #[test]
         fn requires_a_collapsed_caret_on_a_grapheme_boundary() {
             for (input, start, length) in
                 [("e\u{301}x", 1, 0), ("a\r\nb", 2, 0), ("abc", 0, 1)]
@@ -1039,7 +1072,7 @@ mod tests {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot =
                     FieldSnapshot::new(&text, start, length).unwrap();
-                assert!(plan_line_deletion(&snapshot).is_none());
+                assert!(plan_line_deletion(&snapshot, 1).is_none());
             }
         }
     }
