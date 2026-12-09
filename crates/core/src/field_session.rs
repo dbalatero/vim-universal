@@ -17,7 +17,8 @@ use crate::motion::{
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    PendingCommand, VimCommand, VimMotion, VimOperator, VimParseResult,
+    OperatorTarget, PendingCommand, VimCommand, VimMotion, VimOperator,
+    VimParseResult,
 };
 
 struct QueuedInput {
@@ -908,7 +909,7 @@ fn resolve_command_range(
     let motion = match command {
         VimCommand::Operate {
             operator: VimOperator::Change,
-            motion: VimMotion::WordForward { count },
+            target: OperatorTarget::Motion(VimMotion::WordForward { count }),
         } if is_nonblank_at(text, origin) => {
             // On a nonblank, `cw` counts word ends, including one under the cursor.
             return word_end_position(
@@ -920,7 +921,11 @@ fn resolve_command_range(
             .map(Some)
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
-        VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
+        VimCommand::Move(motion)
+        | VimCommand::Operate {
+            target: OperatorTarget::Motion(motion),
+            ..
+        } => motion,
         VimCommand::EnterInsertMode => {
             unreachable!("entering Insert mode does not request a snapshot");
         }
@@ -2990,11 +2995,13 @@ mod tests {
             let motion = field.type_char(&mut session, 2, 'w');
             let [snapshot]: [_; 1] = motion.update.requests.try_into().unwrap();
             let planned = field.fulfill(&mut session, snapshot);
-            let [deletion @ PlatformRequest::DeleteRange {
-                start: Utf16Offset(2),
-                length: 1,
-                ..
-            }]: [_; 1] = planned.requests.try_into().unwrap()
+            let [
+                deletion @ PlatformRequest::DeleteRange {
+                    start: Utf16Offset(2),
+                    length: 1,
+                    ..
+                },
+            ]: [_; 1] = planned.requests.try_into().unwrap()
             else {
                 panic!("cw should delete only the e under the cursor");
             };
