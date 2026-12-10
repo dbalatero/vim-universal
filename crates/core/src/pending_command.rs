@@ -132,7 +132,10 @@ impl PendingCommand {
 
     fn complete_motion(&mut self, motion: VimMotion) -> VimParseResult {
         let command = match self.pending_operator.take() {
-            Some(operator) => VimCommand::Operate { operator, motion },
+            Some(operator) => VimCommand::Operate {
+                operator,
+                target: OperatorTarget::Motion(motion),
+            },
             None => VimCommand::Move(motion),
         };
 
@@ -190,6 +193,10 @@ pub(crate) enum VimMotion {
     },
 }
 
+pub(crate) enum OperatorTarget {
+    Motion(VimMotion),
+}
+
 /// A complete Vim editing intent.
 pub(crate) enum VimCommand {
     EnterInsertMode,
@@ -199,7 +206,7 @@ pub(crate) enum VimCommand {
 
     Operate {
         operator: VimOperator,
-        motion: VimMotion,
+        target: OperatorTarget,
     },
 }
 
@@ -237,7 +244,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    motion: VimMotion::WordForward { count: 1 },
+                    target: OperatorTarget::Motion(VimMotion::WordForward {
+                        count: 1
+                    }),
                 })
             ));
         }
@@ -255,7 +264,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    motion: VimMotion::WordForward { count: 1 },
+                    target: OperatorTarget::Motion(VimMotion::WordForward {
+                        count: 1
+                    }),
                 })
             ));
         }
