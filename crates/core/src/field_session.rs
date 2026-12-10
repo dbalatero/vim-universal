@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
@@ -9,11 +10,12 @@ use crate::field_session_protocol::{
     InputDeliveryReply, InputId, KeyHandlingDecision, KeyInput, KeyResponse,
     Mode, OperationId, PlatformRequest, UiState,
 };
+use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, Utf16Offset, WordEndSearch,
-    find_char_position, word_backward_position, word_end_position,
-    word_forward_position,
+    find_char_position, plan_line_deletion, word_backward_position,
+    word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -47,6 +49,7 @@ enum FieldSessionLifecycle {
 enum FieldOperationPurpose {
     ExecuteCommand(VimCommand),
     EnterNormalMode,
+    RestoreCaretAfterDeletion,
 }
 
 enum FieldExecutionState {
@@ -69,6 +72,7 @@ enum FieldExecutionState {
         expected_text: Vec<u16>,
         expected_caret: Utf16Offset,
         mode_after_deletion: Mode,
+        caret_after_deletion: Option<Utf16Offset>,
     },
 }
 
@@ -323,6 +327,11 @@ impl FieldSession {
             FieldOperationPurpose::EnterNormalMode => {
                 self.handle_normal_entry_snapshot(reply)
             }
+            FieldOperationPurpose::RestoreCaretAfterDeletion => {
+                unreachable!(
+                    "restoring the caret after deletion only requests SetCaret"
+                )
+            }
         }
     }
 
@@ -407,8 +416,44 @@ impl FieldSession {
                 }
 
                 let text = snapshot.text();
-                let origin = Utf16Offset(snapshot.selection().start());
-                let range = resolve_command_range(&command, text, origin);
+
+                if let VimCommand::Operate {
+                    operator: VimOperator::Delete,
+                    target: OperatorTarget::CurrentLines { count },
+                } = &command
+                {
+                    let Some(plan) = plan_line_deletion(&snapshot, *count)
+                    else {
+                        return FieldSessionUpdate {
+                            failure: Some(
+                                FieldSessionFailure::InvalidPlanningContext,
+                            ),
+                            ..self.retire()
+                        };
+                    };
+
+                    if self.input_suspended_after_overflow {
+                        self.input_suspended_after_overflow = false;
+                        return self.empty_update();
+                    }
+
+                    if plan.range.is_empty() {
+                        return self.drain_queued_normal_keys();
+                    }
+
+                    let request = self.request_delete_range(
+                        text,
+                        plan.range,
+                        Mode::Normal,
+                        Some(plan.caret_after_deletion),
+                    );
+                    return FieldSessionUpdate {
+                        requests: vec![request],
+                        ..self.empty_update()
+                    };
+                }
+
+                let range = resolve_command_range(&command, &snapshot);
 
                 let requests = match range {
                     Ok(_) if self.input_suspended_after_overflow => {
@@ -427,16 +472,18 @@ impl FieldSession {
                                 ..
                             } => self.request_delete_range(
                                 text,
-                                range,
+                                Self::deletion_range_for_motion(text, range),
                                 Mode::Insert, // change goes -> insert mode
+                                None,
                             ),
                             VimCommand::Operate {
                                 operator: VimOperator::Delete,
                                 ..
                             } => self.request_delete_range(
                                 text,
-                                range,
+                                Self::deletion_range_for_motion(text, range),
                                 Mode::Normal,
+                                None,
                             ),
                             VimCommand::EnterInsertMode => {
                                 unreachable!(
@@ -598,6 +645,7 @@ impl FieldSession {
             expected_text,
             expected_caret,
             mode_after_deletion,
+            caret_after_deletion,
         } = &self.execution
         else {
             return self.empty_update();
@@ -613,6 +661,22 @@ impl FieldSession {
                     && snapshot.selection().length() == 0 =>
             {
                 self.mode = *mode_after_deletion;
+
+                if let Some(target) = *caret_after_deletion
+                    && target != *expected_caret
+                {
+                    let request = self.request_caret_change(
+                        FieldOperationPurpose::RestoreCaretAfterDeletion,
+                        target,
+                        snapshot.text(),
+                    );
+
+                    return FieldSessionUpdate {
+                        requests: vec![request],
+                        ..self.empty_update()
+                    };
+                }
+
                 self.execution = FieldExecutionState::Idle;
                 self.input_suspended_after_overflow = false;
                 return self.drain_queued_normal_keys();
@@ -822,21 +886,17 @@ impl FieldSession {
         id
     }
 
-    fn request_delete_range(
-        &mut self,
+    fn deletion_range_for_motion(
         text: &[u16],
-        range: MotionRange,
-        mode_after_deletion: Mode,
-    ) -> PlatformRequest {
-        let operation_id = self.allocate_operation_id();
-
+        motion: MotionRange,
+    ) -> Range<usize> {
         // origin and destination can be either something like (0, 4) or (4, 0)
         // depending on direction, so we have to figure out which is the lower
         // or upper value
-        let lower = range.origin.0.min(range.destination.0);
-        let upper = range.origin.0.max(range.destination.0);
+        let lower = motion.origin.0.min(motion.destination.0);
+        let upper = motion.origin.0.max(motion.destination.0);
 
-        let end = match range.endpoint {
+        let end = match motion.endpoint {
             MotionEndpoint::Exclusive => upper,
             MotionEndpoint::Inclusive => {
                 let tail = &text[upper as usize..];
@@ -849,21 +909,35 @@ impl FieldSession {
             }
         };
 
+        (lower as usize)..(end as usize)
+    }
+
+    fn request_delete_range(
+        &mut self,
+        text: &[u16],
+        range: Range<usize>,
+        mode_after_deletion: Mode,
+        caret_after_deletion: Option<Utf16Offset>,
+    ) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
         let expected_text =
-            [&text[..lower as usize], &text[end as usize..]].concat();
+            [&text[..range.start as usize], &text[range.end as usize..]]
+                .concat();
 
         self.execution = FieldExecutionState::AwaitingDeletion {
             operation_id,
             expected_text,
-            expected_caret: Utf16Offset(lower),
+            expected_caret: Utf16Offset(range.start as u64),
             mode_after_deletion,
+            caret_after_deletion,
         };
 
         PlatformRequest::DeleteRange {
             session_id: self.id,
             operation_id,
-            start: Utf16Offset(lower),
-            length: end - lower,
+            start: Utf16Offset(range.start as u64),
+            length: range.len() as u64,
         }
     }
 
@@ -903,9 +977,11 @@ fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
 
 fn resolve_command_range(
     command: &VimCommand,
-    text: &[u16],
-    origin: Utf16Offset,
+    snapshot: &FieldSnapshot<'_>,
 ) -> Result<Option<MotionRange>, FieldSessionFailure> {
+    let text = snapshot.text();
+    let origin = Utf16Offset(snapshot.selection().start());
+
     let motion = match command {
         VimCommand::Operate {
             operator: VimOperator::Change,
@@ -926,6 +1002,12 @@ fn resolve_command_range(
             target: OperatorTarget::Motion(motion),
             ..
         } => motion,
+        VimCommand::Operate {
+            target: OperatorTarget::CurrentLines { count },
+            ..
+        } => {
+            unimplemented!("Need to handle CurrentLines {}", count);
+        }
         VimCommand::EnterInsertMode => {
             unreachable!("entering Insert mode does not request a snapshot");
         }
@@ -2912,6 +2994,95 @@ mod tests {
                     ..
                 }]
             ));
+        }
+
+        #[test]
+        fn dd_deletes_the_middle_line_and_preserves_the_caret_column() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("one\nt|wo\nthree");
+
+            let prefix = field.type_char(&mut session, 1, 'd');
+            assert!(prefix.update.requests.is_empty());
+
+            let command = field.type_char(&mut session, 2, 'd');
+            let [snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]: [_; 1] =
+                command.update.requests.try_into().unwrap()
+            else {
+                panic!("expected dd to request a snapshot");
+            };
+            let update = field.fulfill(&mut session, snapshot);
+
+            assert!(
+                matches!(
+                    update.requests.as_slice(),
+                    [PlatformRequest::DeleteRange {
+                        start: Utf16Offset(4),
+                        length: 4,
+                        ..
+                    }]
+                ),
+                "unexpected dd requests: {:?}",
+                update.requests
+            );
+
+            let [deletion] = update.requests.try_into().unwrap();
+            let deleted = field.fulfill(&mut session, deletion);
+
+            assert_eq!(field.marked_text(), "one\n|three");
+            assert_eq!(deleted.failure, None);
+            assert!(
+                matches!(
+                    deleted.requests.as_slice(),
+                    [PlatformRequest::SetCaret {
+                        position: Utf16Offset(5),
+                        ..
+                    }]
+                ),
+                "expected dd to restore the caret column, got {:?}",
+                deleted.requests
+            );
+
+            let [set_caret] = deleted.requests.try_into().unwrap();
+            let finished = field.fulfill(&mut session, set_caret);
+
+            assert_eq!(field.marked_text(), "one\nt|hree");
+            assert_eq!(finished.failure, None);
+            assert!(finished.requests.is_empty());
+        }
+
+        #[test]
+        fn dd_on_the_final_line_restores_the_column_on_the_previous_line() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("one\nt|wo");
+
+            field.type_char(&mut session, 1, 'd');
+            let command = field.type_char(&mut session, 2, 'd');
+            let [snapshot] = command.update.requests.try_into().unwrap();
+            let planned = field.fulfill(&mut session, snapshot);
+
+            let [deletion @ PlatformRequest::DeleteRange {
+                start: Utf16Offset(3),
+                length: 4,
+                ..
+            }]: [_; 1] = planned.requests.try_into().unwrap()
+            else {
+                panic!("expected dd to delete the preceding newline and two");
+            };
+            let deleted = field.fulfill(&mut session, deletion);
+            assert_eq!(field.marked_text(), "one|");
+
+            let [set_caret @ PlatformRequest::SetCaret {
+                position: Utf16Offset(1),
+                ..
+            }]: [_; 1] = deleted.requests.try_into().unwrap()
+            else {
+                panic!("expected dd to restore the column on the previous line");
+            };
+            let finished = field.fulfill(&mut session, set_caret);
+
+            assert_eq!(field.marked_text(), "o|ne");
+            assert_eq!(finished.failure, None);
+            assert!(finished.requests.is_empty());
         }
 
         #[test]
