@@ -300,6 +300,21 @@ pub(crate) enum VimCommand {
     },
 }
 
+impl VimCommand {
+    /// Returns true if this command needs to keep track of the preferred
+    /// column when executing in field session.
+    pub(crate) fn tracks_preferred_column(&self) -> bool {
+        // Only when we move with j or k
+        matches!(
+            self,
+            VimCommand::Move(VimMotion::Line {
+                motion: LineMotion::Up | LineMotion::Down,
+                ..
+            })
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum VimParseResult {
     /// More input is needed to complete this cmd
