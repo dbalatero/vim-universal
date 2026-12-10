@@ -14,8 +14,8 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, Utf16Offset, WordEndSearch,
-    find_char_position, plan_line_deletion, word_backward_position,
-    word_end_position, word_forward_position,
+    find_char_position, plan_line_change, plan_line_deletion,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -418,12 +418,21 @@ impl FieldSession {
                 let text = snapshot.text();
 
                 if let VimCommand::Operate {
-                    operator: VimOperator::Delete,
+                    operator,
                     target: OperatorTarget::CurrentLines { count },
                 } = &command
                 {
-                    let Some(plan) = plan_line_deletion(&snapshot, *count)
-                    else {
+                    let (plan, mode_after_deletion) = match operator {
+                        VimOperator::Change => {
+                            (plan_line_change(&snapshot, *count), Mode::Insert)
+                        }
+                        VimOperator::Delete => (
+                            plan_line_deletion(&snapshot, *count),
+                            Mode::Normal,
+                        ),
+                    };
+
+                    let Some(plan) = plan else {
                         return FieldSessionUpdate {
                             failure: Some(
                                 FieldSessionFailure::InvalidPlanningContext,
@@ -438,13 +447,29 @@ impl FieldSession {
                     }
 
                     if plan.range.is_empty() {
+                        if snapshot.selection().start()
+                            != plan.caret_after_deletion.0
+                        {
+                            let request = self.request_caret_change(
+                                FieldOperationPurpose::ExecuteCommand(command),
+                                plan.caret_after_deletion,
+                                text,
+                            );
+
+                            return FieldSessionUpdate {
+                                requests: vec![request],
+                                ..self.empty_update()
+                            };
+                        }
+
+                        self.mode = mode_after_deletion;
                         return self.drain_queued_normal_keys();
                     }
 
                     let request = self.request_delete_range(
                         text,
                         plan.range,
-                        Mode::Normal,
+                        mode_after_deletion,
                         Some(plan.caret_after_deletion),
                     );
                     return FieldSessionUpdate {
@@ -589,11 +614,19 @@ impl FieldSession {
 
                     match verification {
                         Ok(()) => {
-                            if matches!(
-                                purpose,
-                                FieldOperationPurpose::EnterNormalMode
-                            ) {
-                                self.mode = Mode::Normal;
+                            match purpose {
+                                FieldOperationPurpose::EnterNormalMode => {
+                                    self.mode = Mode::Normal
+                                }
+                                // in `cc` we wnat to go back to insert
+                                FieldOperationPurpose::ExecuteCommand(
+                                    VimCommand::Operate {
+                                        operator: VimOperator::Change,
+                                        target:
+                                            OperatorTarget::CurrentLines { .. },
+                                    },
+                                ) => self.mode = Mode::Insert,
+                                _ => {}
                             }
 
                             self.execution = FieldExecutionState::Idle;
@@ -2997,6 +3030,78 @@ mod tests {
         }
 
         #[test]
+        fn cc_requests_deletion_between_the_indent_and_line_ending() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("one\n  t|wo\nthree");
+
+            let prefix = field.type_char(&mut session, 1, 'c');
+            assert!(prefix.update.requests.is_empty());
+
+            let command = field.type_char(&mut session, 2, 'c');
+            let [snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]: [_; 1] =
+                command.update.requests.try_into().unwrap()
+            else {
+                panic!("expected cc to request a snapshot");
+            };
+            let update = field.fulfill(&mut session, snapshot);
+
+            assert!(
+                matches!(
+                    update.requests.as_slice(),
+                    [PlatformRequest::DeleteRange {
+                        start: Utf16Offset(6),
+                        length: 3,
+                        ..
+                    }]
+                ),
+                "unexpected cc requests: {:?}",
+                update.requests
+            );
+        }
+
+        #[test]
+        fn cc_on_indentation_only_line_moves_to_end_before_delivering_typing() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("  |  ");
+
+            field.type_char(&mut session, 1, 'c');
+            let command = field.type_char(&mut session, 2, 'c');
+            let [snapshot] = command.update.requests.try_into().unwrap();
+            let typing = field.type_char(&mut session, 3, 'X');
+            assert_eq!(typing.decision, KeyHandlingDecision::Defer);
+            assert!(typing.update.requests.is_empty());
+
+            let planned = field.fulfill(&mut session, snapshot);
+            assert!(
+                matches!(
+                    planned.requests.as_slice(),
+                    [PlatformRequest::SetCaret {
+                        position: Utf16Offset(4),
+                        ..
+                    }]
+                ),
+                "expected cc to move past the indentation, got {:?}",
+                planned.requests
+            );
+            let [set_caret] = planned.requests.try_into().unwrap();
+            let resumed = field.fulfill(&mut session, set_caret);
+
+            assert_eq!(field.marked_text(), "    |");
+            assert_eq!(resumed.ui_state.mode, Mode::Insert);
+            let [delivery] = resumed.requests.try_into().unwrap();
+            assert!(matches!(
+                &delivery,
+                PlatformRequest::DeliverInputs { input_ids, .. }
+                    if input_ids.as_slice() == [InputId(3)]
+            ));
+
+            let finished = field.fulfill(&mut session, delivery);
+            assert_eq!(field.marked_text(), "    X|");
+            assert!(finished.requests.is_empty());
+            assert_eq!(finished.failure, None);
+        }
+
+        #[test]
         fn dd_deletes_the_middle_line_and_preserves_the_caret_column() {
             let mut session = normal_session();
             let mut field = FakeField::from_marked_text("one\nt|wo\nthree");
@@ -3060,23 +3165,29 @@ mod tests {
             let [snapshot] = command.update.requests.try_into().unwrap();
             let planned = field.fulfill(&mut session, snapshot);
 
-            let [deletion @ PlatformRequest::DeleteRange {
-                start: Utf16Offset(3),
-                length: 4,
-                ..
-            }]: [_; 1] = planned.requests.try_into().unwrap()
+            let [
+                deletion @ PlatformRequest::DeleteRange {
+                    start: Utf16Offset(3),
+                    length: 4,
+                    ..
+                },
+            ]: [_; 1] = planned.requests.try_into().unwrap()
             else {
                 panic!("expected dd to delete the preceding newline and two");
             };
             let deleted = field.fulfill(&mut session, deletion);
             assert_eq!(field.marked_text(), "one|");
 
-            let [set_caret @ PlatformRequest::SetCaret {
-                position: Utf16Offset(1),
-                ..
-            }]: [_; 1] = deleted.requests.try_into().unwrap()
+            let [
+                set_caret @ PlatformRequest::SetCaret {
+                    position: Utf16Offset(1),
+                    ..
+                },
+            ]: [_; 1] = deleted.requests.try_into().unwrap()
             else {
-                panic!("expected dd to restore the column on the previous line");
+                panic!(
+                    "expected dd to restore the column on the previous line"
+                );
             };
             let finished = field.fulfill(&mut session, set_caret);
 

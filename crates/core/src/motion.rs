@@ -9,6 +9,8 @@ use icu_properties::props::{ExtendedPictographic, RegionalIndicator};
 use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::RangeInclusive;
 
+use crate::field_snapshot::FieldSnapshot;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WordMotionError {
     InvalidUtf16,
@@ -449,56 +451,109 @@ pub(crate) struct LineDeletion {
     pub(crate) caret_after_deletion: Utf16Offset,
 }
 
-/// Delete up to `count` logical lines starting at the caret's line.
-/// Keep the original grapheme column on the surviving line when possible.
-pub(crate) fn plan_line_deletion(
-    snapshot: &crate::field_snapshot::FieldSnapshot<'_>,
-    count: u32,
-) -> Option<LineDeletion> {
-    const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
+const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
 
+struct CountedLines {
+    first: std::ops::Range<usize>,
+    last_end: usize,
+    caret_column: usize,
+}
+
+fn next_line_start(text: &[u16], line_end: usize) -> usize {
+    line_end
+        + if text[line_end..].starts_with(&CRLF) {
+            2
+        } else {
+            1
+        }
+}
+
+fn counted_lines(
+    snapshot: &FieldSnapshot<'_>,
+    count: u32,
+) -> Option<CountedLines> {
     let text = snapshot.text();
     let origin = usize::try_from(snapshot.selection().start()).ok()?;
 
-    // Normal-mode dd starts from a single caret. CRLF is one line ending,
-    // so a caret between its two units has no valid column.
+    // CRLF is one line ending, so a caret between its units has no column.
     let caret_splits_crlf = origin > 0 && text[origin - 1..].starts_with(&CRLF);
     if count == 0 || snapshot.selection().length() != 0 || caret_splits_crlf {
         return None;
     }
 
-    let line = logical_line_range(text, origin);
-    let segmenter = GraphemeClusterSegmenter::new();
-    let offset_in_line = origin - line.start;
+    let first = logical_line_range(text, origin);
+    // In "😀x", x starts at UTF-16 offset 2 but grapheme column 1.
+    let caret_column = GraphemeClusterSegmenter::new()
+        .segment_utf16(&text[first.clone()])
+        .position(|boundary| boundary == origin - first.start)?;
 
-    // The index of this boundary is the zero-based grapheme column.
-    // For example, in "😀x", x starts at UTF-16 offset 2 but column 1.
-    let column = segmenter
-        .segment_utf16(&text[line.clone()])
-        .position(|boundary| boundary == offset_in_line)?;
-
-    let mut last_end = line.end;
-    for lines_deleted in 1..=count {
+    let mut last_end = first.end;
+    for _ in 1..count {
         if last_end == text.len() {
             break;
         }
-        let next_start = last_end
-            + if text[last_end..].starts_with(&CRLF) {
-                2
-            } else {
-                1
-            };
+        last_end =
+            logical_line_range(text, next_line_start(text, last_end)).end;
+    }
+
+    Some(CountedLines {
+        first,
+        last_end,
+        caret_column,
+    })
+}
+
+/// Preserve the first line's indent and the last line's ending for `cc`.
+pub(crate) fn plan_line_change(
+    snapshot: &FieldSnapshot<'_>,
+    count: u32,
+) -> Option<LineDeletion> {
+    let lines = counted_lines(snapshot, count)?;
+    let first_line = &snapshot.text()[lines.first.clone()];
+    let indent_len = first_line
+        .iter()
+        .take_while(|&&unit| {
+            unit == u16::from(b' ') || unit == u16::from(b'\t')
+        })
+        .count();
+
+    // A space followed by a combining mark belongs to a single grapheme.
+    let indent_end = GraphemeClusterSegmenter::new()
+        .segment_utf16(first_line)
+        .take_while(|&boundary| boundary <= indent_len)
+        .last()
+        .unwrap_or(0);
+    let start = lines.first.start + indent_end;
+
+    Some(LineDeletion {
+        range: start..lines.last_end,
+        caret_after_deletion: Utf16Offset(start as u64),
+    })
+}
+
+/// Delete up to `count` logical lines starting at the caret's line.
+/// Keep the original grapheme column on the surviving line when possible.
+pub(crate) fn plan_line_deletion(
+    snapshot: &FieldSnapshot<'_>,
+    count: u32,
+) -> Option<LineDeletion> {
+    let CountedLines {
+        first: line,
+        last_end,
+        caret_column: column,
+    } = counted_lines(snapshot, count)?;
+    let text = snapshot.text();
+
+    if last_end < text.len() {
+        let next_start = next_line_start(text, last_end);
         let next_line = logical_line_range(text, next_start);
-        if lines_deleted == count {
-            // The next surviving line slides up to the start of the deletion.
-            let caret = line.start
-                + offset_at_grapheme_column(&text[next_line], column);
-            return Some(LineDeletion {
-                range: line.start..next_start,
-                caret_after_deletion: Utf16Offset(caret as u64),
-            });
-        }
-        last_end = next_line.end;
+        // The next surviving line slides up to the start of the deletion.
+        let caret =
+            line.start + offset_at_grapheme_column(&text[next_line], column);
+        return Some(LineDeletion {
+            range: line.start..next_start,
+            caret_after_deletion: Utf16Offset(caret as u64),
+        });
     }
 
     if line.start > 0 {
@@ -996,6 +1051,28 @@ mod tests {
                     Ok(Some(motion_range(0, expected, Inclusive)))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn line_change_preserves_indentation_and_the_last_line_ending() {
+        for (input, origin, count, range) in [
+            (" \ta\r\n  b\r\nc", 2, 2, 2..8),
+            ("  😀", 2, u32::MAX, 2..4),
+            (" \t", 0, 1, 2..2),
+            ("one\n\nthree", 4, 1, 4..4),
+            (" \u{301}x", 0, 1, 0..3),
+        ] {
+            let text: Vec<_> = input.encode_utf16().collect();
+            let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
+
+            let plan = plan_line_change(&snapshot, count).unwrap();
+
+            assert_eq!(
+                plan.caret_after_deletion,
+                Utf16Offset(range.start as u64)
+            );
+            assert_eq!(plan.range, range, "{input:?}");
         }
     }
 

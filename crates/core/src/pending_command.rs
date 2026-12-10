@@ -67,9 +67,21 @@ impl PendingCommand {
                     Key::Character('b') => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
-                    Key::Character('c') => {
-                        self.begin_operator(VimOperator::Change)
-                    }
+                    Key::Character('c') => match self.pending_operator {
+                        None => self.begin_operator(VimOperator::Change),
+                        Some(VimOperator::Change) => {
+                            *self = Self::new();
+
+                            VimParseResult::Complete(VimCommand::Operate {
+                                operator: VimOperator::Change,
+                                target: OperatorTarget::CurrentLines { count },
+                            })
+                        }
+                        Some(VimOperator::Delete) => {
+                            *self = Self::new();
+                            VimParseResult::Unsupported
+                        }
+                    },
                     Key::Character('d') => match self.pending_operator {
                         None => self.begin_operator(VimOperator::Delete),
                         Some(VimOperator::Delete) => {
@@ -140,10 +152,6 @@ impl PendingCommand {
     fn begin_operator(&mut self, operator: VimOperator) -> VimParseResult {
         self.pending_operator = Some(operator);
         VimParseResult::Pending
-    }
-
-    fn is_pending_operator(&self) -> bool {
-        self.pending_operator.is_some()
     }
 
     fn complete_motion(&mut self, motion: VimMotion) -> VimParseResult {
@@ -286,6 +294,50 @@ mod tests {
                     }),
                 })
             ));
+        }
+
+        #[test]
+        fn cc_completes_change_with_current_lines_target() {
+            let mut pending = PendingCommand::new();
+            let prefix = pending.handle_key(Key::Character('c'));
+
+            assert!(matches!(prefix, VimParseResult::Pending));
+            assert_eq!(pending.display_text(), "c");
+
+            let result = pending.handle_key(Key::Character('c'));
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Change,
+                    target: OperatorTarget::CurrentLines { count: 1 },
+                })
+            ));
+
+            assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn counted_cc_completes_change_with_current_lines_target() {
+            let mut pending = PendingCommand::new();
+            let count = pending.handle_key(Key::Character('9'));
+            assert!(matches!(count, VimParseResult::Pending));
+            assert_eq!(pending.display_text(), "9");
+
+            let prefix = pending.handle_key(Key::Character('c'));
+
+            assert!(matches!(prefix, VimParseResult::Pending));
+            assert_eq!(pending.display_text(), "9c");
+
+            let result = pending.handle_key(Key::Character('c'));
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Change,
+                    target: OperatorTarget::CurrentLines { count: 9 },
+                })
+            ));
+
+            assert!(pending.display_text().is_empty());
         }
 
         #[test]

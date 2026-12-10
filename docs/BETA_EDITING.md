@@ -19,7 +19,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [ ] `diw` deletes the same word and stays in Normal.
 - [x] Extend `d{motion}` and `c{motion}` to the other existing motions. Try `df,` in the middle of a sentence.
 - [x] `dd` deletes a whole line.
-- [ ] `cc` replaces its contents and leaves you typing on that line.
+- [x] `cc` replaces its contents and leaves you typing on that line.
 
 ## 2. Position the caret and edit a line
 
