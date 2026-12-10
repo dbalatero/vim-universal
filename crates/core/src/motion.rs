@@ -84,6 +84,7 @@ pub(crate) enum MotionEndpoint {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MotionRangeKind {
     Characterwise(MotionEndpoint),
+    Linewise,
 }
 
 impl MotionRangeKind {
@@ -475,12 +476,6 @@ pub(crate) struct LineDeletion {
 
 const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
 
-struct CountedLines {
-    first: std::ops::Range<usize>,
-    last_end: usize,
-    caret_column: usize,
-}
-
 fn next_line_start(text: &[u16], line_end: usize) -> usize {
     line_end
         + if text[line_end..].starts_with(&CRLF) {
@@ -490,55 +485,65 @@ fn next_line_start(text: &[u16], line_end: usize) -> usize {
         }
 }
 
-fn counted_lines(
+pub(crate) fn current_lines_range(
     snapshot: &FieldSnapshot<'_>,
     count: u32,
-) -> Option<CountedLines> {
+) -> Result<Option<MotionRange>, LineMotionError> {
+    if count == 0 {
+        return Err(LineMotionError::InvalidCount);
+    }
+
     let text = snapshot.text();
-    let origin = usize::try_from(snapshot.selection().start()).ok()?;
-
-    // CRLF is one line ending, so a caret between its units has no column.
-    let caret_splits_crlf = origin > 0 && text[origin - 1..].starts_with(&CRLF);
-    if count == 0 || snapshot.selection().length() != 0 || caret_splits_crlf {
-        return None;
+    let origin = snapshot.selection().start() as usize;
+    let splits_crlf = origin > 0 && text[origin - 1..].starts_with(&CRLF);
+    if snapshot.selection().length() != 0 || splits_crlf {
+        return Err(LineMotionError::InvalidOrigin);
     }
 
-    let first = logical_line_range(text, origin);
-
-    // Counted dd/cc need at least one line below the caret.
-    // Once they reach that line, an oversized count stops at EOF.
-    if count > 1 && first.end == text.len() {
-        return None;
+    let mut line = logical_line_range(text, origin);
+    if !GraphemeClusterSegmenter::new()
+        .segment_utf16(&text[line.clone()])
+        .any(|boundary| boundary == origin - line.start)
+    {
+        return Err(LineMotionError::InvalidOrigin);
     }
 
-    // In "😀x", x starts at UTF-16 offset 2 but grapheme column 1.
-    let caret_column = GraphemeClusterSegmenter::new()
-        .segment_utf16(&text[first.clone()])
-        .position(|boundary| boundary == origin - first.start)?;
+    // Counted dd/cc need at least one following line, then clamp at EOF.
+    if count > 1 && line.end == text.len() {
+        return Ok(None);
+    }
 
-    let mut last_end = first.end;
+    let mut destination = origin;
     for _ in 1..count {
-        if last_end == text.len() {
+        if line.end == text.len() {
             break;
         }
-        last_end =
-            logical_line_range(text, next_line_start(text, last_end)).end;
+        destination = next_line_start(text, line.end);
+        line = logical_line_range(text, destination);
     }
 
-    Some(CountedLines {
-        first,
-        last_end,
-        caret_column,
-    })
+    Ok(Some(MotionRange {
+        origin: Utf16Offset(origin as u64),
+        destination: Utf16Offset(destination as u64),
+        kind: MotionRangeKind::Linewise,
+    }))
+}
+
+/// Content from the start of the first affected line to the end of the last.
+fn line_contents(text: &[u16], motion: &MotionRange) -> std::ops::Range<usize> {
+    let origin = motion.origin.0 as usize;
+    let destination = motion.destination.0 as usize;
+    logical_line_range(text, origin.min(destination)).start
+        ..logical_line_range(text, origin.max(destination)).end
 }
 
 /// Preserve the first line's indent and the last line's ending for `cc`.
 pub(crate) fn plan_line_change(
-    snapshot: &FieldSnapshot<'_>,
-    count: u32,
-) -> Option<LineDeletion> {
-    let lines = counted_lines(snapshot, count)?;
-    let first_line = &snapshot.text()[lines.first.clone()];
+    text: &[u16],
+    motion: &MotionRange,
+) -> LineDeletion {
+    let lines = line_contents(text, motion);
+    let first_line = &text[logical_line_range(text, lines.start)];
     let indent_len = first_line
         .iter()
         .take_while(|&&unit| {
@@ -552,27 +557,27 @@ pub(crate) fn plan_line_change(
         .take_while(|&boundary| boundary <= indent_len)
         .last()
         .unwrap_or(0);
-    let start = lines.first.start + indent_end;
+    let start = lines.start + indent_end;
 
-    Some(LineDeletion {
-        range: start..lines.last_end,
+    LineDeletion {
+        range: start..lines.end,
         caret_after_deletion: Utf16Offset(start as u64),
-    })
+    }
 }
 
-/// Delete up to `count` logical lines starting at the caret's line.
 /// Keep the original grapheme column on the surviving line when possible.
 pub(crate) fn plan_line_deletion(
-    snapshot: &FieldSnapshot<'_>,
-    count: u32,
-) -> Option<LineDeletion> {
-    let CountedLines {
-        first: line,
-        last_end,
-        caret_column: column,
-    } = counted_lines(snapshot, count)?;
-
-    let text = snapshot.text();
+    text: &[u16],
+    motion: &MotionRange,
+) -> LineDeletion {
+    let line = line_contents(text, motion);
+    let last_end = line.end;
+    let origin = motion.origin.0 as usize;
+    let origin_start = logical_line_range(text, origin).start;
+    let column = GraphemeClusterSegmenter::new()
+        .segment_utf16(&text[origin_start..origin])
+        .count()
+        - 1;
 
     if last_end < text.len() {
         let next_start = next_line_start(text, last_end);
@@ -580,10 +585,10 @@ pub(crate) fn plan_line_deletion(
         // The next surviving line slides up to the start of the deletion.
         let caret =
             line.start + offset_at_grapheme_column(&text[next_line], column);
-        return Some(LineDeletion {
+        return LineDeletion {
             range: line.start..next_start,
             caret_after_deletion: Utf16Offset(caret as u64),
-        });
+        };
     }
 
     if line.start > 0 {
@@ -600,17 +605,17 @@ pub(crate) fn plan_line_deletion(
         let caret = previous_line.start
             + offset_at_grapheme_column(&text[previous_line], column);
 
-        return Some(LineDeletion {
+        return LineDeletion {
             range: previous_end..text.len(),
             caret_after_deletion: Utf16Offset(caret as u64),
-        });
+        };
     }
 
     // Deleting every line leaves an empty field.
-    Some(LineDeletion {
+    LineDeletion {
         range: 0..text.len(),
         caret_after_deletion: Utf16Offset(0),
-    })
+    }
 }
 
 /// Find the requested grapheme's UTF-16 offset, clamping to the last
@@ -1219,7 +1224,9 @@ mod tests {
             let text: Vec<_> = input.encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
 
-            let plan = plan_line_change(&snapshot, count).unwrap();
+            let motion =
+                current_lines_range(&snapshot, count).unwrap().unwrap();
+            let plan = plan_line_change(&text, &motion);
 
             assert_eq!(
                 plan.caret_after_deletion,
@@ -1227,16 +1234,6 @@ mod tests {
             );
             assert_eq!(plan.range, range, "{input:?}");
         }
-    }
-
-    #[test]
-    fn two_cc_on_the_last_line_leaves_it_intact() {
-        let text: Vec<_> = "one\ntwo".encode_utf16().collect();
-        let snapshot = FieldSnapshot::new(&text, 5, 0).unwrap();
-
-        let plan = plan_line_change(&snapshot, 2);
-
-        assert!(plan.is_none());
     }
 
     mod plan_line_deletion {
@@ -1262,7 +1259,9 @@ mod tests {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
 
-                let plan = plan_line_deletion(&snapshot, 1).unwrap();
+                let motion =
+                    current_lines_range(&snapshot, 1).unwrap().unwrap();
+                let plan = plan_line_deletion(&text, &motion);
 
                 assert_eq!(plan.range, deleted, "{input:?}");
                 assert_eq!(
@@ -1285,7 +1284,9 @@ mod tests {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
 
-                let plan = plan_line_deletion(&snapshot, count).unwrap();
+                let motion =
+                    current_lines_range(&snapshot, count).unwrap().unwrap();
+                let plan = plan_line_deletion(&text, &motion);
 
                 assert_eq!(plan.range, deleted, "{input:?}");
                 assert_eq!(
@@ -1295,13 +1296,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    mod current_lines_range {
+        use super::*;
 
         #[test]
         fn rejects_zero_lines() {
             let text: Vec<_> = "abc".encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
 
-            assert!(plan_line_deletion(&snapshot, 0).is_none());
+            assert!(matches!(
+                current_lines_range(&snapshot, 0),
+                Err(LineMotionError::InvalidCount)
+            ));
         }
 
         #[test]
@@ -1312,22 +1320,21 @@ mod tests {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot =
                     FieldSnapshot::new(&text, start, length).unwrap();
-                assert!(plan_line_deletion(&snapshot, 1).is_none());
+                assert!(matches!(
+                    current_lines_range(&snapshot, 1),
+                    Err(LineMotionError::InvalidOrigin)
+                ));
             }
         }
 
         #[test]
-        fn two_dd_on_the_last_line_leaves_it_intact() {
+        fn counted_motion_on_the_last_line_has_no_target() {
             let text: Vec<_> = "one\ntwo".encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, 5, 0).unwrap();
 
-            let plan = plan_line_deletion(&snapshot, 2);
+            let motion = current_lines_range(&snapshot, 2);
 
-            assert!(
-                plan.is_none(),
-                "2dd on the last line should produce no
-  edit"
-            );
+            assert_eq!(motion, Ok(None));
         }
     }
 

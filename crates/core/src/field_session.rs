@@ -14,9 +14,9 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
-    find_char_position, line_motion_range, plan_line_change,
-    plan_line_deletion, word_backward_position, word_end_position,
-    word_forward_position,
+    current_lines_range, find_char_position, line_motion_range,
+    plan_line_change, plan_line_deletion, word_backward_position,
+    word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -418,126 +418,64 @@ impl FieldSession {
 
                 let text = snapshot.text();
 
-                if let VimCommand::Operate {
-                    operator,
-                    target: OperatorTarget::CurrentLines { count },
-                } = &command
-                {
-                    let (plan, mode_after_deletion) = match operator {
-                        VimOperator::Change => {
-                            (plan_line_change(&snapshot, *count), Mode::Insert)
-                        }
-                        VimOperator::Delete => (
-                            plan_line_deletion(&snapshot, *count),
-                            Mode::Normal,
-                        ),
-                    };
-
-                    let Some(plan) = plan else {
-                        return FieldSessionUpdate {
-                            failure: Some(
-                                FieldSessionFailure::InvalidPlanningContext,
-                            ),
-                            ..self.retire()
-                        };
-                    };
-
-                    if self.input_suspended_after_overflow {
+                let range = match resolve_command_range(&command, &snapshot) {
+                    Ok(_) if self.input_suspended_after_overflow => {
                         self.input_suspended_after_overflow = false;
                         return self.empty_update();
                     }
-
-                    if plan.range.is_empty() {
-                        if snapshot.selection().start()
-                            != plan.caret_after_deletion.0
-                        {
-                            let request = self.request_caret_change(
-                                FieldOperationPurpose::ExecuteCommand(command),
-                                plan.caret_after_deletion,
-                                text,
-                            );
-
-                            return FieldSessionUpdate {
-                                requests: vec![request],
-                                ..self.empty_update()
-                            };
-                        }
-
-                        self.mode = mode_after_deletion;
-                        return self.drain_queued_normal_keys();
-                    }
-
-                    let request = self.request_delete_range(
-                        text,
-                        plan.range,
-                        mode_after_deletion,
-                        Some(plan.caret_after_deletion),
-                    );
-                    return FieldSessionUpdate {
-                        requests: vec![request],
-                        ..self.empty_update()
-                    };
-                }
-
-                let range = resolve_command_range(&command, &snapshot);
-
-                let requests = match range {
-                    Ok(_) if self.input_suspended_after_overflow => {
-                        self.input_suspended_after_overflow = false;
-                        Vec::new()
-                    }
-                    Ok(Some(range)) => {
-                        let request = match &command {
-                            VimCommand::Move(_) => self.request_caret_change(
-                                FieldOperationPurpose::ExecuteCommand(command),
-                                range.destination,
-                                snapshot.text(),
-                            ),
-                            VimCommand::Operate {
-                                operator: VimOperator::Change,
-                                ..
-                            } => self.request_delete_range(
-                                text,
-                                Self::deletion_range_for_motion(text, range),
-                                Mode::Insert, // change goes -> insert mode
-                                None,
-                            ),
-                            VimCommand::Operate {
-                                operator: VimOperator::Delete,
-                                ..
-                            } => self.request_delete_range(
-                                text,
-                                Self::deletion_range_for_motion(text, range),
-                                Mode::Normal,
-                                None,
-                            ),
-                            VimCommand::EnterInsertMode => {
-                                unreachable!(
-                                    "entering Insert mode does not request a snapshot"
-                                );
-                            }
-                        };
-
-                        vec![request]
-                    }
+                    Ok(Some(range)) => range,
                     Ok(None) => return self.drain_queued_normal_keys(),
-                    Err(_) => {
-                        // TODO(VIM-40): Reconcile invalid context when safe
-                        // instead of retiring it
-
+                    Err(failure) => {
                         return FieldSessionUpdate {
-                            failure: Some(
-                                FieldSessionFailure::InvalidPlanningContext,
-                            ),
+                            failure: Some(failure),
                             ..self.retire()
                         };
                     }
                 };
 
+                let request = match &command {
+                    VimCommand::Move(_) => self.request_caret_change(
+                        FieldOperationPurpose::ExecuteCommand(command),
+                        range.destination,
+                        text,
+                    ),
+                    VimCommand::Operate { operator, .. } => {
+                        let mode = match operator {
+                            VimOperator::Change => Mode::Insert,
+                            VimOperator::Delete => Mode::Normal,
+                        };
+                        let (deletion, caret) =
+                            Self::plan_operator_deletion(text, range, operator);
+
+                        if deletion.is_empty()
+                            && let Some(position) = caret
+                        {
+                            if position.0 == snapshot.selection().start() {
+                                self.mode = mode;
+                                return self.drain_queued_normal_keys();
+                            }
+
+                            self.request_caret_change(
+                                FieldOperationPurpose::ExecuteCommand(command),
+                                position,
+                                text,
+                            )
+                        } else {
+                            self.request_delete_range(
+                                text, deletion, mode, caret,
+                            )
+                        }
+                    }
+                    VimCommand::EnterInsertMode => {
+                        unreachable!(
+                            "entering Insert mode does not request a snapshot"
+                        )
+                    }
+                };
+
                 FieldSessionUpdate {
-                    requests,
-                    ui_state: self.ui_state(),
-                    failure: None,
+                    requests: vec![request],
+                    ..self.empty_update()
                 }
             }
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -619,12 +557,11 @@ impl FieldSession {
                                 FieldOperationPurpose::EnterNormalMode => {
                                     self.mode = Mode::Normal
                                 }
-                                // in `cc` we wnat to go back to insert
+                                // A change can finish with just a caret move.
                                 FieldOperationPurpose::ExecuteCommand(
                                     VimCommand::Operate {
                                         operator: VimOperator::Change,
-                                        target:
-                                            OperatorTarget::CurrentLines { .. },
+                                        ..
                                     },
                                 ) => self.mode = Mode::Insert,
                                 _ => {}
@@ -920,19 +857,46 @@ impl FieldSession {
         id
     }
 
-    fn deletion_range_for_motion(
+    fn plan_operator_deletion(
         text: &[u16],
-        motion: MotionRange,
+        range: MotionRange,
+        operator: &VimOperator,
+    ) -> (Range<usize>, Option<Utf16Offset>) {
+        match range.kind {
+            MotionRangeKind::Characterwise(endpoint) => {
+                let deletion = Self::characterwise_deletion_range(
+                    text,
+                    range.origin,
+                    range.destination,
+                    endpoint,
+                );
+                (deletion, None)
+            }
+            MotionRangeKind::Linewise => {
+                let plan = match operator {
+                    VimOperator::Change => plan_line_change(text, &range),
+                    VimOperator::Delete => plan_line_deletion(text, &range),
+                };
+                (plan.range, Some(plan.caret_after_deletion))
+            }
+        }
+    }
+
+    fn characterwise_deletion_range(
+        text: &[u16],
+        origin: Utf16Offset,
+        destination: Utf16Offset,
+        endpoint: MotionEndpoint,
     ) -> Range<usize> {
         // origin and destination can be either something like (0, 4) or (4, 0)
         // depending on direction, so we have to figure out which is the lower
         // or upper value
-        let lower = motion.origin.0.min(motion.destination.0);
-        let upper = motion.origin.0.max(motion.destination.0);
+        let lower = origin.0.min(destination.0);
+        let upper = origin.0.max(destination.0);
 
-        let end = match motion.kind {
-            MotionRangeKind::Characterwise(MotionEndpoint::Exclusive) => upper,
-            MotionRangeKind::Characterwise(MotionEndpoint::Inclusive) => {
+        let end = match endpoint {
+            MotionEndpoint::Exclusive => upper,
+            MotionEndpoint::Inclusive => {
                 let tail = &text[upper as usize..];
                 let width = GraphemeClusterSegmenter::new()
                     .segment_utf16(tail)
@@ -1040,7 +1004,8 @@ fn resolve_command_range(
             target: OperatorTarget::CurrentLines { count },
             ..
         } => {
-            unimplemented!("Need to handle CurrentLines {}", count);
+            return current_lines_range(snapshot, *count)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
         VimCommand::EnterInsertMode => {
             unreachable!("entering Insert mode does not request a snapshot");
@@ -3105,6 +3070,39 @@ mod tests {
             assert_eq!(field.marked_text(), "    X|");
             assert!(finished.requests.is_empty());
             assert_eq!(finished.failure, None);
+        }
+
+        #[test]
+        fn counted_line_operator_on_final_line_resumes_queued_normal_motion() {
+            for operator in ['c', 'd'] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("one\nt|wo");
+
+                field.type_char(&mut session, 1, '2');
+                field.type_char(&mut session, 2, operator);
+                let command = field.type_char(&mut session, 3, operator);
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                field.type_char(&mut session, 4, 'l');
+
+                let resumed = field.fulfill(&mut session, snapshot);
+
+                assert_eq!(resumed.failure, None);
+                assert_eq!(resumed.ui_state.mode, Mode::Normal);
+                let [
+                    discard @ PlatformRequest::DiscardInputs { .. },
+                    read @ PlatformRequest::ReadFieldSnapshot { .. },
+                ]: [_; 2] = resumed.requests.try_into().unwrap()
+                else {
+                    panic!("expected the queued l to request a snapshot");
+                };
+                assert!(field.execute(&mut session, discard).is_none());
+                let planned = field.fulfill(&mut session, read);
+                let [move_caret] = planned.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, move_caret);
+
+                assert_eq!(finished.failure, None);
+                assert_eq!(field.marked_text(), "one\ntw|o");
+            }
         }
 
         #[test]
