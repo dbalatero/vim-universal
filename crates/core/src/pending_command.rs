@@ -132,6 +132,18 @@ impl PendingCommand {
                         *self = Self::new();
                         VimParseResult::Complete(VimCommand::EnterInsertMode)
                     }
+                    Key::Character('j') => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Down,
+                        })
+                    }
+                    Key::Character('k') => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Up,
+                        })
+                    }
                     Key::Character('l') => {
                         self.complete_motion(VimMotion::Line {
                             count,

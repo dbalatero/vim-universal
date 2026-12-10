@@ -1037,7 +1037,6 @@ fn resolve_command_range(
         }
         VimMotion::Line { count, motion } => {
             line_motion_range(text, origin, *motion, *count as usize)
-                .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
     }
@@ -2990,6 +2989,82 @@ mod tests {
                     ..
                 }]
             ));
+        }
+
+        mod vertical_motion {
+            use super::*;
+
+            fn check_keys(keys: &str, initial: &str, expected: &str, mode: Mode) {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(initial);
+
+                for (id, key) in (1..).zip(keys.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    let mut update = response.update;
+                    if matches!(key, 'j' | 'k') {
+                        assert!(matches!(
+                            update.requests.as_slice(),
+                            [PlatformRequest::ReadFieldSnapshot { .. }]
+                        ), "{keys}: {key} should request a snapshot");
+                    }
+
+                    while !update.requests.is_empty() {
+                        assert_eq!(update.failure, None);
+                        let [request] = update.requests.try_into().unwrap();
+                        update = field.fulfill(&mut session, request);
+                    }
+                    assert_eq!(update.failure, None);
+                }
+
+                assert_eq!(field.marked_text(), expected);
+                assert_eq!(session.ui_state().mode, mode);
+            }
+
+            #[test]
+            fn k_moves_to_the_same_column_on_the_previous_line() {
+                check_keys("k", "abc\nd|ef", "a|bc\ndef", Mode::Normal);
+            }
+
+            #[test]
+            fn ck_keeps_the_upper_lines_indent_and_enters_insert() {
+                check_keys("ck", "  one\n    t|wo\nthree", "  |\nthree", Mode::Insert);
+            }
+
+            #[test]
+            fn dk_deletes_both_lines_and_restores_the_column() {
+                check_keys("dk", "one\nt|wo\nthree", "t|hree", Mode::Normal);
+            }
+
+            #[test]
+            fn blocked_dk_on_the_first_line_allows_the_next_motion() {
+                check_keys("dkl", "a|bc\ndef", "ab|c\ndef", Mode::Normal);
+            }
+
+            #[test]
+            fn j_moves_to_the_same_column_on_the_next_line() {
+                check_keys("j", "a|bc\ndef", "abc\nd|ef", Mode::Normal);
+            }
+
+            #[test]
+            fn cj_keeps_the_starting_lines_indent_and_enters_insert() {
+                check_keys(
+                    "cj",
+                    "  o|ne\n    two\nthree",
+                    "  |\nthree",
+                    Mode::Insert,
+                );
+            }
+
+            #[test]
+            fn dj_deletes_both_lines_and_restores_the_column() {
+                check_keys("dj", "o|ne\ntwo\nthree", "t|hree", Mode::Normal);
+            }
+
+            #[test]
+            fn blocked_dj_on_the_last_line_allows_the_next_motion() {
+                check_keys("djl", "abc\nd|ef", "abc\nde|f", Mode::Normal);
+            }
         }
 
         #[test]
