@@ -3108,6 +3108,35 @@ mod tests {
         }
 
         #[test]
+        fn counted_deletes_use_the_operator_and_target_counts() {
+            for (prefix, target, initial, expected) in [
+                ("d2", 'd', "|one\ntwo\nthree\nfour\nfive", "|three\nfour\nfive"),
+                ("2d", 'd', "|one\ntwo\nthree\nfour\nfive", "|three\nfour\nfive"),
+                ("2d2", 'd', "|one\ntwo\nthree\nfour\nfive", "|five"),
+                ("2d", '0', "one\ntw|o", "one\n|o"),
+            ] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(initial);
+
+                for (id, key) in (1..).zip(prefix.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert!(response.update.requests.is_empty());
+                }
+
+                let command = field.type_char(&mut session, prefix.len() as u64 + 1, target);
+                assert_eq!(command.update.ui_state.pending_input, "", "{prefix}{target}");
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [deletion] = planned.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, deletion);
+
+                assert_eq!(finished.failure, None, "{prefix}{target}");
+                assert_eq!(field.marked_text(), expected, "{prefix}{target}");
+                assert!(finished.requests.is_empty(), "{:?}", finished.requests);
+            }
+        }
+
+        #[test]
         fn dd_deletes_the_middle_line_and_preserves_the_caret_column() {
             let mut session = normal_session();
             let mut field = FakeField::from_marked_text("one\nt|wo\nthree");
