@@ -1,4 +1,7 @@
-use crate::{key::Key, motion::FindDirection};
+use crate::{
+    key::Key,
+    motion::{FindDirection, LineMotion},
+};
 
 enum PendingCommandState {
     ReadingCommand,
@@ -64,6 +67,18 @@ impl PendingCommand {
 
                 let count = self.count.unwrap_or(1);
                 match key {
+                    Key::Character('$') => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::End,
+                        })
+                    }
+                    Key::Character('0') => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Start,
+                        })
+                    }
                     Key::Character('b') => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
@@ -106,9 +121,21 @@ impl PendingCommand {
                     Key::Character('F') => {
                         self.await_find_target(FindDirection::Backward)
                     }
+                    Key::Character('h') => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Left,
+                        })
+                    }
                     Key::Character('i') => {
                         *self = Self::new();
                         VimParseResult::Complete(VimCommand::EnterInsertMode)
+                    }
+                    Key::Character('l') => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Right,
+                        })
                     }
                     Key::Character('w') => {
                         self.complete_motion(VimMotion::WordForward { count })
@@ -190,12 +217,14 @@ impl PendingCommand {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum VimOperator {
     Change,
     Delete,
 }
 
 /// A motion that can move the caret or supply a range to an operator.
+#[derive(Debug)]
 pub(crate) enum VimMotion {
     // b
     WordBackward {
@@ -215,14 +244,20 @@ pub(crate) enum VimMotion {
     WordForward {
         count: u32,
     },
+    Line {
+        count: u32,
+        motion: LineMotion,
+    },
 }
 
+#[derive(Debug)]
 pub(crate) enum OperatorTarget {
     Motion(VimMotion),
     CurrentLines { count: u32 },
 }
 
 /// A complete Vim editing intent.
+#[derive(Debug)]
 pub(crate) enum VimCommand {
     EnterInsertMode,
 
@@ -235,6 +270,7 @@ pub(crate) enum VimCommand {
     },
 }
 
+#[derive(Debug)]
 pub(crate) enum VimParseResult {
     /// More input is needed to complete this cmd
     Pending,
@@ -522,21 +558,99 @@ mod tests {
         }
 
         #[test]
-        fn leading_zero_is_unsupported_and_does_not_start_a_count() {
+        fn delete_accepts_left_and_line_end_as_motion_targets() {
+            for (key, expected) in
+                [('h', LineMotion::Left), ('$', LineMotion::End)]
+            {
+                let mut pending = PendingCommand::new();
+                let prefix = pending.handle_key(Key::Character('d'));
+                assert!(
+                    matches!(prefix, VimParseResult::Pending),
+                    "expected pending delete, but got {prefix:?}"
+                );
+
+                let result = pending.handle_key(Key::Character(key));
+
+                assert!(
+                    matches!(
+                        result,
+                        VimParseResult::Complete(VimCommand::Operate {
+                            operator: VimOperator::Delete,
+                            target: OperatorTarget::Motion(VimMotion::Line {
+                                motion,
+                                count: 1,
+                            }),
+                        }) if motion == expected
+                    ),
+                    "expected d{key} to delete with {expected:?}, but got {result:?}"
+                );
+                assert_eq!(pending.display_text(), "");
+            }
+        }
+
+        #[test]
+        fn d0_completes_delete_to_line_start() {
             let mut pending = PendingCommand::new();
+            let prefix = pending.handle_key(Key::Character('d'));
+            assert!(matches!(prefix, VimParseResult::Pending));
+
+            let result = pending.handle_key(Key::Character('0'));
+
             assert!(matches!(
-                pending.handle_key(Key::Character('0')),
-                VimParseResult::Unsupported
+                result,
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Delete,
+                    target: OperatorTarget::Motion(VimMotion::Line {
+                        motion: LineMotion::Start,
+                        count: 1,
+                    }),
+                })
             ));
             assert_eq!(pending.display_text(), "");
-            pending.handle_key(Key::Character('f'));
-            assert_eq!(pending.display_text(), "f");
+        }
+
+        #[test]
+        fn zero_extends_the_count_before_a_right_motion() {
+            let mut pending = PendingCommand::new();
+            for digit in ['1', '0'] {
+                let prefix = pending.handle_key(Key::Character(digit));
+                assert!(
+                    matches!(prefix, VimParseResult::Pending),
+                    "expected Pending after {digit}, but got {prefix:?}"
+                );
+            }
+            assert_eq!(pending.display_text(), "10");
+
+            let result = pending.handle_key(Key::Character('l'));
+
+            assert!(
+                matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::Line {
+                            motion: LineMotion::Right,
+                            count: 10,
+                        }
+                    ))
+                ),
+                "expected 10l to move right with count 10, but got {result:?}"
+            );
+            assert_eq!(pending.display_text(), "");
+        }
+
+        #[test]
+        fn leading_zero_completes_line_start() {
+            let mut pending = PendingCommand::new();
+
             assert!(matches!(
-                pending.handle_key(Key::Character('e')),
-                VimParseResult::Complete(VimCommand::Move(
-                    VimMotion::FindCharacter { count: 1, .. }
-                ))
+                pending.handle_key(Key::Character('0')),
+                VimParseResult::Complete(VimCommand::Move(VimMotion::Line {
+                    count: 1,
+                    motion: LineMotion::Start,
+                }))
             ));
+
+            assert_eq!(pending.display_text(), "");
         }
 
         #[test]

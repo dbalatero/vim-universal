@@ -23,8 +23,8 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 
 ## 2. Position the caret and edit a line
 
-- [ ] `h` and `l` move one character left or right.
-- [ ] `0` and `$` move to the start and end of a line. Try `d$` and `c$` once both motions and operators work.
+- [x] `h` and `l` move one character left or right.
+- [x] `0` and `$` move to the start and end of a line. Try `d$` and `c$` once both motions and operators work.
 - [ ] `j` and `k` move between lines, preserving the desired column across a shorter line.
 - [ ] `t{char}` stops just before the target. Try `dt,` to delete up to a comma and keep the comma.
 

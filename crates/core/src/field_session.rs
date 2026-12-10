@@ -14,8 +14,9 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, Utf16Offset, WordEndSearch,
-    find_char_position, plan_line_change, plan_line_deletion,
-    word_backward_position, word_end_position, word_forward_position,
+    find_char_position, line_motion_range, plan_line_change,
+    plan_line_deletion, word_backward_position, word_end_position,
+    word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -1074,6 +1075,11 @@ fn resolve_command_range(
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
         VimMotion::WordForward { count } => {
             word_forward_position(text, origin, *count as usize)
+                .map(Some)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
+        VimMotion::Line { count, motion } => {
+            line_motion_range(text, origin, *motion, *count as usize)
                 .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
@@ -3197,8 +3203,10 @@ mod tests {
         }
 
         #[test]
-        fn word_deletes_request_the_expected_utf16_range() {
+        fn motion_deletes_request_the_expected_utf16_range() {
             for (motion_key, initial, start, expected_length, remaining) in [
+                ('h', "a👩‍💻|bc", 1, 5, "abc"),
+                ('$', "o|n👩‍💻\ntwo", 1, 6, "o\ntwo"),
                 ('w', "|one two", 0, 4, "two"),
                 ('b', "one |two", 0, 4, "two"),
                 ('w', "|one", 0, 3, ""),
@@ -3215,7 +3223,9 @@ mod tests {
                     .requests
                     .into_iter()
                     .next()
-                    .expect("word deletion should request a snapshot");
+                    .unwrap_or_else(|| {
+                        panic!("expected a snapshot request for d{motion_key} on {initial:?}")
+                    });
                 let update = field.fulfill(&mut session, snapshot);
 
                 assert!(
@@ -3418,8 +3428,10 @@ mod tests {
         }
 
         #[test]
-        fn counted_word_motions_request_a_snapshot_then_move_the_caret() {
+        fn counted_motions_request_a_snapshot_then_move_the_caret() {
             for (key, initial, expected_offset, expected_text) in [
+                ('h', "a👩‍💻b|c", 1, "a|👩‍💻bc"),
+                ('$', "o|ne\ntwo\nthree", 6, "one\ntw|o\nthree"),
                 ('w', "|one two three four", 8, "one two |three four"),
                 ('b', "one two three |four", 4, "one |two three four"),
                 ('e', "|one two three four", 6, "one tw|o three four"),
@@ -3439,28 +3451,42 @@ mod tests {
 
                 let motion = session.handle_input_key(
                     InputId(2),
-                    KeyInput::for_char(key),
+                    KeyInput {
+                        key: Key::Character(key),
+                        modifiers: Modifiers {
+                            shift: key == '$',
+                            ..Modifiers::default()
+                        },
+                    },
                     supported_field_facts(),
                 );
 
                 assert_eq!(motion.decision, KeyHandlingDecision::Consume);
                 assert!(motion.update.ui_state.pending_input.is_empty());
-                assert!(matches!(
-                    motion.update.requests.as_slice(),
-                    [PlatformRequest::ReadFieldSnapshot { .. }]
-                ));
+                assert!(
+                    matches!(
+                        motion.update.requests.as_slice(),
+                        [PlatformRequest::ReadFieldSnapshot { .. }]
+                    ),
+                    "expected 2{key} to request a snapshot, but got {:?}",
+                    motion.update.requests
+                );
 
                 let snapshot =
                     motion.update.requests.into_iter().next().unwrap();
                 let update = field.fulfill(&mut session, snapshot);
 
-                assert!(matches!(
-                    update.requests.as_slice(),
-                    [PlatformRequest::SetCaret {
-                        position: Utf16Offset(position),
-                        ..
-                    }] if *position == expected_offset
-                ));
+                assert!(
+                    matches!(
+                        update.requests.as_slice(),
+                        [PlatformRequest::SetCaret {
+                            position: Utf16Offset(position),
+                            ..
+                        }] if *position == expected_offset
+                    ),
+                    "expected 2{key} to set the caret at {expected_offset}, but got {:?}",
+                    update.requests
+                );
 
                 let set_caret = update.requests.into_iter().next().unwrap();
                 let completion = field.fulfill(&mut session, set_caret);
