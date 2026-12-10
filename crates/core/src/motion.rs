@@ -443,6 +443,117 @@ pub(crate) fn logical_line_range(
     line_start..line_end
 }
 
+pub(crate) struct LineDeletion {
+    /// Half-open UTF-16 range in the original snapshot.
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) caret_after_deletion: Utf16Offset,
+}
+
+/// Plan a single `dd` type motion, keeping the grapheme column on the surviving
+/// line.
+pub(crate) fn plan_line_deletion(
+    snapshot: &crate::field_snapshot::FieldSnapshot<'_>,
+) -> Option<LineDeletion> {
+    const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
+
+    let text = snapshot.text();
+    let origin = usize::try_from(snapshot.selection().start()).ok()?;
+
+    // Normal-mode dd starts from a single caret. CRLF is one line ending,
+    // so a caret between its two units has no valid column.
+    let caret_splits_crlf = origin > 0 && text[origin - 1..].starts_with(&CRLF);
+    if snapshot.selection().length() != 0 || caret_splits_crlf {
+        return None;
+    }
+
+    let line = logical_line_range(text, origin);
+    let segmenter = GraphemeClusterSegmenter::new();
+    let offset_in_line = origin - line.start;
+
+    // The index of this boundary is the zero-based grapheme column.
+    // For example, in "😀x", x starts at UTF-16 offset 2 but column 1.
+    let column = segmenter
+        .segment_utf16(&text[line.clone()])
+        .position(|boundary| boundary == offset_in_line)?;
+
+    if line.end < text.len() {
+        // Delete through the following line ending. The next line slides
+        // up to the start of the deleted line.
+        let next_start = line.end
+            + if text[line.end..].starts_with(&CRLF) {
+                2
+            } else {
+                1
+            };
+
+        // We want to put the caret on the same column as the line we just
+        // deleted from:
+        let next_line = logical_line_range(text, next_start);
+        let caret =
+            line.start + offset_at_grapheme_column(&text[next_line], column);
+
+        return Some(LineDeletion {
+            range: line.start..next_start,
+            caret_after_deletion: Utf16Offset(caret as u64),
+        });
+    }
+
+    if line.start > 0 {
+        // The last line has no following line ending. Remove the preceding
+        // ending with it. The previous line keeps its original start offset.
+        let previous_end = line.start
+            - if text[..line.start].ends_with(&CRLF) {
+                2
+            } else {
+                1
+            };
+
+        // Move the caret to the same column that we deleted from
+        let previous_line = logical_line_range(text, previous_end);
+        let caret = previous_line.start
+            + offset_at_grapheme_column(&text[previous_line], column);
+
+        return Some(LineDeletion {
+            range: previous_end..line.end,
+            caret_after_deletion: Utf16Offset(caret as u64),
+        });
+    }
+
+    // Deleting the only line leaves an empty field.
+    Some(LineDeletion {
+        range: line,
+        caret_after_deletion: Utf16Offset(0),
+    })
+}
+
+/// Find the requested grapheme's UTF-16 offset, clamping to the last
+/// grapheme on a short line or to zero on an empty line.
+///
+/// - In `"😀ab"`, column 1 points to `a` at offset 2 because the emoji uses two UTF-16 units.
+/// - In that same line, column 9 clamps to `b` at offset 3.
+/// - In `""`, every column maps to offset 0.
+fn offset_at_grapheme_column(line: &[u16], column: usize) -> usize {
+    let mut last_start = 0;
+
+    for (index, start) in GraphemeClusterSegmenter::new()
+        .segment_utf16(line)
+        .enumerate()
+    {
+        if start == line.len() {
+            // The segmenter also yields the boundary past the last grapheme
+            break;
+        }
+
+        if index == column {
+            return start;
+        }
+
+        last_start = start;
+    }
+
+    last_start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +993,53 @@ mod tests {
                     ),
                     Ok(Some(motion_range(0, expected, Inclusive)))
                 );
+            }
+        }
+    }
+
+    mod plan_line_deletion {
+        use super::*;
+        use crate::field_snapshot::FieldSnapshot;
+
+        #[test]
+        fn deletes_one_logical_line_and_preserves_the_grapheme_column() {
+            for (input, origin, deleted, caret) in [
+                ("one\ntwo\nthree", 5, 4..8, 5),
+                ("one\ntwo", 5, 3..7, 1),
+                ("one\r\ntwo\r\nthree", 6, 5..10, 6),
+                ("one\r\ntwo", 6, 3..8, 1),
+                ("one\rtwo", 2, 0..4, 2),
+                ("long\nx", 3, 0..5, 0),
+                ("😀x\na😀z", 2, 0..4, 1),
+                ("abc\ne\u{301}x", 1, 0..4, 2),
+                ("one\n\nthree", 4, 4..5, 4),
+                ("one\n", 4, 3..4, 0),
+                ("one", 1, 0..3, 0),
+                ("", 0, 0..0, 0),
+            ] {
+                let text: Vec<_> = input.encode_utf16().collect();
+                let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
+
+                let plan = plan_line_deletion(&snapshot).unwrap();
+
+                assert_eq!(plan.range, deleted, "{input:?}");
+                assert_eq!(
+                    plan.caret_after_deletion,
+                    Utf16Offset(caret),
+                    "{input:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn requires_a_collapsed_caret_on_a_grapheme_boundary() {
+            for (input, start, length) in
+                [("e\u{301}x", 1, 0), ("a\r\nb", 2, 0), ("abc", 0, 1)]
+            {
+                let text: Vec<_> = input.encode_utf16().collect();
+                let snapshot =
+                    FieldSnapshot::new(&text, start, length).unwrap();
+                assert!(plan_line_deletion(&snapshot).is_none());
             }
         }
     }
