@@ -33,7 +33,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 
 - [ ] `y{motion}` yanks a range, and `yy` yanks a whole line.
 - [ ] `p` puts the yanked text back. Pair this with yank so a tester can actually duplicate a line with `yyp`.
-- [ ] `i"` targets the contents of double quotes. Try `di"` to empty a quoted string and `ci"` to replace its contents while keeping both quotes.
+- [x] `i"` targets the contents of double quotes. Try `di"` to empty a quoted string and `ci"` to replace its contents while keeping both quotes.
 - [ ] `u` fires undo (should it just fire cmd z?)
 
 ## 4. See the range before editing

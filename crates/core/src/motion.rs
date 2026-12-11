@@ -153,10 +153,11 @@ pub(crate) enum PairTextObject {
 }
 
 impl PairTextObject {
-    /// Returns (opening, closing) character ranges for a text object
-    pub fn chars(&self) -> (char, char) {
-        match self {
-            Self::DoubleQuote => ('"', '"'),
+    fn closing_delimiter(self, opening: char) -> Option<char> {
+        match (self, opening) {
+            (Self::DoubleQuote, '"') => Some('"'),
+            (Self::DoubleQuote, '“') => Some('”'),
+            _ => None,
         }
     }
 }
@@ -193,8 +194,8 @@ pub(crate) fn inner_pair_range(
     let offsets = GraphemeClusterSegmenter::new()
         .segment_utf16(&text[line_range.clone()]);
 
-    let (start_char, end_char) = text_object.chars();
     let mut pair_positions: Vec<usize> = Vec::new();
+    let mut closing = None;
     let mut backslash_escaped = false; // track the backslashes before the char
 
     for offset in offsets {
@@ -204,22 +205,18 @@ pub(crate) fn inner_pair_range(
         let Some(decoded) = chars.next() else { break };
         let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
 
-        // Flip between which char we're scanning for:
-        let search_char = if pair_positions.len().is_multiple_of(2) {
-            start_char
-        } else {
-            end_char
-        };
-
-        if ch == search_char && !backslash_escaped {
-            pair_positions.push(position);
+        if !backslash_escaped {
+            if closing == Some(ch) {
+                pair_positions.push(position);
+                closing = None;
+            } else if closing.is_none()
+                && let Some(end) = text_object.closing_delimiter(ch)
+            {
+                pair_positions.push(position);
+                closing = Some(end);
+            }
         }
-
-        if ch == '\\' {
-            backslash_escaped = !backslash_escaped;
-        } else {
-            backslash_escaped = false;
-        }
+        backslash_escaped = ch == '\\' && !backslash_escaped;
     }
 
     let (pairs, _) = pair_positions.as_chunks::<2>();
@@ -1355,7 +1352,25 @@ mod tests {
             Some((1, 10))
         );
         case!(empty_line, "|", 1, None);
-        case!(no_ascii_double_quotes, "‘x’ |“y”", 1, None);
+        case!(single_quotes_only, "‘|x’", 1, None);
+        case!(smart_opening, "‘x’ |“y”", 1, Some((5, 6)));
+        case!(smart_count, "😀 “h|i”", 4, Some((3, 7)));
+        case!(smart_empty, "a |“”", 1, Some((3, 3)));
+        case!(smart_split_pair, "“|x\ny”", 1, None);
+        case!(
+            smart_after_straight,
+            r#""one" and “t|wo”"#,
+            1,
+            Some((11, 14))
+        );
+        case!(
+            straight_after_smart,
+            r#"“one” and "t|wo""#,
+            1,
+            Some((11, 14))
+        );
+        case!(smart_requires_matching_close, r#"“|abc""#, 1, None);
+        case!(escaped_smart_close, r#"“a\”|b”"#, 1, Some((1, 5)));
         case!(unmatched_quote, r#""|abc"#, 1, None);
         case!(unmatched_last_quote, r#""one" then |"two"#, 1, None);
         case!(inside_after_empty_pair, r#"""what|ever""#, 1, Some((2, 10)));
