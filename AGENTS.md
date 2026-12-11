@@ -8,6 +8,10 @@ We've done a lot of deep research based on my prior work in this area. See @docs
 
 See: @docs/LINEAR.md for more guidance. Always use the Linear MCP.
 
+# Running tests
+
+- We use `cargo nextest run` to run the entire Rust suite
+
 # Rust and platform responsibilities
 
 - Rust owns Vim key interpretation, command buffering/counts, modes, selection policy and operation sequencing. Platform adapters forward neutral key inputs and platform facts, not pre-parsed Vim commands.

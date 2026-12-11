@@ -121,6 +121,7 @@ in
     [
       bazelWithAppleTools
       bazel-buildtools
+      cargo-nextest
       just
       python3
       xcodeSelect
