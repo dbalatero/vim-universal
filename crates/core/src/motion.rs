@@ -569,9 +569,29 @@ pub(crate) fn find_char_position(
         FindDirection::Backward => matches.len() - occurrence,
     };
 
+    let matched = matches[index];
+    let destination = match landing {
+        FindLanding::OnTarget => matched,
+        FindLanding::BeforeTarget => {
+            let boundaries =
+                segmenter.segment_utf16(line).map(|i| line_start + i);
+
+            match direction {
+                FindDirection::Forward => boundaries
+                    .take_while(|&i| i < matched)
+                    .last()
+                    .unwrap_or(origin_index),
+                FindDirection::Backward => boundaries
+                    .into_iter()
+                    .find(|&i| i > matched)
+                    .unwrap_or(origin_index),
+            }
+        }
+    };
+
     Ok(Some(MotionRange {
         origin,
-        destination: Utf16Offset(matches[index] as u64),
+        destination: Utf16Offset(destination as u64),
         kind: match direction {
             FindDirection::Forward => MotionRangeKind::char_inclusive(),
             FindDirection::Backward => MotionRangeKind::char_exclusive(),
@@ -1228,6 +1248,120 @@ mod tests {
 
     mod find_char_position {
         use super::*;
+
+        mod till {
+            use super::*;
+            use FindDirection::{Backward, Forward};
+
+            fn check(
+                input: &str,
+                origin: u64,
+                target: char,
+                direction: FindDirection,
+                count: usize,
+                expected: Option<MotionRange>,
+            ) {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let result = find_char_position(
+                    &text,
+                    Utf16Offset(origin),
+                    target,
+                    direction,
+                    FindLanding::BeforeTarget,
+                    count,
+                );
+
+                assert_eq!(result, Ok(expected), "{direction:?} on {input:?}");
+            }
+
+            #[test]
+            fn forward_stops_on_the_whole_grapheme_before_the_match() {
+                // The emoji starts at offset 4 on the second logical line.
+                check(
+                    "x\r\na👩‍💻,",
+                    3,
+                    ',',
+                    Forward,
+                    1,
+                    Some(motion_range(3, 4, Inclusive)),
+                );
+            }
+
+            #[test]
+            fn backward_skips_the_entire_matched_grapheme() {
+                // The ASCII target matches the base of the accented e.
+                check(
+                    "x\r\ne\u{301}ab",
+                    6,
+                    'e',
+                    Backward,
+                    1,
+                    Some(motion_range(6, 5, Exclusive)),
+                );
+            }
+
+            #[test]
+            fn forward_adjacent_target_returns_an_inclusive_stationary_range() {
+                check(
+                    "a,",
+                    0,
+                    ',',
+                    Forward,
+                    1,
+                    Some(motion_range(0, 0, Inclusive)),
+                );
+            }
+
+            #[test]
+            fn backward_adjacent_target_returns_an_exclusive_stationary_range()
+            {
+                check(
+                    ",a",
+                    1,
+                    ',',
+                    Backward,
+                    1,
+                    Some(motion_range(1, 1, Exclusive)),
+                );
+            }
+
+            #[test]
+            fn forward_count_skips_the_target_under_the_cursor() {
+                check(
+                    ",a,b,",
+                    0,
+                    ',',
+                    Forward,
+                    2,
+                    Some(motion_range(0, 3, Inclusive)),
+                );
+            }
+
+            #[test]
+            fn backward_count_skips_the_target_under_the_cursor() {
+                check(
+                    ",a,b,",
+                    4,
+                    ',',
+                    Backward,
+                    2,
+                    Some(motion_range(4, 1, Exclusive)),
+                );
+            }
+
+            #[test]
+            fn insufficient_matches_on_the_line_return_none() {
+                for ending in ["\n", "\r", "\r\n"] {
+                    let input = format!(",a{ending}b,");
+                    let last = input.len() as u64 - 1;
+
+                    check(&input, 1, ',', Forward, 1, None);
+                    check(&input, last - 1, ',', Backward, 1, None);
+                    check(&input, last, 'b', Backward, 2, None);
+                }
+            }
+        }
 
         #[test]
         fn backward_find_requires_enough_matches() {
