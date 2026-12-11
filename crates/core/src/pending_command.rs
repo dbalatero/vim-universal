@@ -108,46 +108,10 @@ impl PendingCommand {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
                     Key::Character('c') => {
-                        match self.pending_operator.take() {
-                            None => self.begin_operator(VimOperator::Change),
-                            Some(pending) => {
-                                *self = Self::new();
-
-                                match pending.operator {
-                                    VimOperator::Change => {
-                                        VimParseResult::Complete(VimCommand::Operate {
-                                            operator: VimOperator::Change,
-                                            target: OperatorTarget::CurrentLines {
-                                                count,
-                                            },
-                                        })
-                                    }
-                                    VimOperator::Delete => {
-                                        VimParseResult::Unsupported
-                                    }
-                                }
-                            }
-                        }
+                        self.handle_operator(VimOperator::Change, count)
                     }
                     Key::Character('d') => {
-                        match self.pending_operator.take() {
-                            None => self.begin_operator(VimOperator::Delete),
-                            Some(pending) => {
-                                *self = Self::new();
-
-                                match pending.operator {
-                                    VimOperator::Delete => {
-                                        VimParseResult::Complete(VimCommand::Operate {
-                                            operator: VimOperator::Delete,
-                                            target: OperatorTarget::CurrentLines { count },
-                                        })
-                                    }
-                                    VimOperator::Change => {
-                                        VimParseResult::Unsupported
-                                    }
-                                }
-                            }
-                        }
+                        self.handle_operator(VimOperator::Delete, count)
                     }
                     Key::Character('e') => {
                         self.complete_motion(VimMotion::WordEnd { count })
@@ -213,10 +177,23 @@ impl PendingCommand {
         VimParseResult::Pending
     }
 
-    fn begin_operator(&mut self, operator: VimOperator) -> VimParseResult {
+    fn handle_operator(
+        &mut self,
+        operator: VimOperator,
+        count: u32,
+    ) -> VimParseResult {
+        if let Some(pending) = &self.pending_operator {
+            if pending.operator == operator {
+                return self.complete_motion(VimMotion::CurrentLines { count });
+            }
+
+            *self = Self::new();
+            return VimParseResult::Unsupported;
+        }
+
         self.pending_operator = Some(PendingOperator {
             operator,
-            // Move the accumlated count into this pending operator, so we can
+            // Move the accumulated count into this pending operator, so we can
             // build an (optional) separate count for the target/motion
             // afterwards.
             count: self.count.take(),
@@ -228,7 +205,7 @@ impl PendingCommand {
         let command = match self.pending_operator.take() {
             Some(pending) => VimCommand::Operate {
                 operator: pending.operator,
-                target: OperatorTarget::Motion(motion),
+                motion,
             },
             None => VimCommand::Move(motion),
         };
@@ -260,7 +237,7 @@ impl PendingCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum VimOperator {
     Change,
     Delete,
@@ -269,6 +246,10 @@ pub(crate) enum VimOperator {
 /// A motion that can move the caret or supply a range to an operator.
 #[derive(Debug)]
 pub(crate) enum VimMotion {
+    // dd, cc
+    CurrentLines {
+        count: u32,
+    },
     // b
     WordBackward {
         count: u32,
@@ -293,12 +274,6 @@ pub(crate) enum VimMotion {
     },
 }
 
-#[derive(Debug)]
-pub(crate) enum OperatorTarget {
-    Motion(VimMotion),
-    CurrentLines { count: u32 },
-}
-
 /// A complete Vim editing intent.
 #[derive(Debug)]
 pub(crate) enum VimCommand {
@@ -309,7 +284,7 @@ pub(crate) enum VimCommand {
 
     Operate {
         operator: VimOperator,
-        target: OperatorTarget,
+        motion: VimMotion,
     },
 }
 
@@ -348,9 +323,7 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    target: OperatorTarget::Motion(VimMotion::WordForward {
-                        count: 1
-                    }),
+                    motion: VimMotion::WordForward { count: 1 },
                 })
             ));
         }
@@ -388,7 +361,7 @@ mod tests {
                         result,
                         VimParseResult::Complete(VimCommand::Operate {
                             operator: VimOperator::Delete,
-                            target: OperatorTarget::Motion(VimMotion::WordForward { count }),
+                            motion: VimMotion::WordForward { count },
                         }) if count == expected_count
                     ),
                     "expected {prefix}w to delete with count {expected_count}, but got {result:?}"
@@ -421,7 +394,7 @@ mod tests {
         }
 
         #[test]
-        fn cc_completes_change_with_current_lines_target() {
+        fn cc_completes_change_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
             let prefix = pending.handle_key(Key::Character('c'));
 
@@ -433,7 +406,7 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    target: OperatorTarget::CurrentLines { count: 1 },
+                    motion: VimMotion::CurrentLines { count: 1 },
                 })
             ));
 
@@ -441,7 +414,7 @@ mod tests {
         }
 
         #[test]
-        fn counted_cc_completes_change_with_current_lines_target() {
+        fn counted_cc_completes_change_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
             let count = pending.handle_key(Key::Character('9'));
             assert!(matches!(count, VimParseResult::Pending));
@@ -457,7 +430,7 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    target: OperatorTarget::CurrentLines { count: 9 },
+                    motion: VimMotion::CurrentLines { count: 9 },
                 })
             ));
 
@@ -465,7 +438,7 @@ mod tests {
         }
 
         #[test]
-        fn dd_completes_delete_with_current_lines_target() {
+        fn dd_completes_delete_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
             let prefix = pending.handle_key(Key::Character('d'));
 
@@ -477,7 +450,7 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    target: OperatorTarget::CurrentLines { count: 1 },
+                    motion: VimMotion::CurrentLines { count: 1 },
                 })
             ));
 
@@ -485,27 +458,49 @@ mod tests {
         }
 
         #[test]
-        fn counted_dd_completes_delete_with_current_lines_target() {
+        fn counted_dd_completes_delete_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
-            let count = pending.handle_key(Key::Character('9'));
+            let count = pending.handle_key(Key::Character('2'));
             assert!(matches!(count, VimParseResult::Pending));
-            assert_eq!(pending.display_text(), "9");
+            assert_eq!(pending.display_text(), "2");
 
             let prefix = pending.handle_key(Key::Character('d'));
 
             assert!(matches!(prefix, VimParseResult::Pending));
-            assert_eq!(pending.display_text(), "9d");
+            assert_eq!(pending.display_text(), "2d");
 
+            pending.handle_key(Key::Character('3'));
             let result = pending.handle_key(Key::Character('d'));
             assert!(matches!(
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    target: OperatorTarget::CurrentLines { count: 9 },
+                    motion: VimMotion::CurrentLines { count: 6 },
                 })
             ));
 
             assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn mixed_operators_clear_both_counts_and_the_pending_operator() {
+            for (first, second) in [('d', 'c'), ('c', 'd')] {
+                let mut pending = PendingCommand::new();
+                for key in ['2', first, '3'] {
+                    pending.handle_key(Key::Character(key));
+                }
+
+                let result = pending.handle_key(Key::Character(second));
+
+                assert!(matches!(result, VimParseResult::Unsupported));
+                assert!(pending.display_text().is_empty());
+                assert!(matches!(
+                    pending.handle_key(Key::Character('w')),
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::WordForward { count: 1 }
+                    ))
+                ));
+            }
         }
 
         #[test]
@@ -664,10 +659,10 @@ mod tests {
                         result,
                         VimParseResult::Complete(VimCommand::Operate {
                             operator: VimOperator::Delete,
-                            target: OperatorTarget::Motion(VimMotion::Line {
+                            motion: VimMotion::Line {
                                 motion,
                                 count: 1,
-                            }),
+                            },
                         }) if motion == expected
                     ),
                     "expected d{key} to delete with {expected:?}, but got {result:?}"
@@ -688,10 +683,10 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    target: OperatorTarget::Motion(VimMotion::Line {
+                    motion: VimMotion::Line {
                         motion: LineMotion::Start,
                         count: 1,
-                    }),
+                    },
                 })
             ));
             assert_eq!(pending.display_text(), "");

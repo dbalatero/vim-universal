@@ -20,8 +20,7 @@ use crate::motion::{
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    OperatorTarget, PendingCommand, VimCommand, VimMotion, VimOperator,
-    VimParseResult,
+    PendingCommand, VimCommand, VimMotion, VimOperator, VimParseResult,
 };
 
 struct QueuedInput {
@@ -983,7 +982,7 @@ fn resolve_command_range(
     let motion = match command {
         VimCommand::Operate {
             operator: VimOperator::Change,
-            target: OperatorTarget::Motion(VimMotion::WordForward { count }),
+            motion: VimMotion::WordForward { count },
         } if is_nonblank_at(text, origin) => {
             // On a nonblank, `cw` counts word ends, including one under the cursor.
             return word_end_position(
@@ -995,24 +994,17 @@ fn resolve_command_range(
             .map(Some)
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
-        VimCommand::Move(motion)
-        | VimCommand::Operate {
-            target: OperatorTarget::Motion(motion),
-            ..
-        } => motion,
-        VimCommand::Operate {
-            target: OperatorTarget::CurrentLines { count },
-            ..
-        } => {
-            return current_lines_range(snapshot, *count)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
-        }
+        VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
         VimCommand::EnterInsertMode => {
             unreachable!("entering Insert mode does not request a snapshot");
         }
     };
 
     match motion {
+        VimMotion::CurrentLines { count } => {
+            current_lines_range(snapshot, *count)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
         VimMotion::WordBackward { count } => {
             word_backward_position(text, origin, *count as usize)
                 .map(Some)
