@@ -1,6 +1,6 @@
 use crate::{
     key::Key,
-    motion::{FindDirection, FindLanding, LineMotion},
+    motion::{FindDirection, FindLanding, LineMotion, PairTextObject},
 };
 
 enum PendingCommandState {
@@ -210,6 +210,13 @@ impl PendingCommand {
                 })
             }
             PendingCommandState::AwaitInnerTextObject => match key {
+                Key::Character('"') => {
+                    let count = self.effective_count();
+                    self.complete_motion(VimMotion::InnerPair {
+                        count,
+                        object: PairTextObject::DoubleQuote,
+                    })
+                }
                 Key::Character('w') => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerWord { count })
@@ -333,6 +340,10 @@ pub(crate) enum VimMotion {
         count: u32,
         motion: LineMotion,
     },
+    InnerPair {
+        object: PairTextObject,
+        count: u32,
+    },
     InnerWord {
         count: u32,
     },
@@ -391,6 +402,46 @@ mod tests {
 
     mod handle_key {
         use super::*;
+
+        #[test]
+        fn double_quote_completes_the_pending_inner_pair_operator() {
+            for (prefix, expected_operator, expected_count) in [
+                ("di", VimOperator::Delete, 1),
+                ("ci", VimOperator::Change, 1),
+                ("2d3i", VimOperator::Delete, 6),
+                ("c4i", VimOperator::Change, 4),
+            ] {
+                let mut pending = PendingCommand::new();
+                for key in prefix.chars() {
+                    assert!(matches!(
+                        pending.handle_key(Key::Character(key)),
+                        VimParseResult::Pending
+                    ));
+                }
+                assert_eq!(pending.display_text(), prefix);
+
+                let result = pending.handle_key(Key::Character('"'));
+
+                let VimParseResult::Complete(VimCommand::Operate {
+                    operator,
+                    motion: VimMotion::InnerPair { object, count },
+                }) = result
+                else {
+                    panic!(
+                        "expected an inner pair operator for {prefix}\", got {result:?}"
+                    );
+                };
+                assert_eq!(
+                    (operator, object, count),
+                    (
+                        expected_operator,
+                        PairTextObject::DoubleQuote,
+                        expected_count
+                    )
+                );
+                assert!(pending.display_text().is_empty());
+            }
+        }
 
         #[test]
         fn cw_completes_change_with_word_forward_motion() {

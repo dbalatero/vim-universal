@@ -15,8 +15,8 @@ use crate::key::Key;
 use crate::motion::{
     FindLanding, MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset,
     WordEndSearch, caret_grapheme_column, chars_under_cursor_range,
-    current_lines_range, find_char_position, inner_word_range,
-    line_motion_range, logical_line_range, plan_line_change,
+    current_lines_range, find_char_position, inner_pair_range,
+    inner_word_range, line_motion_range, logical_line_range, plan_line_change,
     plan_line_deletion, word_backward_position, word_end_position,
     word_forward_position,
 };
@@ -917,6 +917,11 @@ impl FieldSession {
                     }
                 };
 
+                if deletion.is_empty() {
+                    let caret_after_deletion = Some(range.origin);
+                    return (deletion, caret_after_deletion);
+                }
+
                 // Deleting through the end of a line leaves the caret just past
                 // the surviving text. In Normal mode, move it onto the last
                 // grapheme if the line still has one.
@@ -1113,6 +1118,10 @@ fn resolve_command_range(
             preferred_column,
         )
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+        VimMotion::InnerPair { count, object } => {
+            inner_pair_range(text, origin, *object, *count as usize)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
         VimMotion::InnerWord { count } => {
             inner_word_range(text, origin, *count as usize)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
@@ -3149,7 +3158,7 @@ mod tests {
             }
         }
 
-        mod inner_word_examples {
+        mod inner_text_object_examples {
             use super::*;
 
             fn check(keys: &str, before: &str, after: &str, mode: Mode) {
@@ -3169,13 +3178,13 @@ mod tests {
                     );
                     assert_eq!(update.failure, None, "{case}, key {key}");
 
-                    if key == 'w' {
+                    if matches!(key, 'w' | '"') {
                         assert!(
                             matches!(
                                 update.requests.as_slice(),
                                 [PlatformRequest::ReadFieldSnapshot { .. }]
                             ),
-                            "{case}: expected snapshot after w, got {:?}",
+                            "{case}: expected snapshot after {key}, got {:?}",
                             update.requests
                         );
                     } else {
@@ -3273,6 +3282,56 @@ mod tests {
             example!(count_next_word, "d3iw", "o|ne   two!", "|!", Normal);
             example!(count_across_line_break, "d2iw", "on|e\ntwo", "|", Normal);
             example!(count_next_indent, "d2iw", "on|e\n  two", "|two", Normal);
+
+            example!(
+                delete_inner_quote,
+                "di\"",
+                r#"say "he|llo""#,
+                r#"say "|""#,
+                Normal
+            );
+            example!(
+                change_inner_quote,
+                "ci\"",
+                r#"say "he|llo""#,
+                r#"say "|""#,
+                Insert
+            );
+            example!(
+                counted_delete_inner_quote,
+                "2di\"",
+                r#""o|ne" "two""#,
+                r#"| "two""#,
+                Normal
+            );
+            example!(
+                delete_empty_quote,
+                "di\"",
+                r#"a |"" z"#,
+                r#"a "|" z"#,
+                Normal
+            );
+            example!(
+                change_empty_quote,
+                "ci\"",
+                r#"a |"" z"#,
+                r#"a "|" z"#,
+                Insert
+            );
+            example!(
+                delete_quote_on_another_line,
+                "di\"",
+                "|x\n\"two\"",
+                "|x\n\"two\"",
+                Normal
+            );
+            example!(
+                change_quote_on_another_line,
+                "ci\"",
+                "|x\n\"two\"",
+                "|x\n\"two\"",
+                Normal
+            );
         }
 
         #[test]
