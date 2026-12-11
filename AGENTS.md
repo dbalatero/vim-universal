@@ -39,10 +39,14 @@ Take one small step at a time. Give me room to propose an approach, explain unfa
 - Separate current-PR work from follow-up PRs so the checklist does not silently expand to the whole ticket. Mark implementation and verification separately; do not mark work done based only on an acknowledgment like "ok".
 - Keep this checklist in conversation unless I ask for a file or ticket update. Show the full current-PR checklist each time an item is checked off and whenever I ask for it.
 
-# Vim motions
+# Iterating on Vim motions
 
 - When chatting about motions, use a | to denote where the caret position is, e.g. "o|ne" has the cursor before the n
 - Use `nvim` directly to verify behavior of motions and help generate test case coverage
+- Check the `nvim` `:help` docs on motions to read about edge cases and help determine whether its characterwise vs linewise
+- Check motion behavior against the `c` and `d` flavors to see if change vs delete changes anything
+- Always check motion behavior with count prefixes (`4dw`)
+- Always check motion behavior across newlines to see if it only operates on a single line, or if it crosses line boundaries
 
 # Quizzing and tutoring
 
