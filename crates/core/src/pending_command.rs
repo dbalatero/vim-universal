@@ -6,6 +6,7 @@ use crate::{
 enum PendingCommandState {
     ReadingCommand,
     AwaitFindTarget { direction: FindDirection },
+    AwaitInnerTextObject,
 }
 
 struct PendingOperator {
@@ -56,6 +57,7 @@ impl PendingCommand {
                     FindDirection::Backward => "F",
                 }
             }
+            PendingCommandState::AwaitInnerTextObject => "i",
         };
 
         if let Some(pending) = &self.pending_operator {
@@ -128,10 +130,15 @@ impl PendingCommand {
                             motion: LineMotion::Left,
                         })
                     }
-                    Key::Character('i') => {
-                        *self = Self::new();
-                        VimParseResult::Complete(VimCommand::EnterInsertMode)
-                    }
+                    Key::Character('i') => match self.pending_operator {
+                        None => {
+                            *self = Self::new();
+                            VimParseResult::Complete(
+                                VimCommand::EnterInsertMode,
+                            )
+                        }
+                        Some(_) => self.await_inner_text_object(),
+                    },
                     Key::Character('j') => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -178,6 +185,16 @@ impl PendingCommand {
                     target,
                 })
             }
+            PendingCommandState::AwaitInnerTextObject => match key {
+                Key::Character('w') => {
+                    let count = self.effective_count();
+                    self.complete_motion(VimMotion::InnerWord { count })
+                }
+                _ => {
+                    *self = Self::new();
+                    VimParseResult::Unsupported
+                }
+            },
         }
     }
 
@@ -186,6 +203,11 @@ impl PendingCommand {
         direction: FindDirection,
     ) -> VimParseResult {
         self.state = PendingCommandState::AwaitFindTarget { direction };
+        VimParseResult::Pending
+    }
+
+    fn await_inner_text_object(&mut self) -> VimParseResult {
+        self.state = PendingCommandState::AwaitInnerTextObject;
         VimParseResult::Pending
     }
 
@@ -283,6 +305,9 @@ pub(crate) enum VimMotion {
     Line {
         count: u32,
         motion: LineMotion,
+    },
+    InnerWord {
+        count: u32,
     },
 }
 
