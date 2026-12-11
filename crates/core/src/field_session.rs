@@ -13,12 +13,11 @@ use crate::field_session_protocol::{
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
-    FindLanding, MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset,
-    WordEndSearch, caret_grapheme_column, chars_under_cursor_range,
-    current_lines_range, find_char_position, inner_pair_range,
-    inner_word_range, line_motion_range, logical_line_range, plan_line_change,
-    plan_line_deletion, word_backward_position, word_end_position,
-    word_forward_position,
+    MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
+    caret_grapheme_column, chars_under_cursor_range, current_lines_range,
+    find_char_position, inner_pair_range, inner_word_range, line_motion_range,
+    logical_line_range, plan_line_change, plan_line_deletion,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -1142,6 +1141,7 @@ mod tests {
     use super::test_support::supported_field_facts;
     use super::*;
     use crate::field_session_protocol::{CompositionState, Modifiers};
+    use crate::motion::FindLanding;
 
     mod normal_entry_flow {
         use super::*;
