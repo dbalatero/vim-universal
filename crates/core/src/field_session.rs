@@ -15,8 +15,9 @@ use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
     caret_grapheme_column, current_lines_range, find_char_position,
-    line_motion_range, plan_line_change, plan_line_deletion,
-    word_backward_position, word_end_position, word_forward_position,
+    inner_word_range, line_motion_range, logical_line_range, plan_line_change,
+    plan_line_deletion, word_backward_position, word_end_position,
+    word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -905,7 +906,37 @@ impl FieldSession {
                     range.destination,
                     endpoint,
                 );
-                (deletion, None)
+
+                let ends_at_line_end = match text.get(deletion.end) {
+                    None => true,
+                    Some(&unit) => {
+                        unit == u16::from(b'\n') || unit == u16::from(b'\r')
+                    }
+                };
+
+                // Deleting through the end of a line leaves the caret just past
+                // the surviving text. In Normal mode, move it onto the last
+                // grapheme if the line still has one.
+                if matches!(operator, VimOperator::Delete)
+                    && !deletion.is_empty()
+                    && ends_at_line_end
+                {
+                    let line_start =
+                        logical_line_range(text, deletion.start).start;
+                    let surviving_prefix = &text[line_start..deletion.start];
+
+                    let caret_after_deletion = GraphemeClusterSegmenter::new()
+                        .segment_utf16(surviving_prefix)
+                        .take_while(|&offset| offset < surviving_prefix.len())
+                        .last()
+                        .map(|offset| {
+                            Utf16Offset((line_start + offset) as u64)
+                        });
+
+                    (deletion, caret_after_deletion)
+                } else {
+                    (deletion, None)
+                }
             }
             MotionRangeKind::Linewise => {
                 let plan = match operator {
@@ -1077,6 +1108,10 @@ fn resolve_command_range(
             preferred_column,
         )
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+        VimMotion::InnerWord { count } => {
+            inner_word_range(text, origin, *count as usize)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
     }
 }
 
@@ -3027,6 +3062,132 @@ mod tests {
                     ..
                 }]
             ));
+        }
+
+        mod inner_word_examples {
+            use super::*;
+
+            fn check(keys: &str, before: &str, after: &str, mode: Mode) {
+                let case =
+                    format!("{keys} on {before:?} => {after:?} in {mode:?}");
+                eprintln!("{case}");
+                let mut field = FakeField::from_marked_text(before);
+                let mut session = normal_session();
+
+                for (id, key) in (1..).zip(keys.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    let mut update = response.update;
+                    assert_eq!(
+                        response.decision,
+                        KeyHandlingDecision::Consume,
+                        "{case}, key {key}"
+                    );
+                    assert_eq!(update.failure, None, "{case}, key {key}");
+
+                    if key == 'w' {
+                        assert!(
+                            matches!(
+                                update.requests.as_slice(),
+                                [PlatformRequest::ReadFieldSnapshot { .. }]
+                            ),
+                            "{case}: expected snapshot after w, got {:?}",
+                            update.requests
+                        );
+                    } else {
+                        assert!(
+                            update.requests.is_empty(),
+                            "{case}: prefix {key} requested work"
+                        );
+                        assert_eq!(
+                            update.ui_state.mode,
+                            Mode::Normal,
+                            "{case}: prefix {key}"
+                        );
+                    }
+
+                    while !update.requests.is_empty() {
+                        let [request] =
+                            update.requests.try_into().expect(&case);
+                        update = field.fulfill(&mut session, request);
+                        assert_eq!(update.failure, None, "{case}");
+                    }
+                }
+
+                assert_eq!(
+                    (field.marked_text(), session.ui_state().mode),
+                    (after.to_owned(), mode),
+                    "{case}"
+                );
+            }
+
+            // Each row is a separate cargo test so one failure can't hide later examples.
+            macro_rules! example {
+                ($name:ident, $keys:literal, $before:literal, $after:literal, $mode:ident) => {
+                    #[test]
+                    fn $name() {
+                        check($keys, $before, $after, Mode::$mode);
+                    }
+                };
+            }
+
+            example!(
+                delete_inside_word,
+                "diw",
+                "say (he|llo), please",
+                "say (|), please",
+                Normal
+            );
+            example!(
+                change_inside_word,
+                "ciw",
+                "say (he|llo), please",
+                "say (|), please",
+                Insert
+            );
+            example!(delete_spaces, "diw", "one |  two", "one|two", Normal);
+            example!(change_spaces, "ciw", "one |  two", "one|two", Insert);
+            example!(
+                delete_mixed_blanks,
+                "diw",
+                "one |\t two",
+                "one|two",
+                Normal
+            );
+            example!(delete_punctuation, "diw", "foo:|:bar", "foo|bar", Normal);
+            example!(
+                delete_underscore_word,
+                "diw",
+                "foo|_bar baz",
+                "| baz",
+                Normal
+            );
+            example!(delete_emoji_run, "diw", "a|😀😀b", "a|b", Normal);
+            example!(delete_final_word, "diw", "one t|wo", "one| ", Normal);
+            example!(change_final_word, "ciw", "one t|wo", "one |", Insert);
+            example!(
+                delete_on_empty_line,
+                "diw",
+                "one\n|\ntwo",
+                "one\n|\ntwo",
+                Normal
+            );
+            example!(
+                change_on_empty_line,
+                "ciw",
+                "one\n|\ntwo",
+                "one\n|\ntwo",
+                Insert
+            );
+            example!(
+                count_intervening_spaces,
+                "d2iw",
+                "o|ne   two!",
+                "|two!",
+                Normal
+            );
+            example!(count_next_word, "d3iw", "o|ne   two!", "|!", Normal);
+            example!(count_across_line_break, "d2iw", "on|e\ntwo", "|", Normal);
+            example!(count_next_indent, "d2iw", "on|e\n  two", "|two", Normal);
         }
 
         mod vertical_motion {

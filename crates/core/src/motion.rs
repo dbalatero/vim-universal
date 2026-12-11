@@ -110,6 +110,96 @@ pub(crate) enum WordEndSearch {
     AtOrAfterOrigin, // for cw on a non-blank
 }
 
+/// For `iw`, the motion origin is the start of the text object and the
+/// destination is its exclusive end. The input origin is the caret.
+pub(crate) fn inner_word_range(
+    text: &[u16],
+    origin: Utf16Offset,
+    count: usize,
+) -> Result<Option<MotionRange>, WordMotionError> {
+    if count == 0 {
+        return Err(WordMotionError::InvalidCount);
+    }
+
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    }
+
+    let origin_index = usize::try_from(origin.0)
+        .map_err(|_| WordMotionError::InvalidOrigin)?;
+    if !GraphemeClusterSegmenter::new()
+        .segment_utf16(text)
+        .any(|offset| offset == origin_index)
+    {
+        return Err(WordMotionError::InvalidOrigin);
+    }
+
+    let start_line_range = logical_line_range(text, origin_index);
+
+    // Handle single count on an empty line
+    if count == 1 && start_line_range.is_empty() {
+        return Ok(Some(MotionRange {
+            origin,
+            destination: origin,
+            kind: MotionRangeKind::char_exclusive(),
+        }));
+    }
+
+    let mut remaining = count;
+    let mut previous_class: Option<WordClass> = None;
+    let mut run_start = start_line_range.start;
+    let mut range_start: Option<usize> = None;
+
+    let offsets = GraphemeClusterSegmenter::new()
+        .segment_utf16(&text[start_line_range.start..]);
+
+    for offset in offsets {
+        let position = start_line_range.start + offset;
+
+        let mut chars = char::decode_utf16(text[position..].iter().copied());
+        let Some(decoded) = chars.next() else { break };
+        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+
+        let class = WordClass::of(ch);
+
+        if previous_class != Some(class) {
+            if let Some(start) = range_start
+                // When 2diw crosses a \n boundary, we don't want to count the
+                // line break as one of the 2 `iw` values - we just want to
+                // keep going, to match Vim behavior
+                && previous_class != Some(WordClass::LineBreak)
+            {
+                remaining -= 1;
+
+                if remaining == 0 {
+                    return Ok(Some(MotionRange {
+                        origin: Utf16Offset(start as u64),
+                        destination: Utf16Offset(position as u64),
+                        kind: MotionRangeKind::char_exclusive(),
+                    }));
+                }
+            }
+
+            run_start = position;
+            previous_class = Some(class);
+        }
+
+        if position == origin_index {
+            range_start = Some(run_start);
+        }
+    }
+
+    if remaining > 1 {
+        return Ok(None);
+    }
+
+    Ok(range_start.map(|start| MotionRange {
+        origin: Utf16Offset(start as u64),
+        destination: Utf16Offset(text.len() as u64),
+        kind: MotionRangeKind::char_exclusive(),
+    }))
+}
+
 pub(crate) fn word_backward_position(
     text: &[u16],
     origin: Utf16Offset,
@@ -945,6 +1035,65 @@ mod tests {
             origin: Utf16Offset(origin),
             destination: Utf16Offset(destination),
             kind: MotionRangeKind::Linewise,
+        }
+    }
+
+    mod inner_word_range {
+        use super::*;
+
+        #[test]
+        fn validates_count_text_and_origin() {
+            use WordMotionError::{InvalidCount, InvalidOrigin, InvalidUtf16};
+
+            for (case, text, origin, count, expected) in [
+                ("zero count", vec![], 0, 0, InvalidCount),
+                (
+                    "unpaired high surrogate",
+                    vec![0x61, 0xd800],
+                    0,
+                    1,
+                    InvalidUtf16,
+                ),
+                ("unpaired low surrogate", vec![0xdc00], 0, 1, InvalidUtf16),
+                ("past EOF", vec![0x61], 2, 1, InvalidOrigin),
+                (
+                    "inside surrogate pair",
+                    vec![0xd83d, 0xde00],
+                    1,
+                    1,
+                    InvalidOrigin,
+                ),
+                (
+                    "inside combining sequence",
+                    vec![0x65, 0x301],
+                    1,
+                    1,
+                    InvalidOrigin,
+                ),
+                ("inside CRLF", vec![13, 10], 1, 1, InvalidOrigin),
+            ] {
+                let result =
+                    inner_word_range(&text, Utf16Offset(origin), count);
+
+                assert_eq!(
+                    result,
+                    Err(expected),
+                    "{case}: {text:x?}, offset {origin}, count {count}"
+                );
+            }
+        }
+
+        #[test]
+        fn selects_the_whole_punctuation_run() {
+            let text: Vec<u16> = "foo::bar".encode_utf16().collect();
+
+            let result = inner_word_range(&text, Utf16Offset(4), 1);
+
+            assert_eq!(
+                result,
+                Ok(Some(motion_range(3, 5, Exclusive))),
+                "iw on foo:|:bar"
+            );
         }
     }
 
