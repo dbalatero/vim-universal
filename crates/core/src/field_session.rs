@@ -3298,6 +3298,20 @@ mod tests {
                 Insert
             );
             example!(
+                delete_smart_quote,
+                "di\"",
+                "say “he|llo”",
+                "say “|”",
+                Normal
+            );
+            example!(
+                change_empty_smart_quote,
+                "ci\"",
+                "say |“”",
+                "say “|”",
+                Insert
+            );
+            example!(
                 counted_delete_inner_quote,
                 "2di\"",
                 r#""o|ne" "two""#,
