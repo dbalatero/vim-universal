@@ -465,6 +465,12 @@ pub(crate) enum FindDirection {
     Backward,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindLanding {
+    OnTarget,     // f motion
+    BeforeTarget, // t motion
+}
+
 /// An offset measured in UTF-16 code units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Utf16Offset(pub(crate) u64);
@@ -500,6 +506,7 @@ pub(crate) fn find_char_position(
     origin: Utf16Offset,
     target: char,
     direction: FindDirection,
+    landing: FindLanding,
     occurrence: usize,
 ) -> Result<Option<MotionRange>, FindCharPositionError> {
     if occurrence == 0 {
@@ -1231,6 +1238,7 @@ mod tests {
                 Utf16Offset(4),
                 'e',
                 FindDirection::Backward,
+                FindLanding::OnTarget,
                 3,
             );
 
@@ -1246,6 +1254,7 @@ mod tests {
                 Utf16Offset(6),
                 'e',
                 FindDirection::Backward,
+                FindLanding::OnTarget,
                 3,
             );
 
@@ -1261,6 +1270,7 @@ mod tests {
                 Utf16Offset(0),
                 'e',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 2,
             );
 
@@ -1276,6 +1286,7 @@ mod tests {
                 Utf16Offset(0),
                 'e',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 1,
             );
 
@@ -1291,6 +1302,7 @@ mod tests {
                 Utf16Offset(0),
                 'e',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 1,
             );
 
@@ -1307,6 +1319,7 @@ mod tests {
                 Utf16Offset(0),
                 'e',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 1,
             );
 
@@ -1324,6 +1337,7 @@ mod tests {
                 Utf16Offset(0),
                 'e',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 1,
             );
 
@@ -1340,6 +1354,7 @@ mod tests {
                 Utf16Offset(1),
                 'x',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 1,
             );
 
@@ -1355,6 +1370,7 @@ mod tests {
                 Utf16Offset(3),
                 'e',
                 FindDirection::Forward,
+                FindLanding::OnTarget,
                 1,
             );
 
@@ -1370,6 +1386,7 @@ mod tests {
                     Utf16Offset(4),
                     'e',
                     FindDirection::Backward,
+                    FindLanding::OnTarget,
                     2
                 ),
                 Ok(Some(motion_range(4, 0, Exclusive)))
@@ -1389,6 +1406,7 @@ mod tests {
                             Utf16Offset(2),
                             target,
                             direction,
+                            FindLanding::OnTarget,
                             occurrence
                         ),
                         Ok(None),
@@ -1408,7 +1426,14 @@ mod tests {
                     [FindDirection::Forward, FindDirection::Backward]
                 {
                     assert_eq!(
-                        find_char_position(&text, origin, 'e', direction, 1),
+                        find_char_position(
+                            &text,
+                            origin,
+                            'e',
+                            direction,
+                            FindLanding::OnTarget,
+                            1
+                        ),
                         Ok(None),
                         "{ending:?}, {direction:?}"
                     );
@@ -1429,6 +1454,7 @@ mod tests {
                         Utf16Offset(6),
                         'e',
                         direction,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Ok(Some(motion_range(6, expected, endpoint)))
@@ -1451,6 +1477,7 @@ mod tests {
                             Utf16Offset(origin),
                             'e',
                             direction,
+                            FindLanding::OnTarget,
                             1
                         ),
                         Ok(None),
@@ -1469,6 +1496,7 @@ mod tests {
                     Utf16Offset(3),
                     'e',
                     FindDirection::Backward,
+                    FindLanding::OnTarget,
                     1
                 ),
                 Ok(Some(motion_range(3, 0, Exclusive)))
@@ -1479,6 +1507,7 @@ mod tests {
                     Utf16Offset(3),
                     'e',
                     FindDirection::Forward,
+                    FindLanding::OnTarget,
                     1
                 ),
                 Ok(None)
@@ -1495,6 +1524,7 @@ mod tests {
                     Utf16Offset(5),
                     'e',
                     FindDirection::Backward,
+                    FindLanding::OnTarget,
                     1
                 ),
                 Ok(Some(motion_range(5, 2, Exclusive)))
@@ -1516,6 +1546,7 @@ mod tests {
                         Utf16Offset(origin),
                         'e',
                         direction,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Ok(Some(motion_range(origin, 5, endpoint)))
@@ -1526,6 +1557,7 @@ mod tests {
                         Utf16Offset(origin),
                         'e',
                         direction,
+                        FindLanding::OnTarget,
                         2
                     ),
                     Ok(None)
@@ -1548,6 +1580,7 @@ mod tests {
                         Utf16Offset(origin),
                         'x',
                         FindDirection::Forward,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Err(FindCharPositionError::InvalidOrigin),
@@ -1565,6 +1598,7 @@ mod tests {
                         Utf16Offset(origin),
                         'x',
                         FindDirection::Forward,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Err(FindCharPositionError::InvalidOrigin)
@@ -1586,6 +1620,7 @@ mod tests {
                         Utf16Offset(0),
                         'e',
                         FindDirection::Forward,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Err(FindCharPositionError::InvalidUtf16)
@@ -1601,6 +1636,7 @@ mod tests {
                     Utf16Offset(0),
                     'e',
                     FindDirection::Forward,
+                    FindLanding::OnTarget,
                     0
                 ),
                 Err(FindCharPositionError::InvalidOccurrence)
@@ -1618,6 +1654,7 @@ mod tests {
                         Utf16Offset(0),
                         target,
                         FindDirection::Forward,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Err(FindCharPositionError::UnsupportedTarget),
@@ -1636,6 +1673,7 @@ mod tests {
                         Utf16Offset(0),
                         target,
                         FindDirection::Forward,
+                        FindLanding::OnTarget,
                         1
                     ),
                     Ok(Some(motion_range(0, expected, Inclusive)))
