@@ -13,7 +13,7 @@ use crate::field_session_protocol::{
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
-    MotionEndpoint, MotionRange, Utf16Offset, WordEndSearch,
+    MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
     find_char_position, line_motion_range, plan_line_change,
     plan_line_deletion, word_backward_position, word_end_position,
     word_forward_position,
@@ -930,9 +930,9 @@ impl FieldSession {
         let lower = motion.origin.0.min(motion.destination.0);
         let upper = motion.origin.0.max(motion.destination.0);
 
-        let end = match motion.endpoint {
-            MotionEndpoint::Exclusive => upper,
-            MotionEndpoint::Inclusive => {
+        let end = match motion.kind {
+            MotionRangeKind::Characterwise(MotionEndpoint::Exclusive) => upper,
+            MotionRangeKind::Characterwise(MotionEndpoint::Inclusive) => {
                 let tail = &text[upper as usize..];
                 let width = GraphemeClusterSegmenter::new()
                     .segment_utf16(tail)

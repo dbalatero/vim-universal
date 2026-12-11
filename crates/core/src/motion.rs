@@ -82,10 +82,25 @@ pub(crate) enum MotionEndpoint {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MotionRangeKind {
+    Characterwise(MotionEndpoint),
+}
+
+impl MotionRangeKind {
+    pub(crate) fn char_inclusive() -> Self {
+        MotionRangeKind::Characterwise(MotionEndpoint::Inclusive)
+    }
+
+    pub(crate) fn char_exclusive() -> Self {
+        MotionRangeKind::Characterwise(MotionEndpoint::Exclusive)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MotionRange {
     pub(crate) origin: Utf16Offset,
     pub(crate) destination: Utf16Offset,
-    pub(crate) endpoint: MotionEndpoint,
+    pub(crate) kind: MotionRangeKind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,7 +172,7 @@ pub(crate) fn word_backward_position(
     Ok(MotionRange {
         origin,
         destination: Utf16Offset(target as u64),
-        endpoint: MotionEndpoint::Exclusive,
+        kind: MotionRangeKind::char_exclusive(),
     })
 }
 
@@ -216,7 +231,7 @@ pub(crate) fn word_end_position(
                     return Ok(MotionRange {
                         origin,
                         destination: Utf16Offset(previous_offset as u64),
-                        endpoint: MotionEndpoint::Inclusive,
+                        kind: MotionRangeKind::char_inclusive(),
                     });
                 }
             }
@@ -231,7 +246,7 @@ pub(crate) fn word_end_position(
     Ok(MotionRange {
         origin,
         destination,
-        endpoint: MotionEndpoint::Inclusive,
+        kind: MotionRangeKind::char_inclusive(),
     })
 }
 
@@ -290,7 +305,7 @@ pub(crate) fn word_forward_position(
                     return Ok(MotionRange {
                         origin,
                         destination: Utf16Offset(position as u64),
-                        endpoint: MotionEndpoint::Exclusive,
+                        kind: MotionRangeKind::char_exclusive(),
                     });
                 }
             }
@@ -305,14 +320,14 @@ pub(crate) fn word_forward_position(
         return Ok(MotionRange {
             origin,
             destination: Utf16Offset(text.len() as u64),
-            endpoint: MotionEndpoint::Exclusive,
+            kind: MotionRangeKind::char_exclusive(),
         });
     }
 
     Ok(MotionRange {
         origin,
         destination: Utf16Offset(last_seen_position),
-        endpoint: MotionEndpoint::Inclusive,
+        kind: MotionRangeKind::char_inclusive(),
     })
 }
 
@@ -422,9 +437,9 @@ pub(crate) fn find_char_position(
     Ok(Some(MotionRange {
         origin,
         destination: Utf16Offset(matches[index] as u64),
-        endpoint: match direction {
-            FindDirection::Forward => MotionEndpoint::Inclusive,
-            FindDirection::Backward => MotionEndpoint::Exclusive,
+        kind: match direction {
+            FindDirection::Forward => MotionRangeKind::char_inclusive(),
+            FindDirection::Backward => MotionRangeKind::char_exclusive(),
         },
     }))
 }
@@ -680,7 +695,7 @@ pub(crate) fn line_motion_range(
             Ok(MotionRange {
                 origin,
                 destination: Utf16Offset(destination as u64),
-                endpoint: MotionEndpoint::Exclusive,
+                kind: MotionRangeKind::char_exclusive(),
             })
         }
         LineMotion::Right => {
@@ -695,7 +710,7 @@ pub(crate) fn line_motion_range(
             Ok(MotionRange {
                 origin,
                 destination: Utf16Offset(destination as u64),
-                endpoint: MotionEndpoint::Exclusive,
+                kind: MotionRangeKind::char_exclusive(),
             })
         }
         LineMotion::Start => {
@@ -705,7 +720,7 @@ pub(crate) fn line_motion_range(
             Ok(MotionRange {
                 origin,
                 destination: Utf16Offset(destination as u64),
-                endpoint: MotionEndpoint::Exclusive,
+                kind: MotionRangeKind::char_exclusive(),
             })
         }
         LineMotion::End => {
@@ -715,7 +730,7 @@ pub(crate) fn line_motion_range(
                 return Ok(MotionRange {
                     origin,
                     destination: origin,
-                    endpoint: MotionEndpoint::Exclusive,
+                    kind: MotionRangeKind::char_exclusive(),
                 });
             }
 
@@ -742,7 +757,7 @@ pub(crate) fn line_motion_range(
             Ok(MotionRange {
                 origin,
                 destination: Utf16Offset(destination as u64),
-                endpoint: MotionEndpoint::Inclusive,
+                kind: MotionRangeKind::char_inclusive(),
             })
         }
     }
@@ -762,7 +777,7 @@ mod tests {
         MotionRange {
             origin: Utf16Offset(origin),
             destination: Utf16Offset(destination),
-            endpoint,
+            kind: MotionRangeKind::Characterwise(endpoint),
         }
     }
 
