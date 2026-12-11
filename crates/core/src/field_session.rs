@@ -14,10 +14,10 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
-    caret_grapheme_column, current_lines_range, find_char_position,
-    inner_word_range, line_motion_range, logical_line_range, plan_line_change,
-    plan_line_deletion, word_backward_position, word_end_position,
-    word_forward_position,
+    caret_grapheme_column, chars_under_cursor_range, current_lines_range,
+    find_char_position, inner_word_range, line_motion_range,
+    logical_line_range, plan_line_change, plan_line_deletion,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -475,19 +475,21 @@ impl FieldSession {
                         let (deletion, caret) =
                             Self::plan_operator_deletion(text, range, operator);
 
-                        if deletion.is_empty()
-                            && let Some(position) = caret
-                        {
-                            if position.0 == snapshot.selection().start() {
+                        if deletion.is_empty() {
+                            if let Some(position) = caret
+                                && position.0 != snapshot.selection().start()
+                            {
+                                self.request_caret_change(
+                                    FieldOperationPurpose::ExecuteCommand(
+                                        command,
+                                    ),
+                                    position,
+                                    text,
+                                )
+                            } else {
                                 self.mode = mode;
                                 return self.drain_queued_normal_keys();
                             }
-
-                            self.request_caret_change(
-                                FieldOperationPurpose::ExecuteCommand(command),
-                                position,
-                                text,
-                            )
                         } else {
                             self.request_delete_range(
                                 text, deletion, mode, caret,
@@ -1110,6 +1112,11 @@ fn resolve_command_range(
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
         VimMotion::InnerWord { count } => {
             inner_word_range(text, origin, *count as usize)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+        }
+        VimMotion::CharsUnderCursor { count } => {
+            chars_under_cursor_range(text, origin, *count as usize)
+                .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
     }
@@ -3062,6 +3069,81 @@ mod tests {
                     ..
                 }]
             ));
+        }
+
+        mod x_command {
+            use super::*;
+
+            #[test]
+            fn x_deletes_one_grapheme_and_stays_in_normal_mode() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|👩‍💻bc");
+
+                let command = field.type_char(&mut session, 1, 'x');
+                assert_eq!(command.decision, KeyHandlingDecision::Consume);
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+
+                let [
+                    deletion @ PlatformRequest::DeleteRange {
+                        start: Utf16Offset(1),
+                        length: 5,
+                        ..
+                    },
+                ]: [_; 1] = planned.requests.try_into().unwrap()
+                else {
+                    panic!("expected deletion of the emoji under the cursor");
+                };
+                let finished = field.fulfill(&mut session, deletion);
+
+                assert_eq!(finished.failure, None);
+                assert!(finished.requests.is_empty());
+                assert_eq!(finished.ui_state.mode, Mode::Normal);
+                assert_eq!(field.marked_text(), "a|bc");
+            }
+
+            #[test]
+            fn counted_x_clamps_before_crlf_and_restores_the_caret() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a😀|bc\r\nnext");
+
+                let prefix = field.type_char(&mut session, 1, '9');
+                assert!(prefix.update.requests.is_empty());
+                assert_eq!(prefix.update.ui_state.pending_input, "9");
+
+                let command = field.type_char(&mut session, 2, 'x');
+                assert!(command.update.ui_state.pending_input.is_empty());
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let mut update = field.fulfill(&mut session, snapshot);
+
+                while !update.requests.is_empty() {
+                    let [request] = update.requests.try_into().unwrap();
+                    update = field.fulfill(&mut session, request);
+                    assert_eq!(update.failure, None);
+                }
+
+                assert_eq!(field.marked_text(), "a|😀\r\nnext");
+                assert_eq!(update.ui_state.mode, Mode::Normal);
+            }
+
+            #[test]
+            fn x_on_an_empty_line_requests_no_edit() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("one\n|\ntwo");
+
+                let command = field.type_char(&mut session, 1, 'x');
+                let [snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]: [_;
+                    1] = command.update.requests.try_into().unwrap()
+                else {
+                    panic!("expected x to request a snapshot");
+                };
+                let finished = field.fulfill(&mut session, snapshot);
+
+                assert_eq!(finished.failure, None);
+                assert!(finished.requests.is_empty());
+                assert_eq!(finished.ui_state.mode, Mode::Normal);
+                assert_eq!(field.marked_text(), "one\n|\ntwo");
+            }
         }
 
         mod inner_word_examples {

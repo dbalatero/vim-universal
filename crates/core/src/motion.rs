@@ -110,6 +110,43 @@ pub(crate) enum WordEndSearch {
     AtOrAfterOrigin, // for cw on a non-blank
 }
 
+pub(crate) fn chars_under_cursor_range(
+    text: &[u16],
+    origin: Utf16Offset,
+    count: usize,
+) -> Result<MotionRange, WordMotionError> {
+    if count == 0 {
+        return Err(WordMotionError::InvalidCount);
+    }
+
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    }
+
+    let origin_index = usize::try_from(origin.0)
+        .map_err(|_| WordMotionError::InvalidOrigin)?;
+    if !GraphemeClusterSegmenter::new()
+        .segment_utf16(text)
+        .any(|offset| offset == origin_index)
+    {
+        return Err(WordMotionError::InvalidOrigin);
+    }
+
+    let line_range = logical_line_range(text, origin_index);
+    let slice = &text[origin_index..line_range.end];
+
+    let mut boundaries = GraphemeClusterSegmenter::new().segment_utf16(slice);
+    let offset = boundaries.nth(count).unwrap_or(slice.len());
+
+    let end = origin_index + offset;
+
+    Ok(MotionRange {
+        origin,
+        destination: Utf16Offset(end as u64),
+        kind: MotionRangeKind::char_exclusive(),
+    })
+}
+
 /// For `iw`, the motion origin is the start of the text object and the
 /// destination is its exclusive end. The input origin is the caret.
 pub(crate) fn inner_word_range(
@@ -1035,6 +1072,91 @@ mod tests {
             origin: Utf16Offset(origin),
             destination: Utf16Offset(destination),
             kind: MotionRangeKind::Linewise,
+        }
+    }
+
+    mod chars_under_cursor_range {
+        use super::*;
+
+        fn assert_range(input: &str, origin: u64, count: usize, end: u64) {
+            let text: Vec<u16> = input.encode_utf16().collect();
+
+            let result =
+                chars_under_cursor_range(&text, Utf16Offset(origin), count);
+
+            assert_eq!(
+                result,
+                Ok(motion_range(origin, end, Exclusive)),
+                "{input:?} at offset {origin}, count {count}"
+            );
+        }
+
+        #[test]
+        fn counts_from_the_cursor_across_word_boundaries() {
+            assert_range("abc", 1, 1, 2);
+            assert_range("a! bc", 1, 3, 4);
+        }
+
+        #[test]
+        fn clamps_to_the_remaining_characters_on_the_line() {
+            for ending in ["\n", "\r", "\r\n"] {
+                let text = format!("old{ending}abc{ending}next");
+                let origin = 4 + ending.len() as u64;
+
+                assert_range(&text, origin, 2, origin + 2);
+                assert_range(&text, origin, usize::MAX, origin + 2);
+            }
+
+            assert_range("abc", 2, usize::MAX, 3);
+        }
+
+        #[test]
+        fn counts_graphemes_and_returns_utf16_offsets() {
+            let text = "a👩‍💻e\u{301}z";
+
+            assert_range(text, 1, 1, 6);
+            assert_range(text, 1, 2, 8);
+            assert_range(text, 6, 1, 8);
+        }
+
+        #[test]
+        fn returns_an_empty_range_when_no_characters_remain() {
+            assert_range("", 0, 1, 0);
+            assert_range("a\n\nb", 2, 3, 2);
+            assert_range("a\r\nb", 1, 1, 1);
+            assert_range("a\n", 2, 1, 2);
+            assert_range("abc", 3, 1, 3);
+        }
+
+        #[test]
+        fn rejects_zero_count_and_invalid_utf16() {
+            let result = chars_under_cursor_range(&[0x61], Utf16Offset(0), 0);
+
+            assert_eq!(result, Err(WordMotionError::InvalidCount));
+
+            for text in [[0x61, 0xd800], [0xdc00, 0x61]] {
+                let result = chars_under_cursor_range(&text, Utf16Offset(0), 1);
+
+                assert_eq!(result, Err(WordMotionError::InvalidUtf16));
+            }
+        }
+
+        #[test]
+        fn rejects_origins_inside_a_grapheme_or_past_eof() {
+            for (input, origin) in
+                [("😀", 1), ("e\u{301}", 1), ("\r\n", 1), ("abc", 4)]
+            {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let result =
+                    chars_under_cursor_range(&text, Utf16Offset(origin), 1);
+
+                assert_eq!(
+                    result,
+                    Err(WordMotionError::InvalidOrigin),
+                    "{input:?}"
+                );
+            }
         }
     }
 
