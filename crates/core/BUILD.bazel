@@ -33,6 +33,7 @@ rust_test(
     name = "unit_tests",
     size = "small",
     crate = ":core",
+    deps = all_crate_deps(normal_dev = True),
 )
 
 rustfmt_test(

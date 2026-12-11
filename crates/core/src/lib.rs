@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[macro_use(assert_eq)]
+extern crate pretty_assertions;
+
 // Include the FFI interface as a module in this build
 mod ffi;
 
