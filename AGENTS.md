@@ -39,6 +39,11 @@ Take one small step at a time. Give me room to propose an approach, explain unfa
 - Separate current-PR work from follow-up PRs so the checklist does not silently expand to the whole ticket. Mark implementation and verification separately; do not mark work done based only on an acknowledgment like "ok".
 - Keep this checklist in conversation unless I ask for a file or ticket update. Show the full current-PR checklist each time an item is checked off and whenever I ask for it.
 
+# Vim motions
+
+- When chatting about motions, use a | to denote where the caret position is, e.g. "o|ne" has the cursor before the n
+- Use `nvim` directly to verify behavior of motions and help generate test case coverage
+
 # Quizzing and tutoring
 
 - For a post-ticket quiz, use a lightweight review mode of the `socratic-tutor` skill. These instructions override its full-session workflow for ticket reviews.
