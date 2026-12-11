@@ -147,6 +147,111 @@ pub(crate) fn chars_under_cursor_range(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairTextObject {
+    DoubleQuote,
+}
+
+impl PairTextObject {
+    /// Returns (opening, closing) character ranges for a text object
+    pub fn chars(&self) -> (char, char) {
+        match self {
+            Self::DoubleQuote => ('"', '"'),
+        }
+    }
+}
+
+/// Returns the characterwise, end-exclusive object range in UTF-16 units.
+/// An empty pair can yield a zero-length range. No matching pair yields None.
+pub(crate) fn inner_pair_range(
+    text: &[u16],
+    origin: Utf16Offset,
+    text_object: PairTextObject,
+    count: usize,
+) -> Result<Option<MotionRange>, WordMotionError> {
+    if count == 0 {
+        return Err(WordMotionError::InvalidCount);
+    }
+
+    // If the count is > 1, then we include the quotes in the range.
+    let include_quotes = count > 1;
+
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    }
+
+    let origin_index = usize::try_from(origin.0)
+        .map_err(|_| WordMotionError::InvalidOrigin)?;
+    if !GraphemeClusterSegmenter::new()
+        .segment_utf16(text)
+        .any(|offset| offset == origin_index)
+    {
+        return Err(WordMotionError::InvalidOrigin);
+    }
+
+    let line_range = logical_line_range(text, origin_index);
+    let offsets = GraphemeClusterSegmenter::new()
+        .segment_utf16(&text[line_range.clone()]);
+
+    let (start_char, end_char) = text_object.chars();
+    let mut pair_positions: Vec<usize> = Vec::new();
+    let mut backslash_escaped = false; // track the backslashes before the char
+
+    for offset in offsets {
+        let position = line_range.start + offset;
+
+        let mut chars = char::decode_utf16(text[position..].iter().copied());
+        let Some(decoded) = chars.next() else { break };
+        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+
+        // Flip between which char we're scanning for:
+        let search_char = if pair_positions.len().is_multiple_of(2) {
+            start_char
+        } else {
+            end_char
+        };
+
+        if ch == search_char && !backslash_escaped {
+            pair_positions.push(position);
+        }
+
+        if ch == '\\' {
+            backslash_escaped = !backslash_escaped;
+        } else {
+            backslash_escaped = false;
+        }
+    }
+
+    let (pairs, _) = pair_positions.as_chunks::<2>();
+    let selected = pairs
+        .iter()
+        .find(|&&[start, end]| (start..=end).contains(&origin_index))
+        .or_else(|| {
+            // Between quoted strings, use the quotes on either side of the caret.
+            pair_positions.array_windows::<2>().find(|&&[start, end]| {
+                start < origin_index && origin_index < end
+            })
+        })
+        // Fallback to the first real pair
+        .or_else(|| pairs.first().filter(|&&[start, _]| origin_index < start));
+
+    let Some(&[start, end]) = selected else {
+        return Ok(None);
+    };
+
+    let (origin, destination) = if include_quotes {
+        (start, end + 1)
+    } else {
+        (start + 1, end)
+    };
+
+    Ok(Some(MotionRange {
+        origin: Utf16Offset(origin as u64),
+        destination: Utf16Offset(destination as u64),
+        kind: MotionRangeKind::char_exclusive(),
+    }))
+}
+
 /// For `iw`, the motion origin is the start of the text object and the
 /// destination is its exclusive end. The input origin is the caret.
 pub(crate) fn inner_word_range(
@@ -1182,6 +1287,128 @@ mod tests {
                     result,
                     Err(WordMotionError::InvalidOrigin),
                     "{input:?}"
+                );
+            }
+        }
+    }
+
+    mod inner_pair_range {
+        use super::*;
+
+        // Stock Neovim, default 'quoteescape'. | marks the caret.
+        // Expected bounds are document-relative UTF-16 offsets, end exclusive.
+        macro_rules! case {
+            ($name:ident, $input:expr, $count:expr, $bounds:expr) => {
+                #[test]
+                fn $name() {
+                    let (before, after) = $input.split_once('|').unwrap();
+                    let origin =
+                        Utf16Offset(before.encode_utf16().count() as u64);
+                    let text: Vec<u16> = before
+                        .encode_utf16()
+                        .chain(after.encode_utf16())
+                        .collect();
+
+                    let result = inner_pair_range(
+                        &text,
+                        origin,
+                        PairTextObject::DoubleQuote,
+                        $count,
+                    );
+
+                    let bounds: Option<(u64, u64)> = $bounds;
+                    let expected = bounds.map(|(start, end)| {
+                        motion_range(start, end, Exclusive)
+                    });
+                    assert_eq!(result, Ok(expected), "i\" on {:?}", $input);
+                }
+            };
+        }
+
+        case!(inside, r#"say "t|wo"."#, 1, Some((5, 8)));
+        case!(opening_quote, r#"say |"two"."#, 1, Some((5, 8)));
+        case!(closing_quote, r#"say "two|"."#, 1, Some((5, 8)));
+        case!(before_first_pair, r#"|say "two"."#, 1, Some((5, 8)));
+        case!(after_final_pair, r#""two" en|d"#, 1, None);
+        case!(between_pairs, r#""one" a|nd "two""#, 1, Some((5, 10)));
+        case!(
+            later_opening_quote,
+            r#""one" and |"two""#,
+            1,
+            Some((11, 14))
+        );
+        case!(
+            later_closing_quote,
+            r#""one" and "two|""#,
+            1,
+            Some((11, 14))
+        );
+        case!(adjacent_pairs, r#""one"|"two""#, 1, Some((6, 9)));
+        case!(empty_pair_from_open, r#"|""."#, 1, Some((1, 1)));
+        case!(empty_pair_from_close, r#""|"."#, 1, Some((1, 1)));
+        case!(whitespace_in_pair, " \" | \t\" ", 1, Some((2, 5)));
+        case!(single_character, r#""|x""#, 1, Some((1, 2)));
+        case!(
+            punctuation_and_single_quotes,
+            r#""x |'y' (z)""#,
+            1,
+            Some((1, 10))
+        );
+        case!(empty_line, "|", 1, None);
+        case!(no_ascii_double_quotes, "‘x’ |“y”", 1, None);
+        case!(unmatched_quote, r#""|abc"#, 1, None);
+        case!(unmatched_last_quote, r#""one" then |"two"#, 1, None);
+        case!(inside_after_empty_pair, r#"""what|ever""#, 1, Some((2, 10)));
+        case!(count_after_empty_pair, r#"""what|ever""#, 2, Some((1, 11)));
+        case!(escaped_quote, r#""a \"b|\" c""#, 1, Some((1, 10)));
+        case!(on_escaped_quote, r#""a \|"b""#, 1, Some((1, 6)));
+        case!(even_backslashes, r#""|x\\" next "y""#, 1, Some((1, 4)));
+        case!(odd_backslashes, r#""|x\\\"y""#, 1, Some((1, 7)));
+        case!(unicode_offsets, r#"😀 "é|👩‍💻!""#, 1, Some((4, 12)));
+        case!(pair_on_following_line, "|x\n\"two\"", 1, None);
+        case!(pair_on_previous_line, "\"two\"\n|x", 1, None);
+        case!(split_pair, "\"|x\ny\"", 1, None);
+        case!(later_line, "😀\n\"t|wo\"\nend", 1, Some((4, 7)));
+        case!(count_two, r#"  "o|ne"  "two" "#, 2, Some((2, 7)));
+        case!(
+            count_four,
+            r#""|one" "two" "three" "four""#,
+            4,
+            Some((0, 5))
+        );
+        case!(count_between_pairs, r#""one" a|nd "two""#, 2, Some((4, 11)));
+        case!(count_empty_pair, r#" |"" "#, 2, Some((1, 3)));
+        case!(count_unmatched, r#"|x "y"#, 4, None);
+        // Adapter-specific positions and line endings.
+        case!(later_crlf_line, "😀\r\n\"t|wo\"", 1, Some((5, 8)));
+        case!(split_pair_at_cr, "\"|x\ry\"", 1, None);
+        case!(split_pair_at_crlf, "\"|x\r\ny\"", 1, None);
+        case!(at_document_end, "\"two\"|", 1, None);
+
+        #[test]
+        fn validates_count_text_and_origin() {
+            use WordMotionError::{InvalidCount, InvalidOrigin, InvalidUtf16};
+
+            for (text, origin, count, expected) in [
+                (vec![], 0, 0, InvalidCount),
+                (vec![0x22, 0x61, 0x22, 0xd800], 1, 1, InvalidUtf16),
+                (vec![0xdc00], 0, 1, InvalidUtf16),
+                (vec![], 1, 1, InvalidOrigin),
+                (vec![0xd83d, 0xde00], 1, 1, InvalidOrigin),
+                (vec![0x65, 0x301], 1, 1, InvalidOrigin),
+                (vec![13, 10], 1, 1, InvalidOrigin),
+            ] {
+                let result = inner_pair_range(
+                    &text,
+                    Utf16Offset(origin),
+                    PairTextObject::DoubleQuote,
+                    count,
+                );
+
+                assert_eq!(
+                    result,
+                    Err(expected),
+                    "{text:x?} at {origin}, count {count}"
                 );
             }
         }
