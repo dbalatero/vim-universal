@@ -489,6 +489,13 @@ fn counted_lines(
     }
 
     let first = logical_line_range(text, origin);
+
+    // Counted dd/cc need at least one line below the caret.
+    // Once they reach that line, an oversized count stops at EOF.
+    if count > 1 && first.end == text.len() {
+        return None;
+    }
+
     // In "😀x", x starts at UTF-16 offset 2 but grapheme column 1.
     let caret_column = GraphemeClusterSegmenter::new()
         .segment_utf16(&text[first.clone()])
@@ -549,6 +556,7 @@ pub(crate) fn plan_line_deletion(
         last_end,
         caret_column: column,
     } = counted_lines(snapshot, count)?;
+
     let text = snapshot.text();
 
     if last_end < text.len() {
@@ -1187,7 +1195,8 @@ mod tests {
     fn line_change_preserves_indentation_and_the_last_line_ending() {
         for (input, origin, count, range) in [
             (" \ta\r\n  b\r\nc", 2, 2, 2..8),
-            ("  😀", 2, u32::MAX, 2..4),
+            ("  😀", 2, 1, 2..4),
+            ("  a\n😀", 2, u32::MAX, 2..6),
             (" \t", 0, 1, 2..2),
             ("one\n\nthree", 4, 1, 4..4),
             (" \u{301}x", 0, 1, 0..3),
@@ -1203,6 +1212,16 @@ mod tests {
             );
             assert_eq!(plan.range, range, "{input:?}");
         }
+    }
+
+    #[test]
+    fn two_cc_on_the_last_line_leaves_it_intact() {
+        let text: Vec<_> = "one\ntwo".encode_utf16().collect();
+        let snapshot = FieldSnapshot::new(&text, 5, 0).unwrap();
+
+        let plan = plan_line_change(&snapshot, 2);
+
+        assert!(plan.is_none());
     }
 
     mod plan_line_deletion {
@@ -1280,6 +1299,20 @@ mod tests {
                     FieldSnapshot::new(&text, start, length).unwrap();
                 assert!(plan_line_deletion(&snapshot, 1).is_none());
             }
+        }
+
+        #[test]
+        fn two_dd_on_the_last_line_leaves_it_intact() {
+            let text: Vec<_> = "one\ntwo".encode_utf16().collect();
+            let snapshot = FieldSnapshot::new(&text, 5, 0).unwrap();
+
+            let plan = plan_line_deletion(&snapshot, 2);
+
+            assert!(
+                plan.is_none(),
+                "2dd on the last line should produce no
+  edit"
+            );
         }
     }
 
