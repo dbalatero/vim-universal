@@ -1,11 +1,14 @@
 use crate::{
     key::Key,
-    motion::{FindDirection, LineMotion},
+    motion::{FindDirection, FindLanding, LineMotion},
 };
 
 enum PendingCommandState {
     ReadingCommand,
-    AwaitFindTarget { direction: FindDirection },
+    AwaitFindTarget {
+        direction: FindDirection,
+        landing: FindLanding,
+    },
     AwaitInnerTextObject,
 }
 
@@ -51,10 +54,12 @@ impl PendingCommand {
 
         let pending_target = match &self.state {
             PendingCommandState::ReadingCommand => "",
-            PendingCommandState::AwaitFindTarget { direction } => {
-                match direction {
-                    FindDirection::Forward => "f",
-                    FindDirection::Backward => "F",
+            PendingCommandState::AwaitFindTarget { direction, landing } => {
+                match (direction, landing) {
+                    (FindDirection::Forward, FindLanding::OnTarget) => "f",
+                    (FindDirection::Backward, FindLanding::OnTarget) => "F",
+                    (FindDirection::Forward, FindLanding::BeforeTarget) => "t",
+                    (FindDirection::Backward, FindLanding::BeforeTarget) => "T",
                 }
             }
             PendingCommandState::AwaitInnerTextObject => "i",
@@ -118,12 +123,14 @@ impl PendingCommand {
                     Key::Character('e') => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
-                    Key::Character('f') => {
-                        self.await_find_target(FindDirection::Forward)
-                    }
-                    Key::Character('F') => {
-                        self.await_find_target(FindDirection::Backward)
-                    }
+                    Key::Character('f') => self.await_find_target(
+                        FindDirection::Forward,
+                        FindLanding::OnTarget,
+                    ),
+                    Key::Character('F') => self.await_find_target(
+                        FindDirection::Backward,
+                        FindLanding::OnTarget,
+                    ),
                     Key::Character('h') => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -157,6 +164,14 @@ impl PendingCommand {
                             motion: LineMotion::Right,
                         })
                     }
+                    Key::Character('t') => self.await_find_target(
+                        FindDirection::Forward,
+                        FindLanding::BeforeTarget,
+                    ),
+                    Key::Character('T') => self.await_find_target(
+                        FindDirection::Backward,
+                        FindLanding::BeforeTarget,
+                    ),
                     Key::Character('w') => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
@@ -174,7 +189,7 @@ impl PendingCommand {
                     }
                 }
             }
-            PendingCommandState::AwaitFindTarget { direction } => {
+            PendingCommandState::AwaitFindTarget { direction, landing } => {
                 let target = match key {
                     Key::Character(target)
                         if target.is_ascii_graphic() || target == ' ' =>
@@ -190,6 +205,7 @@ impl PendingCommand {
                 self.complete_motion(VimMotion::FindCharacter {
                     count: self.effective_count(),
                     direction: *direction,
+                    landing: *landing,
                     target,
                 })
             }
@@ -209,8 +225,10 @@ impl PendingCommand {
     fn await_find_target(
         &mut self,
         direction: FindDirection,
+        landing: FindLanding,
     ) -> VimParseResult {
-        self.state = PendingCommandState::AwaitFindTarget { direction };
+        self.state =
+            PendingCommandState::AwaitFindTarget { direction, landing };
         VimParseResult::Pending
     }
 
@@ -300,10 +318,11 @@ pub(crate) enum VimMotion {
     WordEnd {
         count: u32,
     },
-    // f
+    // f/F, t/T
     FindCharacter {
         count: u32,
         direction: FindDirection,
+        landing: FindLanding,
         target: char,
     },
     // w
@@ -619,15 +638,19 @@ mod tests {
 
         #[test]
         fn i_after_find_is_a_target_not_a_mode_change() {
-            for (key, expected_direction) in [
-                ('f', FindDirection::Forward),
-                ('F', FindDirection::Backward),
+            for (key, expected_direction, expected_landing) in [
+                ('f', FindDirection::Forward, FindLanding::OnTarget),
+                ('F', FindDirection::Backward, FindLanding::OnTarget),
+                ('t', FindDirection::Forward, FindLanding::BeforeTarget),
+                ('T', FindDirection::Backward, FindLanding::BeforeTarget),
             ] {
                 let mut pending = PendingCommand::new();
                 assert!(matches!(
                     pending.handle_key(Key::Character(key)),
                     VimParseResult::Pending
                 ));
+
+                assert_eq!(pending.display_text(), key.to_string());
 
                 let result = pending.handle_key(Key::Character('i'));
 
@@ -637,9 +660,43 @@ mod tests {
                         VimMotion::FindCharacter {
                             count: 1,
                             direction,
+                            landing,
                             target: 'i',
                         }
-                    )) if direction == expected_direction
+                    )) if direction == expected_direction && landing == expected_landing
+                ));
+                assert!(pending.display_text().is_empty());
+            }
+        }
+
+        #[test]
+        fn counted_till_motions_complete_pending_operators() {
+            for (prefix, expected_operator, expected_direction) in [
+                ("2d3t", VimOperator::Delete, FindDirection::Forward),
+                ("2c3T", VimOperator::Change, FindDirection::Backward),
+            ] {
+                let mut pending = PendingCommand::new();
+                for key in prefix.chars() {
+                    assert!(matches!(
+                        pending.handle_key(Key::Character(key)),
+                        VimParseResult::Pending
+                    ));
+                }
+                assert_eq!(pending.display_text(), prefix);
+
+                let result = pending.handle_key(Key::Character(','));
+
+                assert!(matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::Operate {
+                        operator,
+                        motion: VimMotion::FindCharacter {
+                            count: 6,
+                            direction,
+                            landing: FindLanding::BeforeTarget,
+                            target: ',',
+                        },
+                    }) if operator == expected_operator && direction == expected_direction
                 ));
                 assert!(pending.display_text().is_empty());
             }
@@ -661,6 +718,7 @@ mod tests {
                     VimMotion::FindCharacter {
                         count: 20,
                         direction: FindDirection::Backward,
+                        landing: FindLanding::OnTarget,
                         target: 'e',
                     }
                 ))
@@ -696,6 +754,7 @@ mod tests {
                     VimMotion::FindCharacter {
                         count: 999_999_999,
                         direction: FindDirection::Forward,
+                        landing: FindLanding::OnTarget,
                         target: 'e',
                     }
                 ))
@@ -801,8 +860,13 @@ mod tests {
 
         #[test]
         fn unsupported_input_clears_prefix_and_count() {
-            for (prefix, unsupported) in [("3", '?'), ("3f", 'é'), ("3F", '\n')]
-            {
+            for (prefix, unsupported) in [
+                ("3", '?'),
+                ("3f", 'é'),
+                ("3F", '\n'),
+                ("3t", 'é'),
+                ("3T", '\n'),
+            ] {
                 let mut pending = PendingCommand::new();
                 for character in prefix.chars() {
                     assert!(matches!(
@@ -824,6 +888,7 @@ mod tests {
                         VimMotion::FindCharacter {
                             count: 1,
                             direction: FindDirection::Forward,
+                            landing: FindLanding::OnTarget,
                             target: 'e',
                         }
                     ))
@@ -842,6 +907,7 @@ mod tests {
                         VimMotion::FindCharacter {
                             count: 1,
                             direction: FindDirection::Forward,
+                            landing: FindLanding::OnTarget,
                             target: actual_target,
                         }
                     )) if actual_target == target
@@ -864,7 +930,11 @@ mod tests {
                 assert!(matches!(
                     pending.handle_key(Key::Character('e')),
                     VimParseResult::Complete(VimCommand::Move(
-                        VimMotion::FindCharacter { count: 1, .. }
+                        VimMotion::FindCharacter {
+                            count: 1,
+                            landing: FindLanding::OnTarget,
+                            ..
+                        }
                     ))
                 ));
                 assert_eq!(pending.display_text(), "");
@@ -900,6 +970,7 @@ mod tests {
                     VimMotion::FindCharacter {
                         count: 1,
                         direction: FindDirection::Forward,
+                        landing: FindLanding::OnTarget,
                         target: 'e',
                     }
                 ))
@@ -929,6 +1000,7 @@ mod tests {
                     VimMotion::FindCharacter {
                         count: 3,
                         direction: FindDirection::Forward,
+                        landing: FindLanding::OnTarget,
                         target: '2',
                     }
                 ))
@@ -955,6 +1027,7 @@ mod tests {
                     VimMotion::FindCharacter {
                         count: 1,
                         direction: FindDirection::Forward,
+                        landing: FindLanding::OnTarget,
                         target: 'e',
                     }
                 ))

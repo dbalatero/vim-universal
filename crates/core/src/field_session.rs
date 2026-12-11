@@ -1089,13 +1089,14 @@ fn resolve_command_range(
         VimMotion::FindCharacter {
             count,
             direction,
+            landing,
             target,
         } => find_char_position(
             text,
             origin,
             *target,
             *direction,
-            FindLanding::OnTarget,
+            *landing,
             *count as usize,
         )
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
@@ -3274,6 +3275,54 @@ mod tests {
             example!(count_next_indent, "d2iw", "on|e\n  two", "|two", Normal);
         }
 
+        #[test]
+        fn delete_till_matches_neovim_text_and_caret() {
+            for (keys, initial, expected) in [
+                ("dt,", "|a,b", "|,b"),
+                ("dT,", "a,bc|d", "a,|d"),
+                ("dT,", "a,|b", "a,|b"),
+                ("d2t,", "|a,b,c", "|,c"),
+                ("d2T,", "a,b,|c", "a,|c"),
+            ] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(initial);
+                let case = format!("{keys} on {initial}");
+
+                for (id, key) in (1..).zip(keys.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(
+                        response.decision,
+                        KeyHandlingDecision::Consume,
+                        "{case}"
+                    );
+                    let mut update = response.update;
+
+                    if key == ',' {
+                        assert!(
+                            matches!(
+                                update.requests.as_slice(),
+                                [PlatformRequest::ReadFieldSnapshot { .. }]
+                            ),
+                            "{case}"
+                        );
+                    } else {
+                        assert!(update.requests.is_empty(), "{case}");
+                    }
+
+                    while !update.requests.is_empty() {
+                        assert_eq!(update.failure, None, "{case}");
+                        let [request] =
+                            update.requests.try_into().expect(&case);
+                        update = field.fulfill(&mut session, request);
+                    }
+                    assert_eq!(update.failure, None, "{case}");
+                }
+
+                assert_eq!(field.marked_text(), expected, "{case}");
+                assert_eq!(session.ui_state().mode, Mode::Normal, "{case}");
+            }
+        }
+
         mod vertical_motion {
             use super::*;
 
@@ -4028,6 +4077,7 @@ mod tests {
                         purpose: FieldOperationPurpose::ExecuteCommand(
                             VimCommand::Move(VimMotion::FindCharacter {
                                 count: 1,
+                                landing: FindLanding::OnTarget,
                                 target: 'e',
                                 ..
                             })
@@ -4326,6 +4376,7 @@ mod tests {
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
                             count: 1,
+                            landing: FindLanding::OnTarget,
                             ..
                         })
                     ),
@@ -4372,6 +4423,7 @@ mod tests {
                         purpose: FieldOperationPurpose::ExecuteCommand(
                             VimCommand::Move(VimMotion::FindCharacter {
                                 count: 1,
+                                landing: FindLanding::OnTarget,
                                 ..
                             })
                         ),
@@ -5022,6 +5074,7 @@ mod tests {
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
                             count: 1,
+                            landing: FindLanding::OnTarget,
                             direction: FindDirection::Forward,
                             target: 'e',
                         })
@@ -5126,6 +5179,7 @@ mod tests {
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
                             count: 1,
+                            landing: FindLanding::OnTarget,
                             direction: FindDirection::Forward,
                             target: 'e',
                         })
@@ -5267,6 +5321,7 @@ mod tests {
                         purpose: FieldOperationPurpose::ExecuteCommand(
                             VimCommand::Move(VimMotion::FindCharacter {
                                 count: 1,
+                                landing: FindLanding::OnTarget,
                                 ..
                             })
                         ),
@@ -5312,6 +5367,7 @@ mod tests {
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
                             count: 1,
+                            landing: FindLanding::OnTarget,
                             direction: FindDirection::Backward,
                             target: 'e',
                         })
