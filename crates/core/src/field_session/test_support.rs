@@ -207,6 +207,9 @@ impl FakeField {
                     outcome: InputDeliveryOutcome::Delivered,
                 })
             }
+            PlatformRequest::Undo { .. } => {
+                unimplemented!("undo not supported yet")
+            }
         };
         Some(update)
     }

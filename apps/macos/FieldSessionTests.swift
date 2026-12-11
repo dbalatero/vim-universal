@@ -178,6 +178,7 @@ final class FieldSessionTests: XCTestCase {
             case deleteRange
             case discardInputs
             case deliverInputs
+            case undo
         }
 
         func fulfill(_ request: PlatformRequest) throws -> FieldSessionUpdate {
@@ -209,6 +210,8 @@ final class FieldSessionTests: XCTestCase {
                 throw UnexpectedRequest.discardInputs
             case .deliverInputs:
                 throw UnexpectedRequest.deliverInputs
+            case .undo:
+                throw UnexpectedRequest.undo
             }
         }
 

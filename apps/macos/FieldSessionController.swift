@@ -341,6 +341,8 @@ public final class FieldSessionController {
                             outcome: outcome
                         )
                     )
+                case .undo:
+                    throw CocoaError(.featureUnsupported)
                 }
             }
         }
