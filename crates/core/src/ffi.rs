@@ -816,6 +816,7 @@ const VU_REQUEST_SET_CARET: u32 = 1;
 const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
 const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
 const VU_REQUEST_DELETE_RANGE: u32 = 4;
+const VU_REQUEST_UNDO: u32 = 5;
 
 #[repr(C)]
 pub struct VUPlatformRequest {
@@ -940,6 +941,23 @@ impl VUPlatformRequest {
 
                     // Unused
                     caret_position: 0,
+                }
+            }
+            PlatformRequest::Undo {
+                session_id,
+                operation_id,
+            } => {
+                VUPlatformRequest {
+                    request_type: VU_REQUEST_UNDO,
+                    session_id: session_id.0,
+                    operation_id: operation_id.0,
+
+                    // Unused
+                    range_start: 0,
+                    range_length: 0,
+                    caret_position: 0,
+                    input_ids: std::ptr::null(),
+                    input_ids_len: 0,
                 }
             }
         }
