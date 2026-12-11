@@ -656,11 +656,41 @@ pub(crate) enum LineMotion {
     Down,  // j
 }
 
+pub(crate) fn caret_grapheme_column(
+    text: &[u16],
+    origin: Utf16Offset,
+) -> Result<usize, LineMotionError> {
+    // Ensure the origin is on a grapheme boundary
+    let origin_index = usize::try_from(origin.0)
+        .map_err(|_| LineMotionError::InvalidOrigin)?;
+
+    if origin_index > text.len() {
+        return Err(LineMotionError::InvalidOrigin);
+    }
+
+    if origin_index > 0 && text[origin_index - 1..].starts_with(&CRLF) {
+        return Err(LineMotionError::InvalidOrigin);
+    }
+
+    let line = logical_line_range(text, origin_index);
+    let segmenter = GraphemeClusterSegmenter::new();
+
+    // Search our way to the same column offset on the line we've
+    // searched up to:
+    let column = segmenter
+        .segment_utf16(&text[line.clone()])
+        .position(|offset| offset == origin_index - line.start)
+        .ok_or(LineMotionError::InvalidOrigin)?;
+
+    Ok(column)
+}
+
 pub(crate) fn line_motion_range(
     text: &[u16],
     origin: Utf16Offset,
     motion: LineMotion,
     count: usize,
+    preferred_column: Option<usize>,
 ) -> Result<Option<MotionRange>, LineMotionError> {
     if count == 0 {
         return Err(LineMotionError::InvalidCount);
@@ -791,12 +821,10 @@ pub(crate) fn line_motion_range(
                     logical_line_range(text, current.start - ending_width);
             }
 
-            // Search our way to the same column offset on the line we've
-            // searched up to:
-            let column = segmenter
-                .segment_utf16(&text[origin_line.clone()])
-                .position(|offset| offset == origin_index - origin_line.start)
-                .ok_or(LineMotionError::InvalidOrigin)?;
+            let column = match preferred_column {
+                Some(column) => column,
+                None => caret_grapheme_column(text, origin)?,
+            };
 
             let caret = current.start
                 + offset_at_grapheme_column(&text[current], column);
@@ -830,12 +858,10 @@ pub(crate) fn line_motion_range(
                 current = logical_line_range(text, current.end + ending_width);
             }
 
-            // Search our way to the same column offset on the line we've
-            // searched up to:
-            let column = segmenter
-                .segment_utf16(&text[origin_line.clone()])
-                .position(|offset| offset == origin_index - origin_line.start)
-                .ok_or(LineMotionError::InvalidOrigin)?;
+            let column = match preferred_column {
+                Some(column) => column,
+                None => caret_grapheme_column(text, origin)?,
+            };
 
             let caret = current.start
                 + offset_at_grapheme_column(&text[current], column);
@@ -854,6 +880,53 @@ mod tests {
     use super::*;
 
     use MotionEndpoint::{Exclusive, Inclusive};
+
+    #[test]
+    fn caret_grapheme_column_counts_from_the_start_of_the_logical_line() {
+        for (input, offset, column) in [
+            ("", 0, 0),
+            ("abc", 0, 0),
+            ("abc", 2, 2),
+            ("abc", 3, 3),
+            ("a\tb", 2, 2),
+            ("😀x", 2, 1),
+            ("e\u{301}x", 2, 1),
+            ("👩‍💻x", 5, 1),
+            ("abc\nx", 4, 0),
+            ("ab\rxy", 4, 1),
+            ("ab\r\nxy", 2, 2),
+            ("ab\r\nxy", 5, 1),
+            ("a\n\nb", 2, 0),
+            ("a\n", 2, 0),
+        ] {
+            let text: Vec<u16> = input.encode_utf16().collect();
+
+            let result = caret_grapheme_column(&text, Utf16Offset(offset));
+
+            assert_eq!(result, Ok(column), "{input:?} at offset {offset}");
+        }
+    }
+
+    #[test]
+    fn caret_grapheme_column_rejects_invalid_origins() {
+        for (input, offset) in [
+            ("abc", 4),
+            ("😀x", 1),
+            ("e\u{301}x", 1),
+            ("👩‍💻x", 2),
+            ("ab\r\nxy", 3),
+        ] {
+            let text: Vec<u16> = input.encode_utf16().collect();
+
+            let result = caret_grapheme_column(&text, Utf16Offset(offset));
+
+            assert_eq!(
+                result,
+                Err(LineMotionError::InvalidOrigin),
+                "{input:?} at offset {offset}"
+            );
+        }
+    }
 
     fn motion_range(
         origin: u64,
@@ -1462,8 +1535,13 @@ mod tests {
         fn end_lands_on_the_final_grapheme_of_the_current_line() {
             let text: Vec<u16> = "a👩‍💻\ntwo".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(0), LineMotion::End, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(0),
+                LineMotion::End,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(0, 1, Inclusive))));
         }
@@ -1472,8 +1550,13 @@ mod tests {
         fn counted_end_includes_the_current_line_in_the_count() {
             let text: Vec<u16> = "one\r\ntwo\r\nthree".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::End, 2);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::End,
+                2,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(1, 7, Inclusive))));
         }
@@ -1482,8 +1565,13 @@ mod tests {
         fn counted_end_stops_on_the_last_available_line() {
             let text: Vec<u16> = "one\ntwo".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::End, 9);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::End,
+                9,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(1, 6, Inclusive))));
         }
@@ -1493,7 +1581,8 @@ mod tests {
             let text: Vec<u16> = "one\ntwo".encode_utf16().collect();
             let origin = Utf16Offset(5);
 
-            let result = line_motion_range(&text, origin, LineMotion::End, 2);
+            let result =
+                line_motion_range(&text, origin, LineMotion::End, 2, None);
 
             assert_eq!(result, Ok(Some(motion_range(5, 5, Exclusive))));
         }
@@ -1502,8 +1591,13 @@ mod tests {
         fn start_lands_before_the_current_lines_indentation() {
             let text: Vec<u16> = "one\n  two".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(7), LineMotion::Start, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(7),
+                LineMotion::Start,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(7, 4, Exclusive))));
         }
@@ -1512,8 +1606,13 @@ mod tests {
         fn left_moves_across_a_whole_emoji_grapheme() {
             let text: Vec<u16> = "a👩‍💻bc".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(6), LineMotion::Left, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(6),
+                LineMotion::Left,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(6, 1, Exclusive))));
         }
@@ -1522,8 +1621,13 @@ mod tests {
         fn right_moves_across_a_whole_emoji_grapheme() {
             let text: Vec<u16> = "a👩‍💻bc".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::Right, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::Right,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(1, 6, Exclusive))));
         }
@@ -1532,8 +1636,13 @@ mod tests {
         fn counted_right_stops_at_the_last_grapheme_of_the_current_line() {
             let text: Vec<u16> = "one\ntwo".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::Right, 9);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::Right,
+                9,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(1, 2, Exclusive))));
         }
@@ -1542,8 +1651,13 @@ mod tests {
         fn counted_left_stops_at_the_start_of_the_current_line() {
             let text: Vec<u16> = "one\ntwo".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(5), LineMotion::Left, 9);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(5),
+                LineMotion::Left,
+                9,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(5, 4, Exclusive))));
         }
@@ -1552,8 +1666,13 @@ mod tests {
         fn rejects_zero_count() {
             let text: Vec<u16> = "one".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(0), LineMotion::Left, 0);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(0),
+                LineMotion::Left,
+                0,
+                None,
+            );
 
             assert_eq!(result, Err(LineMotionError::InvalidCount));
         }
@@ -1562,8 +1681,13 @@ mod tests {
         fn rejects_malformed_utf16_on_a_later_line() {
             let text = [u16::from(b'a'), u16::from(b'\n'), 0xD800];
 
-            let result =
-                line_motion_range(&text, Utf16Offset(0), LineMotion::Left, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(0),
+                LineMotion::Left,
+                1,
+                None,
+            );
 
             assert_eq!(result, Err(LineMotionError::InvalidUtf16));
         }
@@ -1572,8 +1696,13 @@ mod tests {
         fn rejects_origin_past_text_end() {
             let text: Vec<u16> = "a".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(2), LineMotion::Left, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(2),
+                LineMotion::Left,
+                1,
+                None,
+            );
 
             assert_eq!(result, Err(LineMotionError::InvalidOrigin));
         }
@@ -1588,6 +1717,7 @@ mod tests {
                     Utf16Offset(1),
                     LineMotion::Left,
                     1,
+                    None,
                 );
 
                 assert_eq!(
@@ -1602,8 +1732,13 @@ mod tests {
         fn k_on_the_first_line_has_no_target() {
             let text: Vec<u16> = "abc\ndef".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::Up, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::Up,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(None));
         }
@@ -1613,7 +1748,8 @@ mod tests {
             let text: Vec<u16> = "abc\ndef".encode_utf16().collect();
             let origin = Utf16Offset(5);
 
-            let result = line_motion_range(&text, origin, LineMotion::Up, 1);
+            let result =
+                line_motion_range(&text, origin, LineMotion::Up, 1, None);
 
             assert_eq!(result, Ok(Some(build_line_motion_range(5, 1))));
         }
@@ -1623,7 +1759,8 @@ mod tests {
             let text: Vec<u16> = "top\nABCD\nx\nabcd".encode_utf16().collect();
             let origin = Utf16Offset(14);
 
-            let result = line_motion_range(&text, origin, LineMotion::Up, 2);
+            let result =
+                line_motion_range(&text, origin, LineMotion::Up, 2, None);
 
             assert_eq!(result, Ok(Some(build_line_motion_range(14, 7))));
         }
@@ -1633,7 +1770,8 @@ mod tests {
             let text: Vec<u16> = "abc\nd\ne\nf\nxyz".encode_utf16().collect();
             let origin = Utf16Offset(12);
 
-            let result = line_motion_range(&text, origin, LineMotion::Up, 10);
+            let result =
+                line_motion_range(&text, origin, LineMotion::Up, 10, None);
 
             assert_eq!(result, Ok(Some(build_line_motion_range(12, 2))));
         }
@@ -1642,8 +1780,13 @@ mod tests {
         fn j_moves_down_one_line() {
             let text: Vec<u16> = "abc\ndef".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::Down, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::Down,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(1, 5))));
         }
@@ -1652,8 +1795,13 @@ mod tests {
         fn j_moves_to_the_same_grapheme_column_on_the_next_line() {
             let text: Vec<u16> = "abc\n😀ef".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::Down, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::Down,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(1, 6))));
         }
@@ -1662,8 +1810,13 @@ mod tests {
         fn counted_j_keeps_the_original_column_across_a_short_line() {
             let text: Vec<u16> = "abcd\r\nx\r\nABCD".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(3), LineMotion::Down, 2);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(3),
+                LineMotion::Down,
+                2,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(3, 12))));
         }
@@ -1672,8 +1825,13 @@ mod tests {
         fn counted_j_stops_on_the_last_available_line() {
             let text: Vec<u16> = "abcd\nxy".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(3), LineMotion::Down, 10);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(3),
+                LineMotion::Down,
+                10,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(3, 6))));
         }
@@ -1682,8 +1840,13 @@ mod tests {
         fn j_can_reach_a_trailing_empty_line() {
             let text: Vec<u16> = "abc\n".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(1), LineMotion::Down, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(1),
+                LineMotion::Down,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(1, 4))));
         }
@@ -1692,8 +1855,13 @@ mod tests {
         fn j_on_the_last_line_has_no_target() {
             let text: Vec<u16> = "abc\ndef".encode_utf16().collect();
 
-            let result =
-                line_motion_range(&text, Utf16Offset(5), LineMotion::Down, 1);
+            let result = line_motion_range(
+                &text,
+                Utf16Offset(5),
+                LineMotion::Down,
+                1,
+                None,
+            );
 
             assert_eq!(result, Ok(None));
         }

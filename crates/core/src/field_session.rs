@@ -14,9 +14,9 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
-    current_lines_range, find_char_position, line_motion_range,
-    plan_line_change, plan_line_deletion, word_backward_position,
-    word_end_position, word_forward_position,
+    caret_grapheme_column, current_lines_range, find_char_position,
+    line_motion_range, plan_line_change, plan_line_deletion,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -39,6 +39,10 @@ pub struct FieldSession {
     lifecycle: FieldSessionLifecycle,
     queued_inputs: VecDeque<QueuedInput>,
     input_suspended_after_overflow: bool,
+
+    /// When we move with j/k, we want to remember what column the user started
+    /// from so we can target that column if it exists on each line.
+    preferred_column: Option<usize>,
 }
 
 enum FieldSessionLifecycle {
@@ -103,6 +107,7 @@ impl FieldSession {
             lifecycle: FieldSessionLifecycle::Active,
             queued_inputs: VecDeque::new(),
             input_suspended_after_overflow: false,
+            preferred_column: None,
         }
     }
 
@@ -417,7 +422,30 @@ impl FieldSession {
 
                 let text = snapshot.text();
 
-                let range = match resolve_command_range(&command, &snapshot) {
+                if command.tracks_preferred_column()
+                    && self.preferred_column.is_none()
+                {
+                    let origin = Utf16Offset(snapshot.selection().start());
+
+                    // Track the preferred column at this point.
+                    match caret_grapheme_column(text, origin) {
+                        Ok(column) => self.preferred_column = Some(column),
+                        Err(_) => {
+                            return FieldSessionUpdate {
+                                failure: Some(
+                                    FieldSessionFailure::InvalidPlanningContext,
+                                ),
+                                ..self.retire()
+                            };
+                        }
+                    }
+                }
+
+                let range = match resolve_command_range(
+                    &command,
+                    &snapshot,
+                    self.preferred_column,
+                ) {
                     Ok(_) if self.input_suspended_after_overflow => {
                         self.input_suspended_after_overflow = false;
                         return self.empty_update();
@@ -814,6 +842,14 @@ impl FieldSession {
     fn handle_idle_normal_key(&mut self, key: Key) -> KeyResponse {
         let parsed = self.pending_command.handle_key(key);
 
+        if let VimParseResult::Complete(command) = &parsed
+            && !command.tracks_preferred_column()
+        {
+            // Clear out the preferred_column if this command doesn't need to
+            // track it.
+            self.preferred_column = None;
+        }
+
         if matches!(
             parsed,
             VimParseResult::Complete(VimCommand::EnterInsertMode)
@@ -917,10 +953,7 @@ impl FieldSession {
         caret_after_deletion: Option<Utf16Offset>,
     ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
-
-        let expected_text =
-            [&text[..range.start as usize], &text[range.end as usize..]]
-                .concat();
+        let expected_text = [&text[..range.start], &text[range.end..]].concat();
 
         self.execution = FieldExecutionState::AwaitingDeletion {
             operation_id,
@@ -975,6 +1008,7 @@ fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
 fn resolve_command_range(
     command: &VimCommand,
     snapshot: &FieldSnapshot<'_>,
+    preferred_column: Option<usize>,
 ) -> Result<Option<MotionRange>, FieldSessionFailure> {
     let text = snapshot.text();
     let origin = Utf16Offset(snapshot.selection().start());
@@ -1035,10 +1069,14 @@ fn resolve_command_range(
                 .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
-        VimMotion::Line { count, motion } => {
-            line_motion_range(text, origin, *motion, *count as usize)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
+        VimMotion::Line { count, motion } => line_motion_range(
+            text,
+            origin,
+            *motion,
+            *count as usize,
+            preferred_column,
+        )
+        .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
     }
 }
 
@@ -2994,7 +3032,12 @@ mod tests {
         mod vertical_motion {
             use super::*;
 
-            fn check_keys(keys: &str, initial: &str, expected: &str, mode: Mode) {
+            fn check_keys(
+                keys: &str,
+                initial: &str,
+                expected: &str,
+                mode: Mode,
+            ) {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text(initial);
 
@@ -3003,10 +3046,13 @@ mod tests {
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
                     let mut update = response.update;
                     if matches!(key, 'j' | 'k') {
-                        assert!(matches!(
-                            update.requests.as_slice(),
-                            [PlatformRequest::ReadFieldSnapshot { .. }]
-                        ), "{keys}: {key} should request a snapshot");
+                        assert!(
+                            matches!(
+                                update.requests.as_slice(),
+                                [PlatformRequest::ReadFieldSnapshot { .. }]
+                            ),
+                            "{keys}: {key} should request a snapshot"
+                        );
                     }
 
                     while !update.requests.is_empty() {
@@ -3028,7 +3074,12 @@ mod tests {
 
             #[test]
             fn ck_keeps_the_upper_lines_indent_and_enters_insert() {
-                check_keys("ck", "  one\n    t|wo\nthree", "  |\nthree", Mode::Insert);
+                check_keys(
+                    "ck",
+                    "  one\n    t|wo\nthree",
+                    "  |\nthree",
+                    Mode::Insert,
+                );
             }
 
             #[test]
@@ -3044,6 +3095,36 @@ mod tests {
             #[test]
             fn j_moves_to_the_same_column_on_the_next_line() {
                 check_keys("j", "a|bc\ndef", "abc\nd|ef", Mode::Normal);
+            }
+
+            #[test]
+            fn two_j_presses_remember_the_column_across_a_short_line() {
+                check_keys(
+                    "jj",
+                    "abcd|ef\nxy\nABCDEF",
+                    "abcdef\nxy\nABCD|EF",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn h_resets_the_preferred_column_before_the_next_j() {
+                check_keys(
+                    "jhj",
+                    "abcd|ef\nxy\nABCDEF",
+                    "abcdef\nxy\n|ABCDEF",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn w_resets_the_preferred_column_before_the_next_j() {
+                check_keys(
+                    "jwj",
+                    "a|bcdef\nxy z\nABCDEF",
+                    "abcdef\nxy z\nABC|DEF",
+                    Mode::Normal,
+                );
             }
 
             #[test]
@@ -3175,8 +3256,18 @@ mod tests {
         #[test]
         fn counted_deletes_use_the_operator_and_target_counts() {
             for (prefix, target, initial, expected) in [
-                ("d2", 'd', "|one\ntwo\nthree\nfour\nfive", "|three\nfour\nfive"),
-                ("2d", 'd', "|one\ntwo\nthree\nfour\nfive", "|three\nfour\nfive"),
+                (
+                    "d2",
+                    'd',
+                    "|one\ntwo\nthree\nfour\nfive",
+                    "|three\nfour\nfive",
+                ),
+                (
+                    "2d",
+                    'd',
+                    "|one\ntwo\nthree\nfour\nfive",
+                    "|three\nfour\nfive",
+                ),
                 ("2d2", 'd', "|one\ntwo\nthree\nfour\nfive", "|five"),
                 ("2d", '0', "one\ntw|o", "one\n|o"),
             ] {
@@ -3188,8 +3279,15 @@ mod tests {
                     assert!(response.update.requests.is_empty());
                 }
 
-                let command = field.type_char(&mut session, prefix.len() as u64 + 1, target);
-                assert_eq!(command.update.ui_state.pending_input, "", "{prefix}{target}");
+                let command = field.type_char(
+                    &mut session,
+                    prefix.len() as u64 + 1,
+                    target,
+                );
+                assert_eq!(
+                    command.update.ui_state.pending_input, "",
+                    "{prefix}{target}"
+                );
                 let [snapshot] = command.update.requests.try_into().unwrap();
                 let planned = field.fulfill(&mut session, snapshot);
                 let [deletion] = planned.requests.try_into().unwrap();
@@ -3197,7 +3295,11 @@ mod tests {
 
                 assert_eq!(finished.failure, None, "{prefix}{target}");
                 assert_eq!(field.marked_text(), expected, "{prefix}{target}");
-                assert!(finished.requests.is_empty(), "{:?}", finished.requests);
+                assert!(
+                    finished.requests.is_empty(),
+                    "{:?}",
+                    finished.requests
+                );
             }
         }
 
