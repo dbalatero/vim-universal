@@ -20,6 +20,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [x] Extend `d{motion}` and `c{motion}` to the other existing motions. Try `df,` in the middle of a sentence.
 - [x] `dd` deletes a whole line.
 - [x] `cc` replaces its contents and leaves you typing on that line.
+- [x] `x` removes under cursor, characterwise
 
 ## 2. Position the caret and edit a line
 

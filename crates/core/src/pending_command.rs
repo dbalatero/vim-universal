@@ -160,6 +160,14 @@ impl PendingCommand {
                     Key::Character('w') => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
+                    Key::Character('x') if self.pending_operator.is_none() => {
+                        *self = Self::new();
+
+                        VimParseResult::Complete(VimCommand::Operate {
+                            operator: VimOperator::Delete,
+                            motion: VimMotion::CharsUnderCursor { count },
+                        })
+                    }
                     _ => {
                         *self = Self::new();
                         VimParseResult::Unsupported
@@ -307,6 +315,9 @@ pub(crate) enum VimMotion {
         motion: LineMotion,
     },
     InnerWord {
+        count: u32,
+    },
+    CharsUnderCursor {
         count: u32,
     },
 }
