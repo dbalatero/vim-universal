@@ -154,6 +154,13 @@ pub struct DeletionReply<'text> {
     pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
 }
 
+pub struct UndoReply<'text> {
+    pub session_id: FieldSessionId,
+    pub operation_id: OperationId,
+    pub posted: bool,
+    pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
+}
+
 pub struct CaretChangeReply<'text> {
     pub session_id: FieldSessionId,
     pub operation_id: OperationId,
