@@ -7,7 +7,7 @@ use crate::{
         FieldInputFacts, FieldSessionFailure, FieldSessionId,
         FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
         InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
-        KeyResponse, OperationId, PlatformRequest,
+        KeyResponse, OperationId, PlatformRequest, UndoReply,
     },
     field_snapshot::FieldSnapshot,
 };
@@ -24,6 +24,7 @@ const VU_STATUS_INVALID_FIELD_INPUT_FACTS: u32 = 7;
 const VU_STATUS_INVALID_SNAPSHOT_REPLY: u32 = 8;
 const VU_STATUS_INVALID_CARET_CHANGE_REPLY: u32 = 9;
 const VU_STATUS_INVALID_INPUT_DELIVERY_REPLY: u32 = 10;
+const VU_STATUS_INVALID_UNDO_REPLY: u32 = 11;
 
 fn session_registry_error_status(error: SessionRegistryError) -> u32 {
     match error {
@@ -150,6 +151,15 @@ impl VUFieldSnapshotReply {
 pub struct VUDeletionReply {
     session_id: u64,
     operation_id: u64,
+    readback_outcome: u32,
+    readback: VUFieldSnapshot,
+}
+
+#[repr(C)]
+pub struct VUUndoReply {
+    session_id: u64,
+    operation_id: u64,
+    posted: u32,
     readback_outcome: u32,
     readback: VUFieldSnapshot,
 }
@@ -691,6 +701,49 @@ pub unsafe extern "C" fn vu_session_reply_to_deletion(
     }
 }
 
+/// Reports whether the adapter posted undo and what it observed afterward.
+///
+/// # Safety
+///
+/// For AVAILABLE, the caller must uphold the UTF-16 buffer contract of
+/// `VUFieldSnapshot::decode` until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_session_reply_to_undo(
+    handle: VUSessionHandle,
+    reply: VUUndoReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        let posted = decode_abi_bool(reply.posted)
+            .map_err(|_| VU_STATUS_INVALID_UNDO_REPLY)?;
+        // SAFETY: The caller keeps the readback valid until the call returns.
+        let readback =
+            unsafe { reply.readback.decode_outcome(reply.readback_outcome)? };
+        let reply = UndoReply {
+            session_id: FieldSessionId(reply.session_id),
+            operation_id: OperationId(reply.operation_id),
+            posted,
+            readback,
+        };
+
+        let update = session_registry()
+            .with_session(handle, |session| session.handle_undo_reply(reply))
+            .map_err(session_registry_error_status)?;
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn vu_session_reply_to_input_delivery(
     handle: VUSessionHandle,
@@ -1147,6 +1200,80 @@ mod tests {
 
         // SAFETY: the caller owns this update and is finished reading it.
         unsafe { vu_owned_session_update_free(result.update) };
+        assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+    }
+
+    #[test]
+    fn undo_reply_validates_dispatch_before_consuming_the_operation() {
+        use crate::field_session::test_support::prepare_pending_undo;
+
+        let created = vu_session_create();
+        assert_eq!(created.status, VU_STATUS_OK);
+        // SAFETY: the create result owns this standalone UI state.
+        unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+        let text: Vec<u16> = "😀abc".encode_utf16().collect();
+        for posted in [0, 1] {
+            let operation_id = session_registry()
+                .with_session(created.handle, prepare_pending_undo)
+                .ok()
+                .expect("registered test session");
+            let reply = |posted, readback_outcome| VUUndoReply {
+                session_id: created.handle,
+                operation_id: operation_id.0,
+                posted,
+                readback_outcome,
+                readback: VUFieldSnapshot {
+                    text: text.as_ptr(),
+                    text_len: text.len(),
+                    selection: VUSelection {
+                        start: 2,
+                        length: 1,
+                    },
+                },
+            };
+
+            for (invalid, expected) in [
+                (
+                    reply(2, VU_SNAPSHOT_OUTCOME_AVAILABLE),
+                    VU_STATUS_INVALID_UNDO_REPLY,
+                ),
+                (reply(posted, u32::MAX), VU_STATUS_INVALID_SNAPSHOT_REPLY),
+            ] {
+                // SAFETY: text remains readable throughout the call.
+                let result = unsafe {
+                    vu_session_reply_to_undo(created.handle, invalid)
+                };
+
+                assert_eq!(result.status, expected);
+                // SAFETY: the error result owns its update.
+                unsafe { vu_owned_session_update_free(result.update) };
+            }
+
+            // SAFETY: text remains readable throughout the call.
+            let result = unsafe {
+                vu_session_reply_to_undo(
+                    created.handle,
+                    reply(posted, VU_SNAPSHOT_OUTCOME_AVAILABLE),
+                )
+            };
+
+            assert_eq!(result.status, VU_STATUS_OK);
+            assert_eq!(result.update.failure, VU_SESSION_FAILURE_NONE);
+            if posted == 1 {
+                assert_eq!(result.update.requests_len, 1);
+                // SAFETY: the live update owns one request.
+                let request = unsafe { &*result.update.requests };
+                assert_eq!(request.request_type, VU_REQUEST_SET_CARET);
+                assert_eq!(request.session_id, created.handle);
+                assert_eq!(request.caret_position, 2);
+            } else {
+                assert_eq!(result.update.requests_len, 0);
+            }
+
+            // SAFETY: the caller has finished reading the owned update.
+            unsafe { vu_owned_session_update_free(result.update) };
+        }
         assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
     }
 

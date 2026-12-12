@@ -4039,12 +4039,11 @@ mod tests {
 
         mod undo_reply {
             use super::*;
+            use crate::field_session::test_support::prepare_pending_undo;
 
             fn awaiting_undo() -> (FieldSession, OperationId) {
-                let mut session = normal_session();
-                let operation_id = session.allocate_operation_id();
-                session.execution =
-                    FieldExecutionState::AwaitingUndo { operation_id };
+                let mut session = FieldSession::new(FieldSessionId(1));
+                let operation_id = prepare_pending_undo(&mut session);
 
                 (session, operation_id)
             }

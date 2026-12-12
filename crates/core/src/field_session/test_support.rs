@@ -312,6 +312,13 @@ pub(super) fn queue_motion_behind_deletion(
     deletion
 }
 
+pub(crate) fn prepare_pending_undo(session: &mut FieldSession) -> OperationId {
+    session.mode = Mode::Normal;
+    let operation_id = session.allocate_operation_id();
+    session.execution = FieldExecutionState::AwaitingUndo { operation_id };
+    operation_id
+}
+
 pub(crate) fn prepare_pending_deletion(
     session: &mut FieldSession,
 ) -> (u64, u64) {
