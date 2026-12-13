@@ -259,6 +259,11 @@ public enum FieldSnapshotOutcome {
     case targetUnavailable
 }
 
+enum UndoOutcome {
+    case notPosted(readback: FieldSnapshotOutcome)
+    case posted(readback: FieldSnapshotOutcome)
+}
+
 public enum CaretChangeOutcome {
     case unresolved
     case refusedBeforeChange
@@ -370,11 +375,46 @@ public final class FieldSession {
         operationId: UInt64,
         outcome: FieldSnapshotOutcome
     ) throws -> FieldSessionUpdate {
-        guard let handle else { throw SessionError.closedSession }
+        try replyWithReadback(outcome) { handle, status, snapshot in
+            let reply = VUDeletionReply(
+                session_id: sessionId,
+                operation_id: operationId,
+                readback_outcome: status,
+                readback: snapshot
+            )
+            return vu_session_reply_to_deletion(handle, reply)
+        }
+    }
 
-        var reply = VUDeletionReply()
-        reply.session_id = sessionId
-        reply.operation_id = operationId
+    func replyToUndo(
+        sessionId: UInt64,
+        operationId: UInt64,
+        outcome: UndoOutcome
+    ) throws -> FieldSessionUpdate {
+        let (posted, readback): (UInt32, FieldSnapshotOutcome) =
+            switch outcome {
+            case .posted(let snapshot): (1, snapshot)
+            case .notPosted(let snapshot): (0, snapshot)
+            }
+
+        return try replyWithReadback(readback) { handle, status, snapshot in
+            let reply = VUUndoReply(
+                session_id: sessionId,
+                operation_id: operationId,
+                posted: posted,
+                readback_outcome: status,
+                readback: snapshot
+            )
+            return vu_session_reply_to_undo(handle, reply)
+        }
+    }
+
+    private func replyWithReadback(
+        _ outcome: FieldSnapshotOutcome,
+        send: (VUSessionHandle, UInt32, VUFieldSnapshot) ->
+            VUSessionUpdateResult
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
 
         let raw: VUSessionUpdateResult
         switch outcome {
@@ -382,41 +422,37 @@ public final class FieldSession {
             guard let start = UInt64(exactly: selection.location),
                 let length = UInt64(exactly: selection.length)
             else {
-                return try replyToDeletion(
-                    sessionId: sessionId,
-                    operationId: operationId,
-                    outcome: .acquisitionFailed
-                )
+                return try replyWithReadback(.acquisitionFailed, send: send)
             }
-
-            reply.readback_outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
 
             let units = Array(text.utf16)
             raw = units.withUnsafeBufferPointer { buffer in
-                reply.readback = VUFieldSnapshot(
+                let snapshot = VUFieldSnapshot(
                     text: buffer.baseAddress,
                     text_len: buffer.count,
                     selection: VUSelection(start: start, length: length)
                 )
 
-                return vu_session_reply_to_deletion(handle, reply)
+                return send(handle, VU_SNAPSHOT_OUTCOME_AVAILABLE, snapshot)
             }
         case .acquisitionFailed:
-            reply.readback_outcome = VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED
-            raw = vu_session_reply_to_deletion(handle, reply)
+            raw = send(
+                handle,
+                VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED,
+                VUFieldSnapshot()
+            )
         case .targetUnavailable:
-            reply.readback_outcome = VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE
-            raw = vu_session_reply_to_deletion(handle, reply)
+            raw = send(
+                handle,
+                VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE,
+                VUFieldSnapshot()
+            )
         }
         defer { vu_owned_session_update_free(raw.update) }
 
         // A rejected payload leaves this operation waiting for a valid reply.
         if raw.status == VU_STATUS_INVALID_SNAPSHOT, case .available = outcome {
-            return try replyToDeletion(
-                sessionId: sessionId,
-                operationId: operationId,
-                outcome: .acquisitionFailed
-            )
+            return try replyWithReadback(.acquisitionFailed, send: send)
         }
 
         guard raw.status == VU_STATUS_OK else {

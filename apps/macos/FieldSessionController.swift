@@ -8,11 +8,6 @@ private let log = Logger(
     category: "controller"
 )
 
-enum UndoOutcome {
-    case notPosted(readback: FieldSnapshotOutcome)
-    case posted(readback: FieldSnapshotOutcome)
-}
-
 @MainActor
 public final class FieldSessionController {
     internal final class FocusedField {
@@ -407,10 +402,19 @@ public final class FieldSessionController {
                             outcome: outcome
                         )
                     )
-                case .undo:
-                    // TODO: call sendUndo here.
+                case .undo(let sessionId, let operationId):
+                    let outcome = await sendUndo(in: field)
+                    let update = try field.session.replyToUndo(
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        outcome: outcome
+                    )
 
-                    throw CocoaError(.featureUnsupported)
+                    guard self.focused?.session === field.session else {
+                        return update
+                    }
+
+                    pendingUpdates.append(update)
                 }
             }
         }
