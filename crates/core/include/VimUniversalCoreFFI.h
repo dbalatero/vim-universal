@@ -19,6 +19,7 @@ extern "C" {
 #define VU_STATUS_INVALID_SNAPSHOT_REPLY 8U
 #define VU_STATUS_INVALID_CARET_CHANGE_REPLY 9U
 #define VU_STATUS_INVALID_INPUT_DELIVERY_REPLY 10U
+#define VU_STATUS_INVALID_UNDO_REPLY 11U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -69,8 +70,7 @@ typedef struct {
   // Field session ID the request belongs to
   uint64_t session_id;
 
-  // Operation ID for READ_FIELD_SNAPSHOT, SET_CARET, DELETE_RANGE, and
-  // DELIVER_INPUTS. Zero for DISCARD_INPUTS.
+  // Echo this ID in the reply. Zero for DISCARD_INPUTS.
   uint64_t operation_id;
 
   // UTF-16 offset for SET_CARET. Zero for all other requests.
@@ -219,6 +219,14 @@ typedef struct {
   VUFieldSnapshot readback;
 } VUDeletionReply;
 
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  uint32_t posted;           // 1 if the adapter posted undo, 0 otherwise.
+  uint32_t readback_outcome; // VU_SNAPSHOT_OUTCOME_*
+  VUFieldSnapshot readback;
+} VUUndoReply;
+
 #define VU_INPUT_DELIVERY_OUTCOME_DELIVERED 0U
 #define VU_INPUT_DELIVERY_OUTCOME_REFUSED 1U
 // Terminal: the adapter confirmed delivery of a nonempty prefix and released
@@ -267,6 +275,19 @@ vu_session_reply_to_caret_change(VUSessionHandle handle,
  */
 VUSessionUpdateResult vu_session_reply_to_deletion(VUSessionHandle handle,
                                                    VUDeletionReply reply);
+
+/**
+ * Echo both IDs from the UNDO request. Report the observed field state even
+ * if the adapter could not post undo. For AVAILABLE, keep the UTF-16 text
+ * readable and unchanged until this call returns. Otherwise zero-initialize
+ * readback.
+ *
+ * Invalid posted values return VU_STATUS_INVALID_UNDO_REPLY. Unknown readback
+ * outcomes return VU_STATUS_INVALID_SNAPSHOT_REPLY. Free result.update once
+ * with vu_owned_session_update_free on every result.
+ */
+VUSessionUpdateResult vu_session_reply_to_undo(VUSessionHandle handle,
+                                               VUUndoReply reply);
 
 VUSessionUpdateResult
 vu_session_reply_to_input_delivery(VUSessionHandle handle,
