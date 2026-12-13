@@ -150,6 +150,7 @@ pub(crate) fn chars_under_cursor_range(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PairTextObject {
     DoubleQuote,
+    SingleQuote,
 }
 
 impl PairTextObject {
@@ -157,6 +158,8 @@ impl PairTextObject {
         match (self, opening) {
             (Self::DoubleQuote, '"') => Some('"'),
             (Self::DoubleQuote, '“') => Some('”'),
+            (Self::SingleQuote, '\'') => Some('\''),
+            (Self::SingleQuote, '‘') => Some('’'),
             _ => None,
         }
     }
@@ -1296,6 +1299,9 @@ mod tests {
         // Expected bounds are document-relative UTF-16 offsets, end exclusive.
         macro_rules! case {
             ($name:ident, $input:expr, $count:expr, $bounds:expr) => {
+                case!(DoubleQuote, $name, $input, $count, $bounds);
+            };
+            ($pair:ident, $name:ident, $input:expr, $count:expr, $bounds:expr) => {
                 #[test]
                 fn $name() {
                     let (before, after) = $input.split_once('|').unwrap();
@@ -1309,7 +1315,7 @@ mod tests {
                     let result = inner_pair_range(
                         &text,
                         origin,
-                        PairTextObject::DoubleQuote,
+                        PairTextObject::$pair,
                         $count,
                     );
 
@@ -1317,7 +1323,9 @@ mod tests {
                     let expected = bounds.map(|(start, end)| {
                         motion_range(start, end, Exclusive)
                     });
-                    assert_eq!(result, Ok(expected), "i\" on {:?}", $input);
+
+                    let pair = stringify!($pair);
+                    assert_eq!(result, Ok(expected), "{pair} on {:?}", $input);
                 }
             };
         }
@@ -1399,6 +1407,20 @@ mod tests {
         case!(split_pair_at_cr, "\"|x\ry\"", 1, None);
         case!(split_pair_at_crlf, "\"|x\r\ny\"", 1, None);
         case!(at_document_end, "\"two\"|", 1, None);
+
+        case!(SingleQuote, single_inside, "say 't|wo'.", 1, Some((5, 8)));
+        case!(SingleQuote, single_closing, "say 'two|'.", 1, Some((5, 8)));
+        case!(SingleQuote, single_empty, "'|'", 1, Some((1, 1)));
+        case!(SingleQuote, single_escaped, r"'don\'|t'", 1, Some((1, 7)));
+        case!(SingleQuote, single_count, "'|one' 'two'", 4, Some((0, 5)));
+        case!(SingleQuote, single_split_pair, "'|x\ny'", 1, None);
+        case!(SingleQuote, ignores_double_quotes, r#""|x" “y”"#, 1, None);
+
+        // Smart quotes extend stock Neovim's i' behavior.
+        case!(SingleQuote, smart_single, "😀 ‘h|i’", 1, Some((4, 6)));
+        case!(SingleQuote, smart_single_count, "😀 ‘h|i’", 2, Some((3, 7)));
+        case!(SingleQuote, smart_single_wrong_close, "‘|abc'", 1, None);
+        case!(SingleQuote, straight_single_wrong_close, "'|abc’", 1, None);
 
         #[test]
         fn validates_count_text_and_origin() {

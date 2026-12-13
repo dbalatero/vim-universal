@@ -218,6 +218,13 @@ impl PendingCommand {
                 })
             }
             PendingCommandState::AwaitInnerTextObject => match key {
+                Key::Character('\'') => {
+                    let count = self.effective_count();
+                    self.complete_motion(VimMotion::InnerPair {
+                        count,
+                        object: PairTextObject::SingleQuote,
+                    })
+                }
                 Key::Character('"') => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerPair {
@@ -451,6 +458,27 @@ mod tests {
                 );
                 assert!(pending.display_text().is_empty());
             }
+        }
+
+        #[test]
+        fn single_quote_completes_delete_with_inner_pair_motion() {
+            let mut pending = PendingCommand::new();
+            pending.handle_key(Key::Character('d'));
+            pending.handle_key(Key::Character('i'));
+
+            let result = pending.handle_key(Key::Character('\''));
+
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Delete,
+                    motion: VimMotion::InnerPair {
+                        object: PairTextObject::SingleQuote,
+                        count: 1,
+                    },
+                })
+            ));
+            assert!(pending.display_text().is_empty());
         }
 
         #[test]
