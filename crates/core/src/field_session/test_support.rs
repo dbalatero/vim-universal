@@ -225,9 +225,10 @@ impl FakeField {
                     outcome: InputDeliveryOutcome::Delivered,
                 })
             }
-            PlatformRequest::Undo {
+            PlatformRequest::HistoryStep {
                 session_id,
                 operation_id,
+                direction: HistoryDirection::Undo,
             } => {
                 assert_eq!(session_id, session.id);
                 if let Some(previous) = self.undo_history.pop() {
@@ -235,7 +236,7 @@ impl FakeField {
                     self.selection = previous.selection;
                 }
 
-                session.handle_undo_reply(UndoReply {
+                session.handle_history_step_reply(HistoryStepReply {
                     session_id,
                     operation_id,
                     posted: true,
@@ -354,9 +355,10 @@ pub(crate) fn prepare_pending_undo(session: &mut FieldSession) -> OperationId {
     assert_eq!(response.update.ui_state.mode, Mode::Normal);
     assert!(response.update.ui_state.pending_input.is_empty());
     let [
-        PlatformRequest::Undo {
+        PlatformRequest::HistoryStep {
             session_id,
             operation_id,
+            direction: HistoryDirection::Undo,
         },
     ] = response.update.requests.as_slice()
     else {

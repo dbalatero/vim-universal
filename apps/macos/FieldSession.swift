@@ -68,6 +68,7 @@ public enum SessionError: Error {
     case inputIdExhausted
     case invalidKeyDecision(UInt32)
     case invalidRequestType(UInt32)
+    case invalidHistoryDirection(UInt32)
     case unsupportedDeleteRange
     case invalidSessionFailure(UInt32)
     case unexpectedRequestCount(Int)
@@ -172,6 +173,19 @@ public struct FieldKeyResponse {
     public let inputId: UInt64
 }
 
+public enum HistoryDirection {
+    case undo
+
+    init(_ raw: UInt32) throws {
+        switch raw {
+        case VU_HISTORY_DIRECTION_UNDO:
+            self = .undo
+        default:
+            throw SessionError.invalidHistoryDirection(raw)
+        }
+    }
+}
+
 public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
     case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
@@ -187,9 +201,10 @@ public enum PlatformRequest {
         operationId: UInt64,
         inputIds: [UInt64]
     )
-    case undo(
+    case historyStep(
         sessionId: UInt64,
         operationId: UInt64,
+        direction: HistoryDirection
     )
 }
 
@@ -242,10 +257,11 @@ extension PlatformRequest {
                 operationId: raw.operation_id,
                 inputIds: Array(ids),
             )
-        case VU_REQUEST_UNDO:
-            self = .undo(
+        case VU_REQUEST_HISTORY_STEP:
+            self = .historyStep(
                 sessionId: raw.session_id,
                 operationId: raw.operation_id,
+                direction: try HistoryDirection(raw.history_direction)
             )
         default:
             throw SessionError.invalidRequestType(raw.request_type)
@@ -259,7 +275,7 @@ public enum FieldSnapshotOutcome {
     case targetUnavailable
 }
 
-enum UndoOutcome {
+enum HistoryStepOutcome {
     case notPosted(readback: FieldSnapshotOutcome)
     case posted(readback: FieldSnapshotOutcome)
 }
@@ -386,10 +402,10 @@ public final class FieldSession {
         }
     }
 
-    func replyToUndo(
+    func replyToHistoryStep(
         sessionId: UInt64,
         operationId: UInt64,
-        outcome: UndoOutcome
+        outcome: HistoryStepOutcome
     ) throws -> FieldSessionUpdate {
         let (posted, readback): (UInt32, FieldSnapshotOutcome) =
             switch outcome {
@@ -398,14 +414,14 @@ public final class FieldSession {
             }
 
         return try replyWithReadback(readback) { handle, status, snapshot in
-            let reply = VUUndoReply(
+            let reply = VUHistoryStepReply(
                 session_id: sessionId,
                 operation_id: operationId,
                 posted: posted,
                 readback_outcome: status,
                 readback: snapshot
             )
-            return vu_session_reply_to_undo(handle, reply)
+            return vu_session_reply_to_history_step(handle, reply)
         }
     }
 

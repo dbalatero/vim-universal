@@ -6,9 +6,10 @@ use icu_segmenter::GraphemeClusterSegmenter;
 use crate::field_session_protocol::{
     CaretChangeOutcome, CaretChangeReply, DeletionReply, FieldInputFacts,
     FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
-    FieldSnapshotFailure, FieldSnapshotReply, InputDeliveryOutcome,
-    InputDeliveryReply, InputId, KeyHandlingDecision, KeyInput, KeyResponse,
-    Mode, OperationId, PlatformRequest, UiState, UndoReply,
+    FieldSnapshotFailure, FieldSnapshotReply, HistoryDirection,
+    HistoryStepReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
+    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
+    PlatformRequest, UiState,
 };
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
@@ -79,7 +80,7 @@ enum FieldExecutionState {
         mode_after_deletion: Mode,
         caret_after_deletion: Option<Utf16Offset>,
     },
-    AwaitingUndo {
+    AwaitingHistoryStep {
         operation_id: OperationId,
     },
 }
@@ -93,7 +94,7 @@ impl FieldExecutionState {
             Self::AwaitingFieldSnapshot { operation_id, .. }
             | Self::AwaitingCaretChange { operation_id, .. }
             | Self::AwaitingDeletion { operation_id, .. }
-            | Self::AwaitingUndo { operation_id, .. }
+            | Self::AwaitingHistoryStep { operation_id, .. }
             | Self::AwaitingFieldDelivery { operation_id, .. } => {
                 Some(*operation_id)
             }
@@ -500,12 +501,10 @@ impl FieldSession {
                             )
                         }
                     }
-                    VimCommand::Undo => {
-                        unreachable!("firing Undo does not request a snapshot")
-                    }
-                    VimCommand::EnterInsertMode => {
+                    VimCommand::HistoryStep(_)
+                    | VimCommand::EnterInsertMode => {
                         unreachable!(
-                            "entering Insert mode does not request a snapshot"
+                            "only motions and operators request a snapshot"
                         )
                     }
                 };
@@ -530,14 +529,19 @@ impl FieldSession {
         }
     }
 
-    fn request_undo(&mut self) -> PlatformRequest {
+    fn request_history_step(
+        &mut self,
+        direction: HistoryDirection,
+    ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
 
-        self.execution = FieldExecutionState::AwaitingUndo { operation_id };
+        self.execution =
+            FieldExecutionState::AwaitingHistoryStep { operation_id };
 
-        PlatformRequest::Undo {
+        PlatformRequest::HistoryStep {
             session_id: self.id,
             operation_id,
+            direction,
         }
     }
 
@@ -652,11 +656,11 @@ impl FieldSession {
         }
     }
 
-    pub fn handle_undo_reply(
+    pub fn handle_history_step_reply(
         &mut self,
-        reply: UndoReply<'_>,
+        reply: HistoryStepReply<'_>,
     ) -> FieldSessionUpdate {
-        let FieldExecutionState::AwaitingUndo { operation_id } =
+        let FieldExecutionState::AwaitingHistoryStep { operation_id } =
             &self.execution
         else {
             return self.empty_update();
@@ -930,8 +934,8 @@ impl FieldSession {
                     FieldOperationPurpose::ExecuteCommand(command),
                 )]
             }
-            VimParseResult::Complete(VimCommand::Undo) => {
-                vec![self.request_undo()]
+            VimParseResult::Complete(VimCommand::HistoryStep(direction)) => {
+                vec![self.request_history_step(direction)]
             }
             VimParseResult::Pending
             | VimParseResult::Canceled
@@ -1131,11 +1135,8 @@ fn resolve_command_range(
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
         VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
-        VimCommand::Undo => {
-            unreachable!("firing Undo does not request a snapshot")
-        }
-        VimCommand::EnterInsertMode => {
-            unreachable!("entering Insert mode does not request a snapshot")
+        VimCommand::HistoryStep(_) | VimCommand::EnterInsertMode => {
+            unreachable!("only motions and operators have a command range")
         }
     };
 
@@ -4057,7 +4058,7 @@ mod tests {
             }
         }
 
-        mod undo_reply {
+        mod history_step_reply {
             use super::*;
             use crate::field_session::test_support::prepare_pending_undo;
 
@@ -4079,7 +4080,8 @@ mod tests {
                 assert_eq!(queued.decision, KeyHandlingDecision::Defer);
                 assert_unchanged_update(&queued.update);
                 let [
-                    first_undo @ PlatformRequest::Undo {
+                    first_undo @ PlatformRequest::HistoryStep {
+                        direction: HistoryDirection::Undo,
                         operation_id: first_id,
                         ..
                     },
@@ -4092,7 +4094,8 @@ mod tests {
 
                 let [
                     discard,
-                    next_undo @ PlatformRequest::Undo {
+                    next_undo @ PlatformRequest::HistoryStep {
+                        direction: HistoryDirection::Undo,
                         operation_id: next_id,
                         ..
                     },
@@ -4200,7 +4203,7 @@ mod tests {
                 let mut field = FakeField::from_marked_text("a|bc def");
                 field.type_char(&mut session, 2, 'w');
 
-                let reply = |session_id, operation_id| UndoReply {
+                let reply = |session_id, operation_id| HistoryStepReply {
                     session_id,
                     operation_id,
                     posted: true,
@@ -4211,18 +4214,18 @@ mod tests {
                     reply(FieldSessionId(session_id.0 + 1), operation_id),
                     reply(session_id, OperationId(operation_id.0 + 1)),
                 ] {
-                    let ignored = session.handle_undo_reply(stale);
+                    let ignored = session.handle_history_step_reply(stale);
 
                     assert_unchanged_update(&ignored);
                 }
 
-                let resumed =
-                    session.handle_undo_reply(reply(session_id, operation_id));
+                let resumed = session
+                    .handle_history_step_reply(reply(session_id, operation_id));
 
                 let [discard, snapshot] = resumed.requests.try_into().unwrap();
 
-                let duplicate =
-                    session.handle_undo_reply(reply(session_id, operation_id));
+                let duplicate = session
+                    .handle_history_step_reply(reply(session_id, operation_id));
 
                 assert_unchanged_update(&duplicate);
 
@@ -4245,12 +4248,13 @@ mod tests {
                 ] {
                     let (mut session, operation_id) = awaiting_undo();
 
-                    let update = session.handle_undo_reply(UndoReply {
-                        session_id: session.id,
-                        operation_id,
-                        posted,
-                        readback,
-                    });
+                    let update =
+                        session.handle_history_step_reply(HistoryStepReply {
+                            session_id: session.id,
+                            operation_id,
+                            posted,
+                            readback,
+                        });
 
                     assert_unchanged_update(&update);
                     assert!(matches!(
@@ -4267,12 +4271,15 @@ mod tests {
                     let queued = press_char(&mut session, 2, 'w');
                     assert_eq!(queued.decision, KeyHandlingDecision::Defer);
 
-                    let update = session.handle_undo_reply(UndoReply {
-                        session_id: session.id,
-                        operation_id,
-                        posted,
-                        readback: Err(FieldSnapshotFailure::TargetUnavailable),
-                    });
+                    let update =
+                        session.handle_history_step_reply(HistoryStepReply {
+                            session_id: session.id,
+                            operation_id,
+                            posted,
+                            readback: Err(
+                                FieldSnapshotFailure::TargetUnavailable,
+                            ),
+                        });
 
                     assert!(session.is_retired());
                     assert_eq!(

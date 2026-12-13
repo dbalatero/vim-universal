@@ -153,7 +153,10 @@ public final class FieldSessionController {
 
     }
 
-    private func sendUndo(in field: FocusedField) async -> UndoOutcome {
+    private func sendHistoryStep(
+        _ direction: HistoryDirection,
+        in field: FocusedField
+    ) async -> HistoryStepOutcome {
         guard focused?.session === field.session else {
             return .notPosted(readback: .targetUnavailable)
         }
@@ -177,8 +180,12 @@ public final class FieldSessionController {
             )
         else { return .notPosted(readback: readback) }
 
-        down.flags = .maskCommand
-        up.flags = .maskCommand
+        let modifiers: CGEventFlags =
+            switch direction {
+            case .undo: .maskCommand
+            }
+        down.flags = modifiers
+        up.flags = modifiers
 
         postManualEvent(down, field.processID)
         postManualEvent(up, field.processID)
@@ -402,9 +409,9 @@ public final class FieldSessionController {
                             outcome: outcome
                         )
                     )
-                case .undo(let sessionId, let operationId):
-                    let outcome = await sendUndo(in: field)
-                    let update = try field.session.replyToUndo(
+                case .historyStep(let sessionId, let operationId, let direction):
+                    let outcome = await sendHistoryStep(direction, in: field)
+                    let update = try field.session.replyToHistoryStep(
                         sessionId: sessionId,
                         operationId: operationId,
                         outcome: outcome

@@ -169,6 +169,19 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertEqual(session.uiState.mode, .normal)
     }
 
+    func testHistoryStepRejectsAnUnknownDirection() {
+        var request = VUPlatformRequest()
+        request.request_type = VU_REQUEST_HISTORY_STEP
+        request.history_direction = UInt32.max
+
+        XCTAssertThrowsError(try PlatformRequest(request)) { error in
+            guard case SessionError.invalidHistoryDirection(let tag) = error
+            else { return XCTFail("Unexpected error: \(error)") }
+
+            XCTAssertEqual(tag, UInt32.max)
+        }
+    }
+
     func testFindThenReturnToHostTypingThroughBridge() throws {
         let session = try FieldSession()
         let text = "a😀i"
@@ -178,7 +191,7 @@ final class FieldSessionTests: XCTestCase {
             case deleteRange
             case discardInputs
             case deliverInputs
-            case undo
+            case historyStep
         }
 
         func fulfill(_ request: PlatformRequest) throws -> FieldSessionUpdate {
@@ -210,8 +223,8 @@ final class FieldSessionTests: XCTestCase {
                 throw UnexpectedRequest.discardInputs
             case .deliverInputs:
                 throw UnexpectedRequest.deliverInputs
-            case .undo:
-                throw UnexpectedRequest.undo
+            case .historyStep:
+                throw UnexpectedRequest.historyStep
             }
         }
 

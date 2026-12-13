@@ -6,8 +6,9 @@ use crate::{
         CaretChangeOutcome, CaretChangeReply, CompositionState, DeletionReply,
         FieldInputFacts, FieldSessionFailure, FieldSessionId,
         FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
-        InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
-        KeyResponse, OperationId, PlatformRequest, UndoReply,
+        HistoryDirection, HistoryStepReply, InputDeliveryOutcome,
+        InputDeliveryReply, InputId, KeyHandlingDecision, KeyResponse,
+        OperationId, PlatformRequest,
     },
     field_snapshot::FieldSnapshot,
 };
@@ -24,7 +25,7 @@ const VU_STATUS_INVALID_FIELD_INPUT_FACTS: u32 = 7;
 const VU_STATUS_INVALID_SNAPSHOT_REPLY: u32 = 8;
 const VU_STATUS_INVALID_CARET_CHANGE_REPLY: u32 = 9;
 const VU_STATUS_INVALID_INPUT_DELIVERY_REPLY: u32 = 10;
-const VU_STATUS_INVALID_UNDO_REPLY: u32 = 11;
+const VU_STATUS_INVALID_HISTORY_STEP_REPLY: u32 = 11;
 
 fn session_registry_error_status(error: SessionRegistryError) -> u32 {
     match error {
@@ -156,7 +157,7 @@ pub struct VUDeletionReply {
 }
 
 #[repr(C)]
-pub struct VUUndoReply {
+pub struct VUHistoryStepReply {
     session_id: u64,
     operation_id: u64,
     posted: u32,
@@ -701,24 +702,24 @@ pub unsafe extern "C" fn vu_session_reply_to_deletion(
     }
 }
 
-/// Reports whether the adapter posted undo and what it observed afterward.
+/// Reports dispatch and the observed field state for a history step.
 ///
 /// # Safety
 ///
 /// For AVAILABLE, the caller must uphold the UTF-16 buffer contract of
 /// `VUFieldSnapshot::decode` until this call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vu_session_reply_to_undo(
+pub unsafe extern "C" fn vu_session_reply_to_history_step(
     handle: VUSessionHandle,
-    reply: VUUndoReply,
+    reply: VUHistoryStepReply,
 ) -> VUSessionUpdateResult {
     let result = std::panic::catch_unwind(|| {
         let posted = decode_abi_bool(reply.posted)
-            .map_err(|_| VU_STATUS_INVALID_UNDO_REPLY)?;
+            .map_err(|_| VU_STATUS_INVALID_HISTORY_STEP_REPLY)?;
         // SAFETY: The caller keeps the readback valid until the call returns.
         let readback =
             unsafe { reply.readback.decode_outcome(reply.readback_outcome)? };
-        let reply = UndoReply {
+        let reply = HistoryStepReply {
             session_id: FieldSessionId(reply.session_id),
             operation_id: OperationId(reply.operation_id),
             posted,
@@ -726,7 +727,9 @@ pub unsafe extern "C" fn vu_session_reply_to_undo(
         };
 
         let update = session_registry()
-            .with_session(handle, |session| session.handle_undo_reply(reply))
+            .with_session(handle, |session| {
+                session.handle_history_step_reply(reply)
+            })
             .map_err(session_registry_error_status)?;
         Ok(VUOwnedSessionUpdate::from_update(update))
     })
@@ -869,11 +872,16 @@ const VU_REQUEST_SET_CARET: u32 = 1;
 const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
 const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
 const VU_REQUEST_DELETE_RANGE: u32 = 4;
-const VU_REQUEST_UNDO: u32 = 5;
+const VU_REQUEST_HISTORY_STEP: u32 = 5;
 
+const VU_HISTORY_DIRECTION_UNDO: u32 = 1;
+
+// Unused payload fields are zero or null for every request type.
+#[derive(Default)]
 #[repr(C)]
 pub struct VUPlatformRequest {
     pub request_type: u32,
+    pub history_direction: u32,
     pub session_id: u64,
 
     // Not used for DISCARD_INPUTS
@@ -916,15 +924,9 @@ impl VUPlatformRequest {
                 operation_id,
             } => VUPlatformRequest {
                 request_type: VU_REQUEST_READ_FIELD_SNAPSHOT,
-                range_start: 0,
-                range_length: 0,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
-
-                // unused:
-                caret_position: 0,
-                input_ids: std::ptr::null(),
-                input_ids_len: 0,
+                ..Self::default()
             },
             PlatformRequest::SetCaret {
                 session_id,
@@ -932,15 +934,10 @@ impl VUPlatformRequest {
                 position,
             } => VUPlatformRequest {
                 request_type: VU_REQUEST_SET_CARET,
-                range_start: 0,
-                range_length: 0,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
                 caret_position: position.0,
-
-                // unused:
-                input_ids: std::ptr::null(),
-                input_ids_len: 0,
+                ..Self::default()
             },
             PlatformRequest::DeleteRange {
                 session_id,
@@ -953,9 +950,7 @@ impl VUPlatformRequest {
                 operation_id: operation_id.0,
                 range_start: start.0,
                 range_length: length,
-                caret_position: 0,
-                input_ids: std::ptr::null(),
-                input_ids_len: 0,
+                ..Self::default()
             },
             PlatformRequest::DiscardInputs {
                 session_id,
@@ -965,15 +960,10 @@ impl VUPlatformRequest {
 
                 VUPlatformRequest {
                     request_type: VU_REQUEST_DISCARD_INPUTS,
-                    range_start: 0,
-                    range_length: 0,
                     session_id: session_id.0,
                     input_ids,
                     input_ids_len,
-
-                    // Unused
-                    caret_position: 0,
-                    operation_id: 0,
+                    ..Self::default()
                 }
             }
             PlatformRequest::DeliverInputs {
@@ -985,34 +975,26 @@ impl VUPlatformRequest {
 
                 VUPlatformRequest {
                     request_type: VU_REQUEST_DELIVER_INPUTS,
-                    range_start: 0,
-                    range_length: 0,
                     session_id: session_id.0,
                     operation_id: operation_id.0,
                     input_ids,
                     input_ids_len,
-
-                    // Unused
-                    caret_position: 0,
+                    ..Self::default()
                 }
             }
-            PlatformRequest::Undo {
+            PlatformRequest::HistoryStep {
                 session_id,
                 operation_id,
-            } => {
-                VUPlatformRequest {
-                    request_type: VU_REQUEST_UNDO,
-                    session_id: session_id.0,
-                    operation_id: operation_id.0,
-
-                    // Unused
-                    range_start: 0,
-                    range_length: 0,
-                    caret_position: 0,
-                    input_ids: std::ptr::null(),
-                    input_ids_len: 0,
-                }
-            }
+                direction,
+            } => VUPlatformRequest {
+                request_type: VU_REQUEST_HISTORY_STEP,
+                session_id: session_id.0,
+                operation_id: operation_id.0,
+                history_direction: match direction {
+                    HistoryDirection::Undo => VU_HISTORY_DIRECTION_UNDO,
+                },
+                ..Self::default()
+            },
         }
     }
 }
@@ -1204,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_reply_validates_dispatch_before_consuming_the_operation() {
+    fn history_step_reply_validates_dispatch_before_consuming_the_operation() {
         use crate::field_session::test_support::prepare_pending_undo;
 
         let text: Vec<u16> = "😀abc".encode_utf16().collect();
@@ -1218,7 +1200,7 @@ mod tests {
                 .with_session(created.handle, prepare_pending_undo)
                 .ok()
                 .expect("registered test session");
-            let reply = |posted, readback_outcome| VUUndoReply {
+            let reply = |posted, readback_outcome| VUHistoryStepReply {
                 session_id: created.handle,
                 operation_id: operation_id.0,
                 posted,
@@ -1236,13 +1218,13 @@ mod tests {
             for (invalid, expected) in [
                 (
                     reply(2, VU_SNAPSHOT_OUTCOME_AVAILABLE),
-                    VU_STATUS_INVALID_UNDO_REPLY,
+                    VU_STATUS_INVALID_HISTORY_STEP_REPLY,
                 ),
                 (reply(posted, u32::MAX), VU_STATUS_INVALID_SNAPSHOT_REPLY),
             ] {
                 // SAFETY: text remains readable throughout the call.
                 let result = unsafe {
-                    vu_session_reply_to_undo(created.handle, invalid)
+                    vu_session_reply_to_history_step(created.handle, invalid)
                 };
 
                 assert_eq!(result.status, expected);
@@ -1252,7 +1234,7 @@ mod tests {
 
             // SAFETY: text remains readable throughout the call.
             let result = unsafe {
-                vu_session_reply_to_undo(
+                vu_session_reply_to_history_step(
                     created.handle,
                     reply(posted, VU_SNAPSHOT_OUTCOME_AVAILABLE),
                 )
