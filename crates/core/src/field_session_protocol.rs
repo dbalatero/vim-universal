@@ -64,6 +64,12 @@ pub struct UiState {
     pub pending_input: String,
 }
 
+/// Which way to step through the host application's edit history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryDirection {
+    Undo,
+}
+
 /// Defines work that the platform adapter needs to do on behalf of a field session
 #[derive(Debug)]
 pub(crate) enum PlatformRequest {
@@ -98,9 +104,10 @@ pub(crate) enum PlatformRequest {
         operation_id: OperationId,
         input_ids: Vec<InputId>,
     },
-    Undo {
+    HistoryStep {
         session_id: FieldSessionId,
         operation_id: OperationId,
+        direction: HistoryDirection,
     },
 }
 
@@ -154,9 +161,10 @@ pub struct DeletionReply<'text> {
     pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
 }
 
-pub struct UndoReply<'text> {
+pub struct HistoryStepReply<'text> {
     pub session_id: FieldSessionId,
     pub operation_id: OperationId,
+    /// Dispatch can succeed even when the host has no more history.
     pub posted: bool,
     pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
 }

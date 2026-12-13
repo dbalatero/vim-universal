@@ -1,4 +1,5 @@
 use crate::{
+    field_session_protocol::HistoryDirection,
     key::Key,
     motion::{FindDirection, FindLanding, LineMotion, PairTextObject},
 };
@@ -175,7 +176,9 @@ impl PendingCommand {
                     Key::Character('u') if self.pending_operator.is_none() => {
                         *self = Self::new();
 
-                        VimParseResult::Complete(VimCommand::Undo)
+                        VimParseResult::Complete(VimCommand::HistoryStep(
+                            HistoryDirection::Undo,
+                        ))
                     }
                     Key::Character('w') => {
                         self.complete_motion(VimMotion::WordForward { count })
@@ -370,7 +373,7 @@ pub(crate) enum VimCommand {
         motion: VimMotion,
     },
 
-    Undo,
+    HistoryStep(HistoryDirection),
 }
 
 impl VimCommand {
@@ -689,7 +692,9 @@ mod tests {
 
             assert!(matches!(
                 result,
-                VimParseResult::Complete(VimCommand::Undo)
+                VimParseResult::Complete(VimCommand::HistoryStep(
+                    HistoryDirection::Undo
+                ))
             ));
             assert!(pending.display_text().is_empty());
         }

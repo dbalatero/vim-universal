@@ -19,7 +19,7 @@ extern "C" {
 #define VU_STATUS_INVALID_SNAPSHOT_REPLY 8U
 #define VU_STATUS_INVALID_CARET_CHANGE_REPLY 9U
 #define VU_STATUS_INVALID_INPUT_DELIVERY_REPLY 10U
-#define VU_STATUS_INVALID_UNDO_REPLY 11U
+#define VU_STATUS_INVALID_HISTORY_STEP_REPLY 11U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -62,10 +62,15 @@ typedef struct {
 #define VU_REQUEST_DISCARD_INPUTS 2U
 #define VU_REQUEST_DELIVER_INPUTS 3U
 #define VU_REQUEST_DELETE_RANGE 4U
-#define VU_REQUEST_UNDO 5U
+#define VU_REQUEST_HISTORY_STEP 5U
+
+#define VU_HISTORY_DIRECTION_UNDO 1U
 
 typedef struct {
   uint32_t request_type; // VU_REQUEST_*
+
+  // VU_HISTORY_DIRECTION_* for HISTORY_STEP. Zero for other requests.
+  uint32_t history_direction;
 
   // Field session ID the request belongs to
   uint64_t session_id;
@@ -222,10 +227,10 @@ typedef struct {
 typedef struct {
   uint64_t session_id;
   uint64_t operation_id;
-  uint32_t posted;           // 1 if the adapter posted undo, 0 otherwise.
+  uint32_t posted;           // 1 if the adapter posted the step, 0 otherwise.
   uint32_t readback_outcome; // VU_SNAPSHOT_OUTCOME_*
   VUFieldSnapshot readback;
-} VUUndoReply;
+} VUHistoryStepReply;
 
 #define VU_INPUT_DELIVERY_OUTCOME_DELIVERED 0U
 #define VU_INPUT_DELIVERY_OUTCOME_REFUSED 1U
@@ -277,17 +282,18 @@ VUSessionUpdateResult vu_session_reply_to_deletion(VUSessionHandle handle,
                                                    VUDeletionReply reply);
 
 /**
- * Echo both IDs from the UNDO request. Report the observed field state even
- * if the adapter could not post undo. For AVAILABLE, keep the UTF-16 text
- * readable and unchanged until this call returns. Otherwise zero-initialize
- * readback.
+ * Echo both IDs from the HISTORY_STEP request. Report the observed field
+ * state even if the adapter could not post the step. For AVAILABLE, keep
+ * the UTF-16 text readable and unchanged until this call returns.
+ * Otherwise zero-initialize readback.
  *
- * Invalid posted values return VU_STATUS_INVALID_UNDO_REPLY. Unknown readback
- * outcomes return VU_STATUS_INVALID_SNAPSHOT_REPLY. Free result.update once
- * with vu_owned_session_update_free on every result.
+ * Invalid posted values return VU_STATUS_INVALID_HISTORY_STEP_REPLY.
+ * Unknown readback outcomes return VU_STATUS_INVALID_SNAPSHOT_REPLY.
+ * Free result.update once with vu_owned_session_update_free on every result.
  */
-VUSessionUpdateResult vu_session_reply_to_undo(VUSessionHandle handle,
-                                               VUUndoReply reply);
+VUSessionUpdateResult
+vu_session_reply_to_history_step(VUSessionHandle handle,
+                                 VUHistoryStepReply reply);
 
 VUSessionUpdateResult
 vu_session_reply_to_input_delivery(VUSessionHandle handle,
