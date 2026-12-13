@@ -180,8 +180,8 @@ public final class FieldSessionController {
         down.flags = .maskCommand
         up.flags = .maskCommand
 
-        postEvent(down, field.processID)
-        postEvent(up, field.processID)
+        postManualEvent(down, field.processID)
+        postManualEvent(up, field.processID)
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .milliseconds(100))
@@ -258,8 +258,8 @@ public final class FieldSessionController {
             return .targetUnavailable
         }
 
-        postEvent(down, field.processID)
-        postEvent(up, field.processID)
+        postManualEvent(down, field.processID)
+        postManualEvent(up, field.processID)
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .milliseconds(100))
@@ -420,5 +420,14 @@ public final class FieldSessionController {
         }
 
         return lastUpdate
+    }
+
+    private func postManualEvent(_ event: CGEvent, _ pid: pid_t) {
+        event.setIntegerValueField(
+            .eventSourceUserData,
+            value: manualEventMarker
+        )
+
+        postEvent(event, pid)
     }
 }
