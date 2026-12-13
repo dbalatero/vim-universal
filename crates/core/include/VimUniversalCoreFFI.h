@@ -61,6 +61,7 @@ typedef struct {
 #define VU_REQUEST_DISCARD_INPUTS 2U
 #define VU_REQUEST_DELIVER_INPUTS 3U
 #define VU_REQUEST_DELETE_RANGE 4U
+#define VU_REQUEST_UNDO 5U
 
 typedef struct {
   uint32_t request_type; // VU_REQUEST_*
@@ -68,8 +69,8 @@ typedef struct {
   // Field session ID the request belongs to
   uint64_t session_id;
 
-  // Operation ID for READ_FIELD_SNAPSHOT, SET_CARET, DELETE_RANGE, and DELIVER_INPUTS.
-  // Zero for DISCARD_INPUTS.
+  // Operation ID for READ_FIELD_SNAPSHOT, SET_CARET, DELETE_RANGE, and
+  // DELIVER_INPUTS. Zero for DISCARD_INPUTS.
   uint64_t operation_id;
 
   // UTF-16 offset for SET_CARET. Zero for all other requests.
@@ -261,7 +262,8 @@ vu_session_reply_to_caret_change(VUSessionHandle handle,
  * respectively, and zero-initialize readback.
  *
  * Unknown outcomes return VU_STATUS_INVALID_SNAPSHOT_REPLY. The caller
- * must free result.update once with vu_owned_session_update_free, even on error.
+ * must free result.update once with vu_owned_session_update_free, even on
+ * error.
  */
 VUSessionUpdateResult vu_session_reply_to_deletion(VUSessionHandle handle,
                                                    VUDeletionReply reply);

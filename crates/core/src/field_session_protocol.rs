@@ -98,6 +98,10 @@ pub(crate) enum PlatformRequest {
         operation_id: OperationId,
         input_ids: Vec<InputId>,
     },
+    Undo {
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

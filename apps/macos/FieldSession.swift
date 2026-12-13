@@ -187,6 +187,10 @@ public enum PlatformRequest {
         operationId: UInt64,
         inputIds: [UInt64]
     )
+    case undo(
+        sessionId: UInt64,
+        operationId: UInt64,
+    )
 }
 
 public enum InputDeliveryOutcome {
@@ -237,6 +241,11 @@ extension PlatformRequest {
                 sessionId: raw.session_id,
                 operationId: raw.operation_id,
                 inputIds: Array(ids),
+            )
+        case VU_REQUEST_UNDO:
+            self = .undo(
+                sessionId: raw.session_id,
+                operationId: raw.operation_id,
             )
         default:
             throw SessionError.invalidRequestType(raw.request_type)
