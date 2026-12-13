@@ -172,6 +172,11 @@ impl PendingCommand {
                         FindDirection::Backward,
                         FindLanding::BeforeTarget,
                     ),
+                    Key::Character('u') if self.pending_operator.is_none() => {
+                        *self = Self::new();
+
+                        VimParseResult::Complete(VimCommand::Undo)
+                    }
                     Key::Character('w') => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
@@ -364,6 +369,8 @@ pub(crate) enum VimCommand {
         operator: VimOperator,
         motion: VimMotion,
     },
+
+    Undo,
 }
 
 impl VimCommand {
@@ -675,6 +682,49 @@ mod tests {
         }
 
         #[test]
+        fn idle_u_completes_undo() {
+            let mut pending = PendingCommand::new();
+
+            let result = pending.handle_key(Key::Character('u'));
+
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::Undo)
+            ));
+            assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn u_after_an_operator_clears_the_prefix_without_undoing() {
+            for prefix in ["d", "c", "2d3", "c2"] {
+                let mut pending = PendingCommand::new();
+                for key in prefix.chars() {
+                    assert!(matches!(
+                        pending.handle_key(Key::Character(key)),
+                        VimParseResult::Pending
+                    ));
+                }
+
+                let result = pending.handle_key(Key::Character('u'));
+
+                assert!(
+                    matches!(result, VimParseResult::Unsupported),
+                    "{prefix}u returned {result:?}"
+                );
+                assert!(pending.display_text().is_empty());
+
+                let next = pending.handle_key(Key::Character('w'));
+
+                assert!(matches!(
+                    next,
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::WordForward { count: 1 }
+                    ))
+                ));
+            }
+        }
+
+        #[test]
         fn idle_i_completes_enter_insert_mode() {
             let mut pending = PendingCommand::new();
 
@@ -949,7 +999,7 @@ mod tests {
 
         #[test]
         fn accepts_space_and_command_letters_as_find_targets() {
-            for target in [' ', 'f', 'F', 'w', 'i'] {
+            for target in [' ', 'f', 'F', 'w', 'i', 'u'] {
                 let mut pending = PendingCommand::new();
                 pending.handle_key(Key::Character('f'));
                 assert!(matches!(

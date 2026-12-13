@@ -1207,13 +1207,13 @@ mod tests {
     fn undo_reply_validates_dispatch_before_consuming_the_operation() {
         use crate::field_session::test_support::prepare_pending_undo;
 
-        let created = vu_session_create();
-        assert_eq!(created.status, VU_STATUS_OK);
-        // SAFETY: the create result owns this standalone UI state.
-        unsafe { vu_owned_ui_state_free(created.ui_state) };
-
         let text: Vec<u16> = "😀abc".encode_utf16().collect();
         for posted in [0, 1] {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+            // SAFETY: the create result owns this standalone UI state.
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
             let operation_id = session_registry()
                 .with_session(created.handle, prepare_pending_undo)
                 .ok()
@@ -1273,8 +1273,8 @@ mod tests {
 
             // SAFETY: the caller has finished reading the owned update.
             unsafe { vu_owned_session_update_free(result.update) };
+            assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
         }
-        assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
     }
 
     mod vu_session_reply_to_input_delivery {

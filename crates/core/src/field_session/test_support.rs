@@ -1,12 +1,19 @@
 use super::*;
 use crate::field_session_protocol::CompositionState;
 use crate::field_snapshot::FieldSnapshot;
+use std::ops::Range;
+
+struct BeforeEdit {
+    text: Vec<u16>,
+    selection: Range<usize>,
+}
 
 // A plain-text fake adapter. It executes requests and reports its own
 // modeled field state, rather than echoing a verification verdict.
 pub(super) struct FakeField {
     pub(super) text: Vec<u16>,
-    selection: std::ops::Range<usize>,
+    selection: Range<usize>,
+    undo_history: Vec<BeforeEdit>,
     pub(super) retained: Vec<(InputId, char)>,
 }
 
@@ -31,6 +38,7 @@ impl FakeField {
         Self {
             text,
             selection,
+            undo_history: Vec::new(),
             retained: Vec::new(),
         }
     }
@@ -100,7 +108,16 @@ impl FakeField {
 
     pub(super) fn insert_char(&mut self, key: char) {
         let mut buffer = [0; 2];
-        let units = key.encode_utf16(&mut buffer);
+        self.replace_selection(key.encode_utf16(&mut buffer));
+    }
+
+    // Each replacement is one host undo step. Moving the caret adds none.
+    fn replace_selection(&mut self, units: &[u16]) {
+        self.undo_history.push(BeforeEdit {
+            text: self.text.clone(),
+            selection: self.selection.clone(),
+        });
+
         self.text
             .splice(self.selection.clone(), units.iter().copied());
         let caret = self.selection.start + units.len();
@@ -163,8 +180,9 @@ impl FakeField {
                 assert_eq!(session_id, session.id);
                 let start = usize::try_from(start.0).unwrap();
                 let length = usize::try_from(length).unwrap();
-                self.text.drain(start..start + length);
-                self.selection = start..start;
+                // Mirror the host's select-then-delete behavior.
+                self.selection = start..start + length;
+                self.replace_selection(&[]);
 
                 session.handle_deletion_reply(DeletionReply {
                     session_id,
@@ -207,8 +225,22 @@ impl FakeField {
                     outcome: InputDeliveryOutcome::Delivered,
                 })
             }
-            PlatformRequest::Undo { .. } => {
-                unimplemented!("undo not supported yet")
+            PlatformRequest::Undo {
+                session_id,
+                operation_id,
+            } => {
+                assert_eq!(session_id, session.id);
+                if let Some(previous) = self.undo_history.pop() {
+                    self.text = previous.text;
+                    self.selection = previous.selection;
+                }
+
+                session.handle_undo_reply(UndoReply {
+                    session_id,
+                    operation_id,
+                    posted: true,
+                    readback: Ok(self.snapshot()),
+                })
             }
         };
         Some(update)
@@ -314,9 +346,24 @@ pub(super) fn queue_motion_behind_deletion(
 
 pub(crate) fn prepare_pending_undo(session: &mut FieldSession) -> OperationId {
     session.mode = Mode::Normal;
-    let operation_id = session.allocate_operation_id();
-    session.execution = FieldExecutionState::AwaitingUndo { operation_id };
-    operation_id
+
+    let response = press_char(session, 1, 'u');
+
+    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+    assert_eq!(response.update.failure, None);
+    assert_eq!(response.update.ui_state.mode, Mode::Normal);
+    assert!(response.update.ui_state.pending_input.is_empty());
+    let [
+        PlatformRequest::Undo {
+            session_id,
+            operation_id,
+        },
+    ] = response.update.requests.as_slice()
+    else {
+        panic!("expected u to request only undo");
+    };
+    assert_eq!(*session_id, session.id);
+    *operation_id
 }
 
 pub(crate) fn prepare_pending_deletion(
