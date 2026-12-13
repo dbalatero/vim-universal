@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Dispatch
 import OSLog
 
@@ -6,6 +7,11 @@ private let log = Logger(
     subsystem: "com.balatero.VimUniversal",
     category: "controller"
 )
+
+enum UndoOutcome {
+    case notPosted(readback: FieldSnapshotOutcome)
+    case posted(readback: FieldSnapshotOutcome)
+}
 
 @MainActor
 public final class FieldSessionController {
@@ -150,6 +156,66 @@ public final class FieldSessionController {
 
         return KeyHandlingDecision.passThrough
 
+    }
+
+    private func sendUndo(in field: FocusedField) async -> UndoOutcome {
+        guard focused?.session === field.session else {
+            return .notPosted(readback: .targetUnavailable)
+        }
+
+        let readback = field.adapter.readSnapshot()
+        guard
+            case .available(let originalText, let originalSelection) = readback
+        else { return .notPosted(readback: readback) }
+
+        let z = CGKeyCode(kVK_ANSI_Z)
+        guard
+            let down = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: z,
+                keyDown: true
+            ),
+            let up = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: z,
+                keyDown: false
+            )
+        else { return .notPosted(readback: readback) }
+
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+
+        postEvent(down, field.processID)
+        postEvent(up, field.processID)
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(100))
+
+        while true {
+            guard focused?.session === field.session else {
+                return .posted(readback: .targetUnavailable)
+            }
+
+            let latest = field.adapter.readSnapshot()
+            guard case .available(let text, let selection) = latest else {
+                return .posted(readback: latest)
+            }
+
+            let textChanged = !text.utf16.elementsEqual(originalText.utf16)
+            let selectionChanged = selection != originalSelection
+
+            if textChanged || selectionChanged {
+                return .posted(readback: latest)
+            }
+
+            if clock.now >= deadline { return .posted(readback: latest) }
+
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                return .posted(readback: .acquisitionFailed)
+            }
+        }
     }
 
     private func deleteRange(
@@ -342,6 +408,8 @@ public final class FieldSessionController {
                         )
                     )
                 case .undo:
+                    // TODO: call sendUndo here.
+
                     throw CocoaError(.featureUnsupported)
                 }
             }
