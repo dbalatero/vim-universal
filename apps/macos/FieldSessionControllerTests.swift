@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import XCTest
 
 @testable import VimUniversalBridge
@@ -364,6 +365,186 @@ final class FieldSessionControllerTests: XCTestCase {
     }
 
     // MARK: - handleKey
+
+    func testUndoAfterXRestoresAnEmojiAndUsesAppKitsCaret() async throws {
+        let (element, editor) = try await testAXField(
+            "a😀bc",
+            multiline: true,
+            selection: NSRange(location: 3, length: 0)
+        )
+        editor.allowsUndo = true
+        let undoManager = try XCTUnwrap(editor.undoManager)
+        var undoEvents: [CGEventType] = []
+        var restoredSelection: NSRange?
+        let controller = FieldSessionController { event, pid in
+            XCTAssertEqual(pid, getpid())
+            XCTAssertEqual(
+                event.getIntegerValueField(.eventSourceUserData),
+                manualEventMarker
+            )
+            let key = event.getIntegerValueField(.keyboardEventKeycode)
+            switch key {
+            case Int64(kVK_Delete):
+                if event.type == .keyDown { editor.deleteBackward(nil) }
+            case Int64(kVK_ANSI_Z):
+                XCTAssertEqual(event.flags, .maskCommand)
+                undoEvents.append(event.type)
+                if event.type == .keyDown {
+                    XCTAssertTrue(undoManager.canUndo)
+                    undoManager.undo()
+                    restoredSelection = editor.selectedRange()
+                }
+            default:
+                XCTFail("Unexpected key code \(key)")
+            }
+        }
+        try controller.focusChanged(to: AXFieldAdapter(element))
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        try await waitForCaret(at: 1, in: editor)
+
+        XCTAssertEqual(press(.character("x")), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(editor.string, "abc")
+
+        XCTAssertEqual(press(.character("u")), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(undoEvents, [.keyDown, .keyUp])
+        XCTAssertEqual(editor.string, "a😀bc")
+        let restored = try XCTUnwrap(restoredSelection)
+        XCTAssertEqual(
+            editor.selectedRange(),
+            NSRange(location: restored.location, length: 0)
+        )
+        XCTAssertEqual(press(.character("i")), .consume)
+        XCTAssertEqual(press(.character("x")), .passThrough)
+    }
+
+    func testUndoCollapsesASelectionEvenWhenTextIsUnchanged() async throws {
+        let field = SnapshotProbeField()
+        let text = "😀abc"
+        var selection = NSRange(location: 0, length: 0)
+        field.onReadSnapshot = { .available(text: text, selection: selection) }
+        field.onSetCaret = { offset in
+            selection = NSRange(location: Int(offset), length: 0)
+            return .finished(
+                readback: .available(text: text, selection: selection)
+            )
+        }
+        let controller = FieldSessionController { event, _ in
+            if event.type == .keyDown {
+                selection = NSRange(location: 2, length: 2)
+            }
+        }
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(press(.character("u")), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(selection, NSRange(location: 2, length: 0))
+        XCTAssertEqual(press(.character("i")), .consume)
+    }
+
+    func testPostedCommandZPassesThroughTheKeyTapDuringUndo() async throws {
+        let (element, editor) = try await testAXField(
+            "ac",
+            multiline: true,
+            selection: NSRange(location: 1, length: 0)
+        )
+        var forwardedKeys = 0
+        let tap = SessionKeyTap { _, modifiers, pid, _ in
+            XCTAssertEqual(pid, getpid())
+            XCTAssertEqual(modifiers, .meta)
+            forwardedKeys += 1
+            return .deferInput
+        }
+        func deliver(_ event: CGEvent, to pid: pid_t) -> KeyHandlingDecision {
+            // Supply the target PID that macOS sets during delivery.
+            event.setIntegerValueField(
+                .eventTargetUnixProcessID,
+                value: Int64(pid)
+            )
+            return tap.handleEvent(event)
+        }
+
+        let controller = FieldSessionController { event, pid in
+            XCTAssertEqual(deliver(event, to: pid), .passThrough)
+            if event.type == .keyDown { editor.string = "abc" }
+        }
+        try controller.focusChanged(to: AXFieldAdapter(element))
+        let event = try XCTUnwrap(CGEvent(source: nil))
+
+        XCTAssertEqual(
+            controller.handleKey(.escape, targetPID: getpid(), event: event),
+            .consume
+        )
+        try await waitForCaret(at: 0, in: editor)
+
+        let undo = controller.handleKey(
+            .character("u"),
+            targetPID: getpid(),
+            event: event
+        )
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(undo, .consume)
+        XCTAssertEqual(editor.string, "abc")
+        XCTAssertEqual(forwardedKeys, 0)
+
+        // A copy of the posted event would carry the same source metadata.
+        let unmarked = try XCTUnwrap(
+            CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: CGKeyCode(kVK_ANSI_Z),
+                keyDown: true
+            )
+        )
+        unmarked.flags = .maskCommand
+
+        XCTAssertEqual(deliver(unmarked, to: getpid()), .deferInput)
+        XCTAssertEqual(forwardedKeys, 1)
+    }
+
+    func testEmptyUndoHistoryResumesQueuedMotion() async throws {
+        let (element, editor) = try await testAXField(
+            "one two",
+            multiline: true,
+            selection: NSRange(location: 1, length: 0)
+        )
+        var posts: [CGEventType] = []
+        let controller = FieldSessionController { event, _ in
+            // An empty undo stack leaves both text and selection unchanged.
+            posts.append(event.type)
+        }
+        try controller.focusChanged(to: AXFieldAdapter(element))
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        try await waitForCaret(at: 0, in: editor)
+
+        XCTAssertEqual(press(.character("u")), .consume)
+        XCTAssertEqual(press(.character("w")), .deferInput)
+        try await waitForCaret(at: 4, in: editor)
+
+        XCTAssertEqual(posts, [.keyDown, .keyUp])
+        XCTAssertEqual(editor.string, "one two")
+    }
 
     func testDeleteWordPostsOneBackspaceAndCompletesInNormalMode() async throws {
         let (element, editor) = try await testAXField(

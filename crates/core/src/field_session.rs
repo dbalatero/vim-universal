@@ -500,6 +500,9 @@ impl FieldSession {
                             )
                         }
                     }
+                    VimCommand::Undo => {
+                        unreachable!("firing Undo does not request a snapshot")
+                    }
                     VimCommand::EnterInsertMode => {
                         unreachable!(
                             "entering Insert mode does not request a snapshot"
@@ -524,6 +527,17 @@ impl FieldSession {
             Err(FieldSnapshotFailure::TargetUnavailable) => {
                 self.retire_unavailable_target()
             }
+        }
+    }
+
+    fn request_undo(&mut self) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
+        self.execution = FieldExecutionState::AwaitingUndo { operation_id };
+
+        PlatformRequest::Undo {
+            session_id: self.id,
+            operation_id,
         }
     }
 
@@ -916,6 +930,9 @@ impl FieldSession {
                     FieldOperationPurpose::ExecuteCommand(command),
                 )]
             }
+            VimParseResult::Complete(VimCommand::Undo) => {
+                vec![self.request_undo()]
+            }
             VimParseResult::Pending
             | VimParseResult::Canceled
             | VimParseResult::Unsupported => Vec::new(),
@@ -1114,8 +1131,11 @@ fn resolve_command_range(
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
         VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
+        VimCommand::Undo => {
+            unreachable!("firing Undo does not request a snapshot")
+        }
         VimCommand::EnterInsertMode => {
-            unreachable!("entering Insert mode does not request a snapshot");
+            unreachable!("entering Insert mode does not request a snapshot")
         }
     };
 
@@ -4049,19 +4069,105 @@ mod tests {
             }
 
             #[test]
-            fn restored_selection_collapses_before_queued_motion() {
-                let (mut session, operation_id) = awaiting_undo();
-                let mut field = FakeField::from_marked_text("😀|one| two");
-                let queued = field.type_char(&mut session, 2, 'w');
+            fn queued_undo_gets_a_fresh_operation_even_with_empty_history() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|bc");
+
+                let first = field.type_char(&mut session, 1, 'u');
+                let queued = field.type_char(&mut session, 2, 'u');
+
                 assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                assert_unchanged_update(&queued.update);
+                let [
+                    first_undo @ PlatformRequest::Undo {
+                        operation_id: first_id,
+                        ..
+                    },
+                ]: [_; 1] = first.update.requests.try_into().unwrap()
+                else {
+                    panic!("expected the first undo request");
+                };
 
-                let update = session.handle_undo_reply(UndoReply {
-                    session_id: session.id,
-                    operation_id,
-                    posted: true,
-                    readback: Ok(field.snapshot()),
-                });
+                let resumed = field.fulfill(&mut session, first_undo);
 
+                let [
+                    discard,
+                    next_undo @ PlatformRequest::Undo {
+                        operation_id: next_id,
+                        ..
+                    },
+                ]: [_; 2] = resumed.requests.try_into().unwrap()
+                else {
+                    panic!("expected to release the queued key and undo again");
+                };
+                assert_ne!(first_id, next_id);
+                field.execute(&mut session, discard);
+                assert!(field.retained.is_empty());
+
+                let finished = field.fulfill(&mut session, next_undo);
+
+                assert_unchanged_update(&finished);
+                assert_eq!(field.marked_text(), "a|bc");
+                let insert = field.type_char(&mut session, 3, 'i');
+                assert_eq!(insert.update.ui_state.mode, Mode::Insert);
+            }
+
+            #[test]
+            fn undo_reverses_host_typing_one_edit_at_a_time() {
+                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut field = FakeField::from_marked_text("a|b");
+
+                let typed = field.type_char(&mut session, 1, 'u');
+                field.type_char(&mut session, 2, '😀');
+
+                assert_eq!(typed.decision, KeyHandlingDecision::PassThrough);
+                assert_eq!(field.marked_text(), "au😀|b");
+
+                let escape = session.handle_input_key(
+                    InputId(3),
+                    KeyInput {
+                        key: Key::Escape,
+                        modifiers: Modifiers::default(),
+                    },
+                    supported_field_facts(),
+                );
+                let [snapshot] = escape.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [caret] = planned.requests.try_into().unwrap();
+                field.fulfill(&mut session, caret);
+
+                for (id, expected) in [(4, "au|b"), (5, "a|b")] {
+                    let command = field.type_char(&mut session, id, 'u');
+                    let [undo] = command.update.requests.try_into().unwrap();
+                    let update = field.fulfill(&mut session, undo);
+
+                    assert_unchanged_update(&update);
+                    assert_eq!(field.marked_text(), expected);
+                }
+            }
+
+            #[test]
+            fn restored_selection_collapses_before_queued_motion() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("😀|one two");
+
+                field.type_char(&mut session, 1, '3');
+                let delete = field.type_char(&mut session, 2, 'x');
+                let [snapshot] = delete.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [deletion] = planned.requests.try_into().unwrap();
+                let deleted = field.fulfill(&mut session, deletion);
+
+                assert_unchanged_update(&deleted);
+                assert_eq!(field.marked_text(), "😀| two");
+
+                let command = field.type_char(&mut session, 3, 'u');
+                let [undo] = command.update.requests.try_into().unwrap();
+                let queued = field.type_char(&mut session, 4, 'w');
+                let update = field.fulfill(&mut session, undo);
+
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                assert_eq!(field.marked_text(), "😀|one| two");
                 assert_eq!(update.failure, None);
                 let [
                     caret @ PlatformRequest::SetCaret {
