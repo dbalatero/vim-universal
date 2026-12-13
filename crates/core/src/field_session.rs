@@ -8,7 +8,7 @@ use crate::field_session_protocol::{
     FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
     FieldSnapshotFailure, FieldSnapshotReply, InputDeliveryOutcome,
     InputDeliveryReply, InputId, KeyHandlingDecision, KeyInput, KeyResponse,
-    Mode, OperationId, PlatformRequest, UiState,
+    Mode, OperationId, PlatformRequest, UiState, UndoReply,
 };
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Key;
@@ -54,7 +54,7 @@ enum FieldSessionLifecycle {
 enum FieldOperationPurpose {
     ExecuteCommand(VimCommand),
     EnterNormalMode,
-    RestoreCaretAfterDeletion,
+    RestoreCaretAfterEdit,
 }
 
 enum FieldExecutionState {
@@ -79,6 +79,9 @@ enum FieldExecutionState {
         mode_after_deletion: Mode,
         caret_after_deletion: Option<Utf16Offset>,
     },
+    AwaitingUndo {
+        operation_id: OperationId,
+    },
 }
 
 const MAX_QUEUED_INPUTS: usize = 64;
@@ -90,6 +93,7 @@ impl FieldExecutionState {
             Self::AwaitingFieldSnapshot { operation_id, .. }
             | Self::AwaitingCaretChange { operation_id, .. }
             | Self::AwaitingDeletion { operation_id, .. }
+            | Self::AwaitingUndo { operation_id, .. }
             | Self::AwaitingFieldDelivery { operation_id, .. } => {
                 Some(*operation_id)
             }
@@ -333,9 +337,9 @@ impl FieldSession {
             FieldOperationPurpose::EnterNormalMode => {
                 self.handle_normal_entry_snapshot(reply)
             }
-            FieldOperationPurpose::RestoreCaretAfterDeletion => {
+            FieldOperationPurpose::RestoreCaretAfterEdit => {
                 unreachable!(
-                    "restoring the caret after deletion only requests SetCaret"
+                    "restoring the caret after edit only requests SetCaret"
                 )
             }
         }
@@ -597,10 +601,7 @@ impl FieldSession {
                                 _ => {}
                             }
 
-                            self.execution = FieldExecutionState::Idle;
-                            self.input_suspended_after_overflow = false;
-
-                            return self.drain_queued_normal_keys();
+                            return self.finish_operation();
                         }
                         Err(reason) => {
                             // TODO(VIM-40): Reconcile readback failures when safe
@@ -637,6 +638,47 @@ impl FieldSession {
         }
     }
 
+    pub fn handle_undo_reply(
+        &mut self,
+        reply: UndoReply<'_>,
+    ) -> FieldSessionUpdate {
+        let FieldExecutionState::AwaitingUndo { operation_id } =
+            &self.execution
+        else {
+            return self.empty_update();
+        };
+
+        if reply.session_id != self.id || reply.operation_id != *operation_id {
+            return self.empty_update();
+        }
+
+        match reply.readback {
+            Ok(snapshot) => {
+                // If caret is already set, finish, otherwise collapse selection
+                let selection = snapshot.selection();
+
+                if reply.posted && selection.length() > 0 {
+                    let request = self.request_caret_change(
+                        FieldOperationPurpose::RestoreCaretAfterEdit,
+                        Utf16Offset(selection.start()),
+                        snapshot.text(),
+                    );
+
+                    FieldSessionUpdate {
+                        requests: vec![request],
+                        ..self.empty_update()
+                    }
+                } else {
+                    self.finish_operation()
+                }
+            }
+            Err(FieldSnapshotFailure::TargetUnavailable) => {
+                self.retire_unavailable_target()
+            }
+            Err(_) => self.finish_operation(),
+        }
+    }
+
     pub fn handle_deletion_reply(
         &mut self,
         reply: DeletionReply<'_>,
@@ -667,7 +709,7 @@ impl FieldSession {
                     && target != *expected_caret
                 {
                     let request = self.request_caret_change(
-                        FieldOperationPurpose::RestoreCaretAfterDeletion,
+                        FieldOperationPurpose::RestoreCaretAfterEdit,
                         target,
                         snapshot.text(),
                     );
@@ -678,9 +720,7 @@ impl FieldSession {
                     };
                 }
 
-                self.execution = FieldExecutionState::Idle;
-                self.input_suspended_after_overflow = false;
-                return self.drain_queued_normal_keys();
+                return self.finish_operation();
             }
             Ok(_) => FieldSessionFailure::DeletionReadbackMismatch,
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -712,6 +752,13 @@ impl FieldSession {
             session_id: self.id,
             input_ids,
         })
+    }
+
+    fn finish_operation(&mut self) -> FieldSessionUpdate {
+        self.execution = FieldExecutionState::Idle;
+        self.input_suspended_after_overflow = false;
+
+        self.drain_queued_normal_keys()
     }
 
     fn drain_queued_normal_keys(&mut self) -> FieldSessionUpdate {
@@ -3987,6 +4034,148 @@ mod tests {
                 assert!(matches!(update.requests.as_slice(),
                     [PlatformRequest::DiscardInputs { input_ids, .. }] if input_ids == &[InputId(3)]
                 ));
+            }
+        }
+
+        mod undo_reply {
+            use super::*;
+
+            fn awaiting_undo() -> (FieldSession, OperationId) {
+                let mut session = normal_session();
+                let operation_id = session.allocate_operation_id();
+                session.execution =
+                    FieldExecutionState::AwaitingUndo { operation_id };
+
+                (session, operation_id)
+            }
+
+            #[test]
+            fn restored_selection_collapses_before_queued_motion() {
+                let (mut session, operation_id) = awaiting_undo();
+                let mut field = FakeField::from_marked_text("😀|one| two");
+                let queued = field.type_char(&mut session, 2, 'w');
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                let update = session.handle_undo_reply(UndoReply {
+                    session_id: session.id,
+                    operation_id,
+                    posted: true,
+                    readback: Ok(field.snapshot()),
+                });
+
+                assert_eq!(update.failure, None);
+                let [
+                    caret @ PlatformRequest::SetCaret {
+                        position: Utf16Offset(2),
+                        ..
+                    },
+                ]: [_; 1] = update.requests.try_into().unwrap()
+                else {
+                    panic!("expected a caret move to the selection start");
+                };
+
+                let resumed = field.fulfill(&mut session, caret);
+
+                assert_eq!(field.marked_text(), "😀|one two");
+                assert_eq!(resumed.ui_state.mode, Mode::Normal);
+                assert_eq!(resumed.failure, None);
+                let [discard, snapshot] = resumed.requests.try_into().unwrap();
+                field.execute(&mut session, discard);
+                assert!(field.retained.is_empty());
+
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+                assert_eq!(field.marked_text(), "😀one |two");
+            }
+
+            #[test]
+            fn stale_and_duplicate_replies_leave_pending_work_alone() {
+                let (mut session, operation_id) = awaiting_undo();
+                let session_id = session.id;
+                let mut field = FakeField::from_marked_text("a|bc def");
+                field.type_char(&mut session, 2, 'w');
+
+                let reply = |session_id, operation_id| UndoReply {
+                    session_id,
+                    operation_id,
+                    posted: true,
+                    readback: Ok(field.snapshot()),
+                };
+
+                for stale in [
+                    reply(FieldSessionId(session_id.0 + 1), operation_id),
+                    reply(session_id, OperationId(operation_id.0 + 1)),
+                ] {
+                    let ignored = session.handle_undo_reply(stale);
+
+                    assert_unchanged_update(&ignored);
+                }
+
+                let resumed =
+                    session.handle_undo_reply(reply(session_id, operation_id));
+
+                let [discard, snapshot] = resumed.requests.try_into().unwrap();
+
+                let duplicate =
+                    session.handle_undo_reply(reply(session_id, operation_id));
+
+                assert_unchanged_update(&duplicate);
+
+                field.execute(&mut session, discard);
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+                assert_eq!(field.marked_text(), "abc |def");
+            }
+
+            #[test]
+            fn undo_without_caret_work_finishes_in_normal_mode() {
+                let caret = FakeField::from_marked_text("a|bc");
+                let selection = FakeField::from_marked_text("a|b|c");
+
+                for (posted, readback) in [
+                    (true, Ok(caret.snapshot())),
+                    (false, Ok(selection.snapshot())),
+                    (true, Err(FieldSnapshotFailure::AcquisitionFailed)),
+                    (false, Err(FieldSnapshotFailure::AcquisitionFailed)),
+                ] {
+                    let (mut session, operation_id) = awaiting_undo();
+
+                    let update = session.handle_undo_reply(UndoReply {
+                        session_id: session.id,
+                        operation_id,
+                        posted,
+                        readback,
+                    });
+
+                    assert_unchanged_update(&update);
+                    assert!(matches!(
+                        session.execution,
+                        FieldExecutionState::Idle
+                    ));
+                }
+            }
+
+            #[test]
+            fn target_loss_before_or_after_posting_discards_queued_input() {
+                for posted in [false, true] {
+                    let (mut session, operation_id) = awaiting_undo();
+                    let queued = press_char(&mut session, 2, 'w');
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                    let update = session.handle_undo_reply(UndoReply {
+                        session_id: session.id,
+                        operation_id,
+                        posted,
+                        readback: Err(FieldSnapshotFailure::TargetUnavailable),
+                    });
+
+                    assert!(session.is_retired());
+                    assert_eq!(
+                        update.failure,
+                        Some(FieldSessionFailure::FieldTargetUnavailable)
+                    );
+                    assert_only_discard(&update, InputId(2));
+                }
             }
         }
 
