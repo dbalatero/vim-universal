@@ -60,27 +60,31 @@ enum FieldOperationPurpose {
 
 enum FieldExecutionState {
     Idle,
-    AwaitingFieldSnapshot {
+    InFlight { request: PendingFieldRequest },
+}
+
+enum PendingFieldRequest {
+    Snapshot {
         operation_id: OperationId,
         purpose: FieldOperationPurpose,
     },
-    AwaitingCaretChange {
+    CaretChange {
         operation_id: OperationId,
         purpose: FieldOperationPurpose,
         expected_position: Utf16Offset,
         planning_text: Vec<u16>,
     },
-    AwaitingFieldDelivery {
+    InputDelivery {
         operation_id: OperationId,
     },
-    AwaitingDeletion {
+    Deletion {
         operation_id: OperationId,
         expected_text: Vec<u16>,
         expected_caret: Utf16Offset,
         mode_after_deletion: Mode,
         caret_after_deletion: Option<Utf16Offset>,
     },
-    AwaitingHistoryStep {
+    HistoryStep {
         operation_id: OperationId,
     },
 }
@@ -88,14 +92,24 @@ enum FieldExecutionState {
 const MAX_QUEUED_INPUTS: usize = 64;
 
 impl FieldExecutionState {
-    pub fn operation_id(&self) -> Option<OperationId> {
+    fn pending_request(&self) -> Option<&PendingFieldRequest> {
         match self {
             Self::Idle => None,
-            Self::AwaitingFieldSnapshot { operation_id, .. }
-            | Self::AwaitingCaretChange { operation_id, .. }
-            | Self::AwaitingDeletion { operation_id, .. }
-            | Self::AwaitingHistoryStep { operation_id, .. }
-            | Self::AwaitingFieldDelivery { operation_id, .. } => {
+            Self::InFlight { request } => Some(request),
+        }
+    }
+
+    fn set_pending_request(&mut self, request: PendingFieldRequest) {
+        *self = Self::InFlight { request };
+    }
+
+    fn operation_id(&self) -> Option<OperationId> {
+        match self.pending_request()? {
+            PendingFieldRequest::Snapshot { operation_id, .. }
+            | PendingFieldRequest::CaretChange { operation_id, .. }
+            | PendingFieldRequest::Deletion { operation_id, .. }
+            | PendingFieldRequest::HistoryStep { operation_id }
+            | PendingFieldRequest::InputDelivery { operation_id } => {
                 Some(*operation_id)
             }
         }
@@ -146,8 +160,8 @@ impl FieldSession {
         let operation_matches =
             Some(reply.operation_id) == self.execution.operation_id();
         let awaiting_delivery_reply = matches!(
-            &self.execution,
-            FieldExecutionState::AwaitingFieldDelivery { .. }
+            self.execution.pending_request(),
+            Some(PendingFieldRequest::InputDelivery { .. })
         );
         let matches =
             session_matches && operation_matches && awaiting_delivery_reply;
@@ -207,8 +221,8 @@ impl FieldSession {
         if !self.queued_inputs.is_empty() || busy {
             if self.queued_inputs.len() >= MAX_QUEUED_INPUTS {
                 let awaiting_field_delivery = matches!(
-                    &self.execution,
-                    FieldExecutionState::AwaitingFieldDelivery { .. }
+                    self.execution.pending_request(),
+                    Some(PendingFieldRequest::InputDelivery { .. })
                 );
 
                 // Mark suspended
@@ -312,8 +326,9 @@ impl FieldSession {
         let previous_execution =
             std::mem::replace(&mut self.execution, FieldExecutionState::Idle);
 
-        let FieldExecutionState::AwaitingFieldSnapshot { purpose, .. } =
-            previous_execution
+        let FieldExecutionState::InFlight {
+            request: PendingFieldRequest::Snapshot { purpose, .. },
+        } = previous_execution
         else {
             unreachable!("snapshot reply already matched execution state");
         };
@@ -522,8 +537,10 @@ impl FieldSession {
     ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
 
-        self.execution =
-            FieldExecutionState::AwaitingHistoryStep { operation_id };
+        self.execution
+            .set_pending_request(PendingFieldRequest::HistoryStep {
+                operation_id,
+            });
 
         PlatformRequest::HistoryStep {
             session_id: self.id,
@@ -538,10 +555,11 @@ impl FieldSession {
     ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
 
-        self.execution = FieldExecutionState::AwaitingFieldSnapshot {
-            operation_id,
-            purpose,
-        };
+        self.execution
+            .set_pending_request(PendingFieldRequest::Snapshot {
+                operation_id,
+                purpose,
+            });
 
         PlatformRequest::ReadFieldSnapshot {
             session_id: self.id,
@@ -561,12 +579,12 @@ impl FieldSession {
                 reply.session_id,
                 reply.operation_id,
             )
-            && let FieldExecutionState::AwaitingCaretChange {
+            && let Some(PendingFieldRequest::CaretChange {
                 expected_position,
                 planning_text,
                 purpose,
                 ..
-            } = &self.execution
+            }) = self.execution.pending_request()
         {
             match reply.outcome {
                 CaretChangeOutcome::Unresolved => {}
@@ -647,8 +665,8 @@ impl FieldSession {
         &mut self,
         reply: HistoryStepReply<'_>,
     ) -> FieldSessionUpdate {
-        let FieldExecutionState::AwaitingHistoryStep { operation_id } =
-            &self.execution
+        let Some(PendingFieldRequest::HistoryStep { operation_id }) =
+            self.execution.pending_request()
         else {
             return self.empty_update();
         };
@@ -688,13 +706,13 @@ impl FieldSession {
         &mut self,
         reply: DeletionReply<'_>,
     ) -> FieldSessionUpdate {
-        let FieldExecutionState::AwaitingDeletion {
+        let Some(PendingFieldRequest::Deletion {
             operation_id,
             expected_text,
             expected_caret,
             mode_after_deletion,
             caret_after_deletion,
-        } = &self.execution
+        }) = self.execution.pending_request()
         else {
             return self.empty_update();
         };
@@ -830,10 +848,9 @@ impl FieldSession {
                     );
 
                     let operation_id = self.allocate_operation_id();
-                    self.execution =
-                        FieldExecutionState::AwaitingFieldDelivery {
-                            operation_id,
-                        };
+                    self.execution.set_pending_request(
+                        PendingFieldRequest::InputDelivery { operation_id },
+                    );
 
                     requests.push(PlatformRequest::DeliverInputs {
                         session_id: self.id,
@@ -876,8 +893,8 @@ impl FieldSession {
         session_id == self.id
             && self.execution.operation_id() == Some(operation_id)
             && matches!(
-                &self.execution,
-                FieldExecutionState::AwaitingFieldSnapshot { .. }
+                self.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot { .. })
             )
     }
 
@@ -889,8 +906,8 @@ impl FieldSession {
         session_id == self.id
             && self.execution.operation_id() == Some(operation_id)
             && matches!(
-                &self.execution,
-                FieldExecutionState::AwaitingCaretChange { .. }
+                self.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange { .. })
             )
     }
 
@@ -1048,13 +1065,14 @@ impl FieldSession {
         let operation_id = self.allocate_operation_id();
         let expected_text = [&text[..range.start], &text[range.end..]].concat();
 
-        self.execution = FieldExecutionState::AwaitingDeletion {
-            operation_id,
-            expected_text,
-            expected_caret: Utf16Offset(range.start as u64),
-            mode_after_deletion,
-            caret_after_deletion,
-        };
+        self.execution
+            .set_pending_request(PendingFieldRequest::Deletion {
+                operation_id,
+                expected_text,
+                expected_caret: Utf16Offset(range.start as u64),
+                mode_after_deletion,
+                caret_after_deletion,
+            });
 
         PlatformRequest::DeleteRange {
             session_id: self.id,
@@ -1072,12 +1090,13 @@ impl FieldSession {
     ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
 
-        self.execution = FieldExecutionState::AwaitingCaretChange {
-            operation_id,
-            purpose,
-            expected_position: position,
-            planning_text: planning_text.to_vec(),
-        };
+        self.execution
+            .set_pending_request(PendingFieldRequest::CaretChange {
+                operation_id,
+                purpose,
+                expected_position: position,
+                planning_text: planning_text.to_vec(),
+            });
 
         PlatformRequest::SetCaret {
             session_id: self.id,
@@ -2448,9 +2467,13 @@ mod tests {
                 Some(FieldSessionFailure::QueueOverflowFailure)
             );
             assert!(
-                matches!(session.execution, FieldExecutionState::AwaitingCaretChange {
-                operation_id: pending, ..
-            } if pending == operation_id),
+                matches!(
+                    session.execution.pending_request(),
+                    Some(PendingFieldRequest::CaretChange {
+                        operation_id: pending,
+                        ..
+                    }) if *pending == operation_id
+                ),
                 "overflow must preserve the dispatched move"
             );
             assert_eq!(field.marked_text(), "|one two three");
@@ -2889,16 +2912,14 @@ mod tests {
             assert_eq!(discarded_ids.as_slice(), [InputId(2)]);
             assert_eq!(delivered_ids.as_slice(), [InputId(3), InputId(4)]);
 
-            let FieldExecutionState::AwaitingFieldDelivery {
+            let Some(PendingFieldRequest::InputDelivery {
                 operation_id: actual_operation_id,
-            } = session.execution
+            }) = session.execution.pending_request()
             else {
-                panic!(
-                    "Expected session execution state to be AwaitingFieldDelivery"
-                );
+                panic!("expected a pending input delivery");
             };
 
-            assert_eq!(&actual_operation_id, deliver_operation_id);
+            assert_eq!(actual_operation_id, deliver_operation_id);
         }
 
         #[test]
@@ -2946,11 +2967,11 @@ mod tests {
             assert!(session.queued_inputs.is_empty());
             assert_eq!(completed.ui_state.mode, Mode::Insert);
             assert!(matches!(
-                session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     operation_id: pending_id,
                     purpose: FieldOperationPurpose::EnterNormalMode,
-                } if pending_id == *operation_id
+                }) if pending_id == operation_id
             ));
         }
 
@@ -4043,11 +4064,11 @@ mod tests {
                     update.requests
                 );
 
-                let FieldExecutionState::AwaitingDeletion {
+                let Some(PendingFieldRequest::Deletion {
                     expected_text,
                     expected_caret,
                     ..
-                } = &session.execution
+                }) = session.execution.pending_request()
                 else {
                     panic!(
                         "expected a pending deletion for d{motion_key} on {initial:?}"
@@ -4581,8 +4602,8 @@ mod tests {
                     }]
                 ));
                 assert!(matches!(
-                    session.execution,
-                    FieldExecutionState::AwaitingCaretChange { .. }
+                    session.execution.pending_request(),
+                    Some(PendingFieldRequest::CaretChange { .. })
                 ));
                 let update = field.fulfill(
                     &mut session,
@@ -4615,8 +4636,8 @@ mod tests {
                 assert_unchanged_update(&update);
                 assert!(!session.is_retired());
                 assert!(matches!(
-                    &session.execution,
-                    FieldExecutionState::AwaitingFieldSnapshot {
+                    session.execution.pending_request(),
+                    Some(PendingFieldRequest::Snapshot {
                         operation_id: OperationId(0),
                         purpose: FieldOperationPurpose::ExecuteCommand(
                             VimCommand::Move(VimMotion::FindCharacter {
@@ -4626,7 +4647,7 @@ mod tests {
                                 ..
                             })
                         ),
-                    }
+                    })
                 ));
             }
         }
@@ -4652,12 +4673,15 @@ mod tests {
                         outcome: CaretChangeOutcome::RefusedBeforeChange,
                     });
                 assert_unchanged_update(&update);
-                assert!(
-                    matches!(&session.execution, FieldExecutionState::AwaitingCaretChange {
-                    operation_id: OperationId(1), expected_position: Utf16Offset(1), planning_text,
-                    purpose: FieldOperationPurpose::ExecuteCommand(_),
-                } if planning_text == &text)
-                );
+                assert!(matches!(
+                    session.execution.pending_request(),
+                    Some(PendingFieldRequest::CaretChange {
+                        operation_id: OperationId(1),
+                        expected_position: Utf16Offset(1),
+                        planning_text,
+                        purpose: FieldOperationPurpose::ExecuteCommand(_),
+                    }) if planning_text == &text
+                ));
             }
         }
 
@@ -4683,11 +4707,11 @@ mod tests {
                 &session.handle_snapshot_reply(snapshot_reply()),
             );
             assert!(matches!(
-                session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     ..
-                }
+                })
             ));
             session.handle_caret_change_reply(caret_reply());
             assert_unchanged_update(
@@ -4700,11 +4724,11 @@ mod tests {
                 &session.handle_snapshot_reply(snapshot_reply()),
             );
             assert!(matches!(
-                session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     operation_id: OperationId(2),
                     ..
-                }
+                })
             ));
             session.handle_snapshot_reply(FieldSnapshotReply {
                 session_id: FieldSessionId(1),
@@ -4715,11 +4739,11 @@ mod tests {
                 &session.handle_caret_change_reply(caret_reply()),
             );
             assert!(matches!(
-                session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(3),
                     ..
-                }
+                })
             ));
         }
 
@@ -4915,8 +4939,8 @@ mod tests {
                 }]
             ));
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
                             count: 1,
@@ -4925,7 +4949,7 @@ mod tests {
                         })
                     ),
                     ..
-                }
+                })
             ));
         }
 
@@ -4961,8 +4985,8 @@ mod tests {
                 begin_find(&mut session, 4);
 
                 assert!(matches!(
-                    &session.execution,
-                    FieldExecutionState::AwaitingFieldSnapshot {
+                    session.execution.pending_request(),
+                    Some(PendingFieldRequest::Snapshot {
                         operation_id: OperationId(0),
                         purpose: FieldOperationPurpose::ExecuteCommand(
                             VimCommand::Move(VimMotion::FindCharacter {
@@ -4971,7 +4995,7 @@ mod tests {
                                 ..
                             })
                         ),
-                    }
+                    })
                 ));
             }
         }
@@ -5122,11 +5146,11 @@ mod tests {
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     ..
-                }
+                })
             ));
 
             session.retire();
@@ -5181,13 +5205,13 @@ mod tests {
             assert_eq!(update.ui_state.mode, Mode::Normal);
             assert_eq!(update.ui_state.pending_input, "");
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
-                } if planning_text == &text
+                }) if planning_text == &text
             ));
 
             let update = session.handle_caret_change_reply(CaretChangeReply {
@@ -5228,11 +5252,11 @@ mod tests {
             });
 
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     ..
-                }
+                })
             ));
 
             let update = session.handle_caret_change_reply(CaretChangeReply {
@@ -5507,11 +5531,11 @@ mod tests {
             });
             assert!(update.requests.is_empty());
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     operation_id: OperationId(0),
                     ..
-                }
+                })
             ));
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
@@ -5527,13 +5551,13 @@ mod tests {
             });
             assert!(update.requests.is_empty());
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
-                } if planning_text == &text
+                }) if planning_text == &text
             ));
         }
 
@@ -5572,13 +5596,13 @@ mod tests {
                 }]
             ));
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
-                } if planning_text == &text
+                }) if planning_text == &text
             ));
         }
 
@@ -5612,8 +5636,8 @@ mod tests {
             assert_eq!(update.ui_state.pending_input, "");
 
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     operation_id: OperationId(0),
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
@@ -5623,7 +5647,7 @@ mod tests {
                             target: 'e',
                         })
                     ),
-                }
+                })
             ));
         }
     }
@@ -5717,8 +5741,8 @@ mod tests {
             assert_eq!(response.update.failure, None);
             assert!(response.update.requests.is_empty());
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     operation_id: OperationId(0),
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
@@ -5728,7 +5752,7 @@ mod tests {
                             target: 'e',
                         })
                     ),
-                }
+                })
             ));
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
@@ -5748,13 +5772,13 @@ mod tests {
             assert!(response.update.requests.is_empty());
             assert_eq!(response.update.ui_state.pending_input, "");
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingCaretChange {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::CaretChange {
                     operation_id: OperationId(1),
                     expected_position: Utf16Offset(1),
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
-                } if planning_text == &text
+                }) if planning_text == &text
             ));
 
             let update = session.handle_caret_change_reply(CaretChangeReply {
@@ -5797,8 +5821,8 @@ mod tests {
                 [PlatformRequest::ReadFieldSnapshot { .. }]
             ));
             assert!(matches!(
-                session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot { .. }
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot { .. })
             ));
         }
 
@@ -5860,8 +5884,8 @@ mod tests {
                     supported_field_facts(),
                 );
                 assert!(matches!(
-                    &session.execution,
-                    FieldExecutionState::AwaitingFieldSnapshot {
+                    session.execution.pending_request(),
+                    Some(PendingFieldRequest::Snapshot {
                         purpose: FieldOperationPurpose::ExecuteCommand(
                             VimCommand::Move(VimMotion::FindCharacter {
                                 count: 1,
@@ -5870,7 +5894,7 @@ mod tests {
                             })
                         ),
                         ..
-                    }
+                    })
                 ));
             }
         }
@@ -5906,8 +5930,8 @@ mod tests {
                 [PlatformRequest::ReadFieldSnapshot { .. }]
             ));
             assert!(matches!(
-                &session.execution,
-                FieldExecutionState::AwaitingFieldSnapshot {
+                session.execution.pending_request(),
+                Some(PendingFieldRequest::Snapshot {
                     purpose: FieldOperationPurpose::ExecuteCommand(
                         VimCommand::Move(VimMotion::FindCharacter {
                             count: 1,
@@ -5917,7 +5941,7 @@ mod tests {
                         })
                     ),
                     ..
-                }
+                })
             ));
         }
 
