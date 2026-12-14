@@ -5,7 +5,6 @@ load(":run.bzl", "macos_run")
 
 BRIDGE_SOURCES = [
     "AXFieldAdapter.swift",
-    "FocusedFieldObserver.swift",
     "FieldSession.swift",
     "FieldSessionController.swift",
     "FieldStatusline.swift",
@@ -19,7 +18,12 @@ BRIDGE_TEST_SOURCES = [
     "TestAXField.swift",
 ]
 
-APP_SOURCES = ["VimUniversalApp.swift"]
+APP_SOURCES = [
+    "AccessibilityPatcher.swift",
+    "ApplicationLaunchObserver.swift",
+    "FocusedFieldObserver.swift",
+    "VimUniversalApp.swift",
+]
 
 swift_library(
     name = "bridge",

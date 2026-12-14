@@ -33,16 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        fieldObserver.stop()
-        keyTap.stop()
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(
-        _ sender: NSApplication
-    ) -> Bool {
-        true
-    }
+    private let accessibilityPatcher = AccessibilityPatcher()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -61,8 +52,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         log.notice("Accessibility trusted: \(AXIsProcessTrusted())")
 
+        accessibilityPatcher.start()
         fieldObserver.start()
         keyTap.start()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(
+        _ sender: NSApplication
+    ) -> Bool {
+        true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        accessibilityPatcher.stop()
+        fieldObserver.stop()
+        keyTap.stop()
     }
 }
 

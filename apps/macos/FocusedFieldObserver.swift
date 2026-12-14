@@ -1,6 +1,7 @@
 import AppKit
 import Dispatch
 import OSLog
+import VimUniversalBridge
 
 private let log = Logger(
     subsystem: "com.balatero.VimUniversal",
@@ -41,6 +42,8 @@ public final class FocusedFieldObserver {
     private var focusObserver: AXObserver?
 
     private let blockedBundleIds: Set<String> = ["com.mitchellh.ghostty"]
+
+    private var pendingLaunchObservation: NSKeyValueObservation?
 
     public init(onFocusChanged: @escaping (AXFieldAdapter?) -> Void) {
         self.onFocusChanged = onFocusChanged
@@ -130,6 +133,8 @@ public final class FocusedFieldObserver {
     }
 
     private func stopObservingFocusedField() {
+        pendingLaunchObservation = nil
+
         guard let observer = focusObserver else { return }
         focusObserver = nil
 
@@ -187,6 +192,13 @@ public final class FocusedFieldObserver {
             return
         }
 
-        observeFocusedField(in: nextApp)
+        pendingLaunchObservation = whenApplicationFinishesLaunching(nextApp) {
+            [weak self] app in
+            guard let self, self.frontmostApp == app else { return }
+
+            pendingLaunchObservation = nil
+
+            observeFocusedField(in: app)
+        }
     }
 }
