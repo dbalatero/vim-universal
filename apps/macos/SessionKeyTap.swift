@@ -52,6 +52,11 @@ public final class SessionKeyTap {
         // Let our own shortcuts and backspaces reach the host.
         let marker = event.getIntegerValueField(.eventSourceUserData)
         if marker == manualEventMarker {
+            if event.getIntegerValueField(.keyboardEventKeycode)
+                == Int64(kVK_Escape)
+            {
+                log.debug("Escape passThrough, manual event marker")
+            }
             return .passThrough
         }
 
@@ -61,6 +66,9 @@ public final class SessionKeyTap {
 
         let rawPID = event.getIntegerValueField(.eventTargetUnixProcessID)
         guard let targetPID = pid_t(exactly: rawPID), targetPID > 0 else {
+            if case .escape = key {
+                log.debug("Escape passThrough, invalid targetPID=\(rawPID)")
+            }
             return .passThrough
         }
 

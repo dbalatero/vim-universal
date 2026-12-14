@@ -57,6 +57,9 @@ public final class FieldSessionController {
 
     public func focusChanged(to field: (any FieldAdapter)?) throws {
         guard let field else {
+            if let focused {
+                log.debug("Clearing focused field pid=\(focused.processID)")
+            }
             setFocused(nil)
             return
         }
@@ -80,6 +83,9 @@ public final class FieldSessionController {
             processID: processID
         )
         setFocused(focused)
+        log.debug(
+            "Started field session pid=\(processID) canReadTextAndSelection=\(facts.canReadTextAndSelection) canSetSelection=\(facts.canSetSelection) isPassword=\(facts.isPassword) composition=\(String(describing: facts.composition), privacy: .public)"
+        )
     }
 
     public func handleKey(
@@ -90,7 +96,20 @@ public final class FieldSessionController {
     )
         -> KeyHandlingDecision
     {
-        guard let focused, focused.processID == targetPID else {
+        guard let focused else {
+            if case .escape = key {
+                log.debug(
+                    "Escape passThrough, no focused field targetPID=\(targetPID)"
+                )
+            }
+            return .passThrough
+        }
+        guard focused.processID == targetPID else {
+            if case .escape = key {
+                log.debug(
+                    "Escape passThrough, PID mismatch targetPID=\(targetPID) focusedPID=\(focused.processID)"
+                )
+            }
             return .passThrough
         }
 
@@ -113,14 +132,22 @@ public final class FieldSessionController {
                 focused.retainedEvents[response.inputId] = event
             }
 
-            let decision = String(describing: response.decision)
-            log.notice(
-                "\(keyKind, privacy: .public): \(decision, privacy: .public), requests: \(response.update.requests.count)"
-            )
+            if case .escape = key {
+                log.debug(
+                    "Escape pid=\(targetPID) modifiers=\(modifiers.rawValue) decision=\(String(describing: response.decision), privacy: .public)"
+                )
+            }
 
             Task { @MainActor in
                 // Returning to the same field starts a new session.
-                guard self.focused?.session === focused.session else { return }
+                guard self.focused?.session === focused.session else {
+                    if case .escape = key {
+                        log.debug(
+                            "Skipping Escape requests, session changed pid=\(targetPID)"
+                        )
+                    }
+                    return
+                }
 
                 do {
                     let update = try await self.fulfillPlatformRequests(
@@ -132,9 +159,9 @@ public final class FieldSessionController {
                         log.error(
                             "\(keyKind, privacy: .public) failed: \(String(describing: failure), privacy: .public)"
                         )
-                    } else {
-                        log.notice(
-                            "After \(keyKind, privacy: .public): mode=\(String(describing: update.uiState.mode), privacy: .public)"
+                    } else if case .escape = key {
+                        log.debug(
+                            "After Escape pid=\(targetPID) mode=\(String(describing: update.uiState.mode), privacy: .public)"
                         )
                     }
                 } catch {
@@ -353,11 +380,6 @@ public final class FieldSessionController {
                 switch request {
                 case .readFieldSnapshot(let sessionId, let operationId):
                     let snapshot = field.adapter.readSnapshot()
-                    if case .available(let text, let selection) = snapshot {
-                        log.notice(
-                            "Field snapshot: (\(selection.location), \(selection.length)) text=\(text.debugDescription, privacy: .public)"
-                        )
-                    }
 
                     pendingUpdates.append(
                         try field.session.replyToSnapshot(
@@ -367,7 +389,6 @@ public final class FieldSessionController {
                         )
                     )
                 case .setCaret(let sessionId, let operationId, let offset):
-                    log.notice("Rust requested caret at \(offset)")
                     let outcome = await setCaret(in: field, offset: offset)
                     let update = try field.session.replyToCaretChange(
                         sessionId: sessionId,

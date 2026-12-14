@@ -91,6 +91,9 @@ public final class FocusedFieldObserver {
                         let app = listener.frontmostApp
                     else { return }
 
+                    log.debug(
+                        "AX focus notification pid=\(app.processIdentifier)"
+                    )
                     listener.updateFocusedElement(
                         in: AXUIElementCreateApplication(
                             app.processIdentifier
@@ -158,12 +161,15 @@ public final class FocusedFieldObserver {
         }
     }
 
-    private func retryInitialFocus(in appElement: AXUIElement) {
+    private func retryInitialFocus(in appElement: AXUIElement, pid: pid_t) {
         // Some apps expose focus shortly after activation without sending
         // a focus change notification.
+        log.debug("Initial AXFocusedUIElement unavailable, retrying pid=\(pid)")
+
         initialFocusRetry = Task { [weak self] in
             let clock = ContinuousClock()
-            let deadline = clock.now + .milliseconds(50)
+            let start = clock.now
+            let deadline = start + .milliseconds(50)
 
             while clock.now < deadline {
                 let nextRead = min(clock.now + .milliseconds(10), deadline)
@@ -176,16 +182,27 @@ public final class FocusedFieldObserver {
 
                 guard let self, !Task.isCancelled else { return }
 
-                do {
+                do throws(FocusedElementReadError) {
                     guard let focused = try readFocusedElement(in: appElement)
                     else { continue }
 
+                    let elapsed = Int(
+                        start.duration(to: clock.now) / .milliseconds(1)
+                    )
+                    log.debug(
+                        "Initial focus recovered pid=\(pid) elapsedMs=\(elapsed)"
+                    )
                     self.onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
                     return
                 } catch {
+                    log.error(
+                        "Initial focus retry failed pid=\(pid) status=\(error.status.rawValue)"
+                    )
                     return
                 }
             }
+
+            log.debug("Initial focus retry timed out pid=\(pid)")
         }
     }
 
@@ -194,16 +211,17 @@ public final class FocusedFieldObserver {
         initial: Bool = false
     ) {
         initialFocusRetry?.cancel()
+        let pid = frontmostApp?.processIdentifier ?? 0
         do {
             let focused = try readFocusedElement(in: containerElement)
             if initial, focused == nil {
-                retryInitialFocus(in: containerElement)
+                retryInitialFocus(in: containerElement, pid: pid)
             }
 
             onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
         } catch {
             log.error(
-                "Could not read focused element: \(error.status.rawValue)"
+                "Could not read focused element pid=\(pid) status=\(error.status.rawValue)"
             )
 
             onFocusChanged(nil)
@@ -230,9 +248,13 @@ public final class FocusedFieldObserver {
         guard let nextApp else { return }
 
         if let id = nextApp.bundleIdentifier, blockedBundleIds.contains(id) {
+            log.debug("Skipping blocked app pid=\(nextApp.processIdentifier)")
             return
         }
 
+        log.debug(
+            "Frontmost pid=\(nextApp.processIdentifier) finishedLaunching=\(nextApp.isFinishedLaunching)"
+        )
         pendingLaunchObservation = whenApplicationFinishesLaunching(nextApp) {
             [weak self] app in
             guard let self, self.frontmostApp == app else { return }
