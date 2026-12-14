@@ -216,8 +216,17 @@ public final class FieldSessionController {
             withUTF16Length: length
         )
 
-        guard case .finished(let readback) = outcome else {
+        guard case .finished(let initial) = outcome else {
             return field.adapter.readSnapshot()
+        }
+
+        let readback = await pollForSnapshot(
+            in: field,
+            startingWith: initial,
+            timeout: .milliseconds(50),
+            interval: .milliseconds(2)
+        ) { _, selection in
+            selection.location == start && selection.length == length
         }
 
         guard case .available(let originalText, let selection) = readback,
