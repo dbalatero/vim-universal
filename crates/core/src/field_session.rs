@@ -379,7 +379,10 @@ impl FieldSession {
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
                 FieldSessionUpdate {
                     ui_state: self.ui_state(),
-                    requests: Vec::new(),
+                    requests: self
+                        .discard_queued_inputs()
+                        .into_iter()
+                        .collect(),
                     failure: Some(
                         FieldSessionFailure::SnapshotAcquisitionFailed,
                     ),
@@ -2870,8 +2873,8 @@ mod tests {
             ));
         }
 
-        #[test]
-        fn invalid_normal_entry_discards_input_queued_after_escape() {
+        fn awaiting_entry_snapshot_with_queued_x()
+        -> (FieldSession, FieldSessionId, OperationId) {
             let mut session = normal_session();
             let mut field = FakeField::from_marked_text("|one two");
 
@@ -2899,11 +2902,19 @@ mod tests {
                 panic!("expected a normal-entry snapshot");
             };
 
+            (session, *session_id, *operation_id)
+        }
+
+        #[test]
+        fn invalid_normal_entry_discards_input_queued_after_escape() {
+            let (mut session, session_id, operation_id) =
+                awaiting_entry_snapshot_with_queued_x();
+
             // The host reports a caret inside a grapheme cluster.
             let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
             let update = session.handle_snapshot_reply(FieldSnapshotReply {
-                session_id: *session_id,
-                operation_id: *operation_id,
+                session_id,
+                operation_id,
                 result: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
             });
 
@@ -2913,6 +2924,44 @@ mod tests {
             );
             assert!(session.is_retired());
             assert_only_discard(&update, InputId(4));
+        }
+
+        #[test]
+        fn failed_entry_snapshot_discards_queued_input_and_allows_retry() {
+            let (mut session, session_id, operation_id) =
+                awaiting_entry_snapshot_with_queued_x();
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id,
+                operation_id,
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::SnapshotAcquisitionFailed)
+            );
+            assert_eq!(update.ui_state.mode, Mode::Insert);
+            assert!(!session.is_retired());
+            assert_only_discard(&update, InputId(4));
+
+            let retry = session.handle_input_key(
+                InputId(5),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+
+            assert_eq!(retry.decision, KeyHandlingDecision::Consume);
+            assert!(matches!(
+                retry.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: id,
+                    operation_id: next,
+                }] if *id == session_id && *next != operation_id
+            ));
         }
 
         #[test]
