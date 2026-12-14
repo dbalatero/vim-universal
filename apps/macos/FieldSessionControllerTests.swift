@@ -6,6 +6,149 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
+    func testEscapeEntersNormalAfterStaleCaretReadback() async throws {
+        let field = SnapshotProbeField()
+        let original = FieldSnapshotOutcome.available(
+            text: "one two",
+            selection: NSRange(location: 1, length: 0)
+        )
+        let moved = FieldSnapshotOutcome.available(
+            text: "one two",
+            selection: NSRange(location: 0, length: 0)
+        )
+        var writes: [UInt64] = []
+        let reread = XCTestExpectation(
+            description: "Read the caret after the stale result"
+        )
+
+        field.onReadSnapshot = {
+            guard !writes.isEmpty else { return original }
+            reread.fulfill()
+            return moved
+        }
+        field.onSetCaret = { offset in
+            writes.append(offset)
+            return .finished(readback: original)
+        }
+
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+
+        let escape = controller.handleKey(
+            .escape,
+            targetPID: getpid(),
+            event: event
+        )
+
+        XCTAssertEqual(escape, .consume)
+        let result = await XCTWaiter.fulfillment(of: [reread], timeout: 1)
+        XCTAssertEqual(
+            result,
+            .completed,
+            "Expected a fresh snapshot after the stale readback"
+        )
+        XCTAssertEqual(writes, [0])
+
+        // A Normal-mode prefix is consumed without another snapshot.
+        let prefix = controller.handleKey(
+            .character("d"),
+            targetPID: getpid(),
+            event: event
+        )
+
+        XCTAssertEqual(prefix, .consume)
+    }
+
+    func testCaretPollingTimesOutIfSelectionNeverCollapses() async throws {
+        let field = SnapshotProbeField()
+        let selected = FieldSnapshotOutcome.available(
+            text: "one two",
+            selection: NSRange(location: 0, length: 1)
+        )
+        var reads = 0
+        var writes: [UInt64] = []
+        field.onReadSnapshot = {
+            reads += 1
+            return selected
+        }
+        field.onSetCaret = { offset in
+            writes.append(offset)
+            return .finished(readback: selected)
+        }
+
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+
+        let escape = controller.handleKey(
+            .escape,
+            targetPID: getpid(),
+            event: event
+        )
+
+        XCTAssertEqual(escape, .consume)
+        await waitForQueuedKeyWork()
+
+        // A mismatch at the deadline retires the session and releases input.
+        let deadline = ContinuousClock.now + .seconds(1)
+        var decision: KeyHandlingDecision
+        repeat {
+            try await Task.sleep(for: .milliseconds(20))
+            decision = controller.handleKey(
+                .character("d"),
+                targetPID: getpid(),
+                event: event
+            )
+        } while decision == .deferInput && ContinuousClock.now < deadline
+
+        XCTAssertEqual(decision, .passThrough)
+        XCTAssertGreaterThan(reads, 1)
+        XCTAssertEqual(writes, [0])
+    }
+
+    func testCaretPollingStopsWhenFocusChanges() async throws {
+        let field = SnapshotProbeField()
+        let original = FieldSnapshotOutcome.available(
+            text: "one two",
+            selection: NSRange(location: 1, length: 0)
+        )
+        let firstPoll = XCTestExpectation(description: "First caret retry")
+        let staleRead = XCTestExpectation(description: "Read after blur")
+        staleRead.isInverted = true
+        field.onReadSnapshot = { original }
+        field.onSetCaret = { [unowned field] _ in
+            field.onReadSnapshot = {
+                firstPoll.fulfill()
+                return original
+            }
+            return .finished(readback: original)
+        }
+
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+
+        let escape = controller.handleKey(
+            .escape,
+            targetPID: getpid(),
+            event: event
+        )
+
+        XCTAssertEqual(escape, .consume)
+        let first = await XCTWaiter.fulfillment(of: [firstPoll], timeout: 1)
+        XCTAssertEqual(first, .completed)
+
+        try controller.focusChanged(to: SnapshotProbeField())
+        field.onReadSnapshot = {
+            staleRead.fulfill()
+            return original
+        }
+
+        let result = await XCTWaiter.fulfillment(of: [staleRead], timeout: 0.1)
+        XCTAssertEqual(result, .completed)
+    }
+
     func testDiscardReleasesInputBeforeReadingSnapshot() async throws {
         let session = try FieldSession()
         let field = SnapshotProbeField()
