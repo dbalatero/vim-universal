@@ -17,7 +17,7 @@ public final class AccessibilityPatcher {
         qos: .utility
     )
 
-    private var pendingLaunchObservations: [pid_t: NSKeyValueObservation] = [:]
+    private var pendingLaunchObservations: [pid_t: PendingLaunch] = [:]
 
     func start() {
         observation = NSWorkspace.shared.observe(
@@ -33,12 +33,11 @@ public final class AccessibilityPatcher {
     }
 
     func stop() {
-        // Unsubscribe from the KV observer
+        pendingLaunchObservations.removeAll()
         observation?.invalidate()
         observation = nil
 
         previousPIDs.removeAll()
-        pendingLaunchObservations.removeAll()
     }
 
     private func handleRunningApplicationsChanged(

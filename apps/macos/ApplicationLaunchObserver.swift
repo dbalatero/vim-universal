@@ -1,10 +1,31 @@
 import AppKit
 
+// Keep the app alive until we remove its launch observer. AppKit can crash
+// if NSRunningApplication starts deallocating while KVO is still registered.
+final class PendingLaunch {
+    private let application: NSRunningApplication
+    private let observation: NSKeyValueObservation
+
+    fileprivate init(
+        application: NSRunningApplication,
+        observation: NSKeyValueObservation
+    ) {
+        self.application = application
+        self.observation = observation
+    }
+
+    deinit {
+        withExtendedLifetime(application) {
+            observation.invalidate()
+        }
+    }
+}
+
 @MainActor
 func whenApplicationFinishesLaunching(
     _ application: NSRunningApplication,
     perform: @escaping @MainActor (NSRunningApplication) -> Void
-) -> NSKeyValueObservation? {
+) -> PendingLaunch? {
     if application.isFinishedLaunching {
         perform(application)
         return nil
@@ -28,5 +49,5 @@ func whenApplicationFinishesLaunching(
         }
     }
 
-    return observation
+    return PendingLaunch(application: application, observation: observation)
 }

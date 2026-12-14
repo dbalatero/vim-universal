@@ -43,7 +43,7 @@ public final class FocusedFieldObserver {
 
     private let blockedBundleIds: Set<String> = ["com.mitchellh.ghostty"]
 
-    private var pendingLaunchObservation: NSKeyValueObservation?
+    private var pendingLaunchObservation: PendingLaunch?
 
     public init(onFocusChanged: @escaping (AXFieldAdapter?) -> Void) {
         self.onFocusChanged = onFocusChanged
