@@ -41,11 +41,36 @@ typedef uint64_t VUSessionHandle;
 #define VU_MODE_INSERT 0U
 #define VU_MODE_NORMAL 1U
 
+#define VU_USER_NOTICE_TYPE_NONE 0U
+#define VU_USER_NOTICE_TYPE_WARNING 1U
+#define VU_USER_NOTICE_TYPE_ERROR 2U
+
+#define VU_USER_NOTICE_WARNING_UNSUPPORTED_COMMAND 1U
+#define VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH 1U
+#define VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW 2U
+
+/**
+ * Use (severity, code) to select a localized message independently of the
+ * operation's VU_SESSION_FAILURE_* value. VU_USER_NOTICE_TYPE_NONE clears
+ * the message. Unused fields are zero or NULL.
+ */
+typedef struct {
+  uint32_t severity;    // VU_USER_NOTICE_TYPE_*
+  uint32_t code;        // VU_USER_NOTICE_WARNING_* or VU_USER_NOTICE_ERROR_*
+  uint32_t queue_limit; // VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW
+
+  // VU_USER_NOTICE_WARNING_UNSUPPORTED_COMMAND keys, UTF-8 without a NUL.
+  // Static bytes valid while the library is loaded. Never free them.
+  const uint8_t *command_keys;
+  size_t command_keys_len; // Byte count
+} VUUserFacingNotice;
+
 /**
  * Owned UI snapshot, independent of the session's lifetime and later changes.
  * On success, mode is a VU_MODE_* tag and pending_text contains UTF-8 bytes
  * without a NUL terminator; pending_text_len counts bytes. Empty text uses NULL
- * and length zero. On failure, ignore mode; text is NULL with length zero.
+ * and length zero. On failure, ignore mode. Text is NULL with length zero
+ * and notice.severity is VU_USER_NOTICE_TYPE_NONE.
  * Release standalone states with vu_owned_ui_state_free. When embedded in a
  * VUOwnedSessionUpdate, release the enclosing update instead. Copying
  * this struct does not duplicate the allocation or its cleanup obligation.
@@ -55,6 +80,7 @@ typedef struct {
   uint32_t mode;
   const uint8_t *pending_text;
   size_t pending_text_len;
+  VUUserFacingNotice notice;
 } VUOwnedUiState;
 
 #define VU_REQUEST_READ_FIELD_SNAPSHOT 0U
