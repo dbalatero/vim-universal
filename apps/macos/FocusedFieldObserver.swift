@@ -40,6 +40,7 @@ public final class FocusedFieldObserver {
 
     private var frontmostApp: NSRunningApplication?
     private var focusObserver: AXObserver?
+    private var initialFocusRetry: Task<Void, Never>?
 
     private let blockedBundleIds: Set<String> = ["com.mitchellh.ghostty"]
 
@@ -129,10 +130,12 @@ public final class FocusedFieldObserver {
             .commonModes
         )
 
-        updateFocusedElement(in: appElement)
+        updateFocusedElement(in: appElement, initial: true)
     }
 
     private func stopObservingFocusedField() {
+        initialFocusRetry?.cancel()
+        initialFocusRetry = nil
         pendingLaunchObservation = nil
 
         guard let observer = focusObserver else { return }
@@ -155,9 +158,47 @@ public final class FocusedFieldObserver {
         }
     }
 
-    private func updateFocusedElement(in containerElement: AXUIElement) {
+    private func retryInitialFocus(in appElement: AXUIElement) {
+        // Some apps expose focus shortly after activation without sending
+        // a focus change notification.
+        initialFocusRetry = Task { [weak self] in
+            let clock = ContinuousClock()
+            let deadline = clock.now + .milliseconds(50)
+
+            while clock.now < deadline {
+                let nextRead = min(clock.now + .milliseconds(10), deadline)
+
+                do {
+                    try await clock.sleep(until: nextRead)
+                } catch {
+                    return
+                }
+
+                guard let self, !Task.isCancelled else { return }
+
+                do {
+                    guard let focused = try readFocusedElement(in: appElement)
+                    else { continue }
+
+                    self.onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
+                    return
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func updateFocusedElement(
+        in containerElement: AXUIElement,
+        initial: Bool = false
+    ) {
+        initialFocusRetry?.cancel()
         do {
             let focused = try readFocusedElement(in: containerElement)
+            if initial, focused == nil {
+                retryInitialFocus(in: containerElement)
+            }
 
             onFocusChanged(AXFieldAdapter.fromAXUIElement(focused))
         } catch {
