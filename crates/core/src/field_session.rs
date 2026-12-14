@@ -368,17 +368,12 @@ impl FieldSession {
                             failure: None,
                         }
                     }
-                    Err(_) => {
-                        self.retire();
-
-                        FieldSessionUpdate {
-                            ui_state: self.ui_state(),
-                            requests: Vec::new(),
-                            failure: Some(
-                                FieldSessionFailure::InvalidPlanningContext,
-                            ),
-                        }
-                    }
+                    Err(_) => FieldSessionUpdate {
+                        failure: Some(
+                            FieldSessionFailure::InvalidPlanningContext,
+                        ),
+                        ..self.retire()
+                    },
                 }
             }
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -2873,6 +2868,51 @@ mod tests {
                     purpose: FieldOperationPurpose::EnterNormalMode,
                 } if pending_id == *operation_id
             ));
+        }
+
+        #[test]
+        fn invalid_normal_entry_discards_input_queued_after_escape() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+
+            // Queue i, Escape, x while the word motion is still pending.
+            let motion = press_char(&mut session, 1, 'w');
+            press_char(&mut session, 2, 'i');
+            session.handle_input_key(
+                InputId(3),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+            let queued = press_char(&mut session, 4, 'x');
+            assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+            let [snapshot] = motion.update.requests.try_into().unwrap();
+            let entry = finish_word_motion(&mut session, &mut field, snapshot);
+            let Some(PlatformRequest::ReadFieldSnapshot {
+                session_id,
+                operation_id,
+            }) = entry.requests.last()
+            else {
+                panic!("expected a normal-entry snapshot");
+            };
+
+            // The host reports a caret inside a grapheme cluster.
+            let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                result: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::InvalidPlanningContext)
+            );
+            assert!(session.is_retired());
+            assert_only_discard(&update, InputId(4));
         }
 
         #[test]
