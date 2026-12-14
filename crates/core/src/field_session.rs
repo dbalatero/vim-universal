@@ -52,6 +52,7 @@ enum FieldSessionLifecycle {
     Retired,
 }
 
+#[derive(Clone, Copy)]
 enum FieldOperationPurpose {
     ExecuteCommand(VimCommand),
     EnterNormalMode,
@@ -323,15 +324,14 @@ impl FieldSession {
             return self.empty_update();
         }
 
-        let previous_execution =
-            std::mem::replace(&mut self.execution, FieldExecutionState::Idle);
-
-        let FieldExecutionState::InFlight {
-            request: PendingFieldRequest::Snapshot { purpose, .. },
-        } = previous_execution
+        let Some(PendingFieldRequest::Snapshot { purpose, .. }) =
+            self.execution.pending_request()
         else {
-            unreachable!("snapshot reply already matched execution state");
+            unreachable!("snapshot reply already matched execution state")
         };
+
+        // Copy purpose locally
+        let purpose = *purpose;
 
         match purpose {
             FieldOperationPurpose::ExecuteCommand(command) => {
@@ -378,20 +378,8 @@ impl FieldSession {
                     },
                 }
             }
-            Err(FieldSnapshotFailure::AcquisitionFailed) => {
-                self.input_suspended_after_overflow = false;
-
-                FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: self
-                        .discard_queued_inputs()
-                        .into_iter()
-                        .collect(),
-                    failure: Some(
-                        FieldSessionFailure::SnapshotAcquisitionFailed,
-                    ),
-                }
-            }
+            Err(FieldSnapshotFailure::AcquisitionFailed) => self
+                .fail_operation(FieldSessionFailure::SnapshotAcquisitionFailed),
             Err(FieldSnapshotFailure::TargetUnavailable) => {
                 self.retire_unavailable_target()
             }
@@ -454,12 +442,8 @@ impl FieldSession {
                     &snapshot,
                     self.preferred_column,
                 ) {
-                    Ok(_) if self.input_suspended_after_overflow => {
-                        self.input_suspended_after_overflow = false;
-                        return self.empty_update();
-                    }
                     Ok(Some(range)) => range,
-                    Ok(None) => return self.drain_queued_normal_keys(),
+                    Ok(None) => return self.finish_operation(),
                     Err(failure) => {
                         return FieldSessionUpdate {
                             failure: Some(failure),
@@ -495,7 +479,7 @@ impl FieldSession {
                                 )
                             } else {
                                 self.mode = mode;
-                                return self.drain_queued_normal_keys();
+                                return self.finish_operation();
                             }
                         } else {
                             self.request_delete_range(
@@ -516,15 +500,8 @@ impl FieldSession {
                     ..self.empty_update()
                 }
             }
-            Err(FieldSnapshotFailure::AcquisitionFailed) => {
-                FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: Some(
-                        FieldSessionFailure::SnapshotAcquisitionFailed,
-                    ),
-                }
-            }
+            Err(FieldSnapshotFailure::AcquisitionFailed) => self
+                .fail_operation(FieldSessionFailure::SnapshotAcquisitionFailed),
             Err(FieldSnapshotFailure::TargetUnavailable) => {
                 self.retire_unavailable_target()
             }
@@ -777,11 +754,28 @@ impl FieldSession {
         })
     }
 
-    fn finish_operation(&mut self) -> FieldSessionUpdate {
+    // temporary until we move this to self.execution.reset()
+    fn reset_execution(&mut self) {
         self.execution = FieldExecutionState::Idle;
         self.input_suspended_after_overflow = false;
+    }
 
+    fn finish_operation(&mut self) -> FieldSessionUpdate {
+        self.reset_execution();
         self.drain_queued_normal_keys()
+    }
+
+    fn fail_operation(
+        &mut self,
+        failure: FieldSessionFailure,
+    ) -> FieldSessionUpdate {
+        self.reset_execution();
+
+        FieldSessionUpdate {
+            ui_state: self.ui_state(),
+            requests: self.discard_queued_inputs().into_iter().collect(),
+            failure: Some(failure),
+        }
     }
 
     fn drain_queued_normal_keys(&mut self) -> FieldSessionUpdate {
@@ -874,7 +868,7 @@ impl FieldSession {
 
     pub fn retire(&mut self) -> FieldSessionUpdate {
         self.lifecycle = FieldSessionLifecycle::Retired;
-        self.execution = FieldExecutionState::Idle;
+        self.reset_execution();
         self.mode = Mode::Insert;
         self.pending_command = PendingCommand::new();
 
@@ -2005,6 +1999,50 @@ mod tests {
         }
 
         #[test]
+        fn failed_command_snapshot_discards_queued_motion_and_allows_retry() {
+            let mut session = normal_session();
+            let first = press_char(&mut session, 1, 'w');
+            let [
+                PlatformRequest::ReadFieldSnapshot {
+                    session_id,
+                    operation_id,
+                },
+            ] = first.update.requests.as_slice()
+            else {
+                panic!("expected a snapshot request for the first w");
+            };
+
+            let queued = press_char(&mut session, 2, 'w');
+
+            assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+            assert!(queued.update.requests.is_empty());
+
+            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(
+                update.failure,
+                Some(FieldSessionFailure::SnapshotAcquisitionFailed)
+            );
+            assert_only_discard(&update, InputId(2));
+            assert_eq!(update.ui_state.mode, Mode::Normal);
+
+            let retry = press_char(&mut session, 3, 'w');
+
+            assert_eq!(retry.decision, KeyHandlingDecision::Consume);
+            assert!(matches!(
+                retry.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: id,
+                    operation_id: next,
+                }] if id == session_id && next != operation_id
+            ));
+        }
+
+        #[test]
         fn no_match_snapshot_reply_drains_queued_normal_key() {
             let mut session = normal_session();
             let mut field = FakeField::from_marked_text("|one two");
@@ -2329,60 +2367,97 @@ mod tests {
             ));
         }
 
+        fn assert_input_suspended(session: &mut FieldSession, id: u64) {
+            let blocked = press_char(session, id, 'w');
+
+            assert_eq!(blocked.decision, KeyHandlingDecision::Consume);
+            assert_eq!(
+                blocked.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+            assert!(blocked.update.requests.is_empty());
+            assert!(session.queued_inputs.is_empty());
+        }
+
+        fn assert_fresh_word_motion_starts(
+            session: &mut FieldSession,
+            id: u64,
+        ) {
+            let fresh = press_char(session, id, 'w');
+
+            assert_eq!(fresh.decision, KeyHandlingDecision::Consume);
+            assert_eq!(fresh.update.failure, None);
+            assert!(matches!(
+                fresh.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+        }
+
         #[test]
-        fn late_snapshot_resumes_input_without_running_the_old_motion() {
-            // On this field, w has a destination and fz has no match.
-            for (command, prefix, target) in
-                [("w", None, 'w'), ("fz", Some('f'), 'z')]
-            {
-                let mut session = normal_session();
-                let mut field = FakeField::from_marked_text("|one two");
-                if let Some(key) = prefix {
-                    press_char(&mut session, 1, key);
-                }
-                let motion = press_char(&mut session, 2, target);
-                let Ok([snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]) =
-                    <[PlatformRequest; 1]>::try_from(motion.update.requests)
-                else {
-                    panic!("{command} should issue one snapshot request");
-                };
+        fn overflow_during_word_snapshot_suspends_input_until_caret_reply() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two three");
+            let motion = press_char(&mut session, 1, 'w');
+            let [snapshot] =
+                motion.update.requests.try_into().expect("one snapshot");
 
-                let (overflow_id, overflow) = overflow_queue(&mut session, 3);
-                assert_eq!(
-                    overflow.update.failure,
-                    Some(FieldSessionFailure::QueueOverflowFailure)
-                );
-                let blocked = press_char(&mut session, overflow_id + 1, 'w');
-                assert_eq!(blocked.decision, KeyHandlingDecision::Consume);
-                assert_eq!(
-                    blocked.update.failure,
-                    Some(FieldSessionFailure::QueueOverflowFailure)
-                );
-                assert!(blocked.update.requests.is_empty());
-                assert!(session.queued_inputs.is_empty());
+            assert!(matches!(
+                snapshot,
+                PlatformRequest::ReadFieldSnapshot { .. }
+            ));
 
-                let late = field.fulfill(&mut session, snapshot);
-                assert!(
-                    !late.requests.iter().any(|request| matches!(
-                        request,
-                        PlatformRequest::SetCaret { .. }
-                    )),
-                    "the late {command} snapshot must not start a caret move"
-                );
+            let (overflow_id, overflow) = overflow_queue(&mut session, 2);
 
-                let fresh = press_char(&mut session, overflow_id + 2, 'w');
-                assert_eq!(
-                    fresh.update.failure, None,
-                    "input should resume after {command}"
-                );
-                assert!(
-                    matches!(
-                        fresh.update.requests.as_slice(),
-                        [PlatformRequest::ReadFieldSnapshot { .. }]
-                    ),
-                    "a fresh w should request its own snapshot after {command}"
-                );
-            }
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+            assert_input_suspended(&mut session, overflow_id + 1);
+
+            let planned = field.fulfill(&mut session, snapshot);
+
+            assert_eq!(planned.failure, None);
+            let [caret] = planned
+                .requests
+                .try_into()
+                .expect("the original w should request one caret move");
+            assert!(matches!(caret, PlatformRequest::SetCaret { .. }));
+            assert_input_suspended(&mut session, overflow_id + 2);
+
+            let completed = field.fulfill(&mut session, caret);
+
+            assert_eq!(field.marked_text(), "one |two three");
+            assert_unchanged_update(&completed);
+            assert_fresh_word_motion_starts(&mut session, overflow_id + 3);
+        }
+
+        #[test]
+        fn overflow_during_find_resumes_input_when_snapshot_has_no_match() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            press_char(&mut session, 1, 'f');
+            let motion = press_char(&mut session, 2, 'z');
+            let [snapshot] =
+                motion.update.requests.try_into().expect("one snapshot");
+
+            assert!(matches!(
+                snapshot,
+                PlatformRequest::ReadFieldSnapshot { .. }
+            ));
+
+            let (overflow_id, overflow) = overflow_queue(&mut session, 3);
+
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+            assert_input_suspended(&mut session, overflow_id + 1);
+
+            let completed = field.fulfill(&mut session, snapshot);
+
+            assert_eq!(field.marked_text(), "|one two");
+            assert_unchanged_update(&completed);
+            assert_fresh_word_motion_starts(&mut session, overflow_id + 2);
         }
 
         #[test]

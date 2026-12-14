@@ -319,14 +319,14 @@ impl PendingCommand {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VimOperator {
     Change,
     Delete,
 }
 
 /// A motion that can move the caret or supply a range to an operator.
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub(crate) enum VimMotion {
     // dd, cc
     CurrentLines {
@@ -368,7 +368,7 @@ pub(crate) enum VimMotion {
 }
 
 /// A complete Vim editing intent.
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub(crate) enum VimCommand {
     EnterInsertMode,
 
