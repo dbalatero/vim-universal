@@ -61,10 +61,6 @@ public final class AccessibilityPatcher {
 
         previousPIDs = currentPIDs
 
-        log.notice(
-            "Running apps: \(applications.count), eligible: \(currentPIDs.count), new: \(newPIDs.count)"
-        )
-
         for app in applications where newPIDs.contains(app.processIdentifier) {
             let pid = app.processIdentifier
 
@@ -75,7 +71,6 @@ public final class AccessibilityPatcher {
 
                 self.pendingLaunchObservations[pid] = nil
 
-                log.notice("Queuing accessibility patch for pid \(pid)")
                 patchQueue.async {
                     Self.patchApplication(pid)
                 }
@@ -106,7 +101,15 @@ public final class AccessibilityPatcher {
             kCFBooleanTrue
         )
 
-        log.notice(
+        // Many apps implement neither of these optional attributes.
+        let expected: [AXError] = [
+            .success, .attributeUnsupported, .notImplemented,
+        ]
+        let failed =
+            !expected.contains(manualStatus)
+            || !expected.contains(enhancedStatus)
+        log.log(
+            level: failed ? .error : .debug,
             "pid \(pid): AXManualAccessibility=\(manualStatus.rawValue), AXEnhancedUserInterface=\(enhancedStatus.rawValue)"
         )
     }

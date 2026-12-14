@@ -105,24 +105,12 @@ final class FieldStatusline {
             return
         }
 
-        guard !panel.isVisible else {
-            let frame = NSStringFromRect(panel.frame)
-            log.notice(
-                "Statusline already visible at \(frame, privacy: .public)"
-            )
-            return
-        }
+        guard !panel.isVisible else { return }
 
         guard let bounds = readVisibleBounds() else {
-            log.notice("Statusline has no visible field bounds")
+            log.debug("Statusline has no visible field bounds")
             return
         }
-
-        let rect = NSStringFromRect(bounds)
-        let size = NSStringFromSize(panel.frame.size)
-        log.notice(
-            "Statusline placing beside \(rect, privacy: .public), panel size \(size, privacy: .public)"
-        )
 
         positionPanel(beside: bounds)
     }

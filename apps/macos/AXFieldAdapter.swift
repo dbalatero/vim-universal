@@ -1,4 +1,10 @@
 import ApplicationServices
+import OSLog
+
+private let log = Logger(
+    subsystem: "com.balatero.VimUniversal",
+    category: "field-adapter"
+)
 
 public protocol FieldAdapter {
     /// Compare the underlying targets across repeated focus observations.
@@ -43,7 +49,9 @@ public final class AXFieldAdapter: FieldAdapter {
 
     public func readProcessID() -> pid_t? {
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
+        let status = AXUIElementGetPid(element, &pid)
+        guard status == .success, pid > 0 else {
+            log.error("AXUIElementGetPid failed status=\(status.rawValue)")
             return nil
         }
 
@@ -241,12 +249,16 @@ public final class AXFieldAdapter: FieldAdapter {
         let isPassword: Bool
         switch subroleStatus {
         case .success:
-            guard let subrole = subroleValue as? String else { return nil }
+            guard let subrole = subroleValue as? String else {
+                log.error("Field facts unavailable, invalid AXSubrole")
+                return nil
+            }
             isPassword = subrole == kAXSecureTextFieldSubrole
         case .noValue, .attributeUnsupported:
             isPassword = false
         default:
-            return nil  // failed to inspect this element :(aaaaaaaaaaaaaaa
+            log.error("AXSubrole read failed status=\(subroleStatus.rawValue)")
+            return nil
         }
 
         if isPassword {
@@ -261,7 +273,12 @@ public final class AXFieldAdapter: FieldAdapter {
         var names: CFArray?
         let namesStatus = AXUIElementCopyAttributeNames(element, &names)
         guard namesStatus == .success, let attributes = names as? [String]
-        else { return nil }
+        else {
+            log.error(
+                "AX attribute list unavailable status=\(namesStatus.rawValue)"
+            )
+            return nil
+        }
 
         let hasSelection = attributes.contains(kAXSelectedTextRangeAttribute)
         let canReadTextAndSelection =
@@ -277,7 +294,11 @@ public final class AXFieldAdapter: FieldAdapter {
             switch status {
             case .success: break
             case .attributeUnsupported, .noValue: settable = false
-            default: return nil
+            default:
+                log.error(
+                    "AXSelectedTextRange settable check failed status=\(status.rawValue)"
+                )
+                return nil
             }
         }
 
@@ -291,14 +312,13 @@ public final class AXFieldAdapter: FieldAdapter {
 
     private static func role(of element: AXUIElement) -> String? {
         var value: CFTypeRef?
-        guard
-            AXUIElementCopyAttributeValue(
-                element,
-                kAXRoleAttribute as CFString,
-                &value
-            ) == .success,
-            let role = value as? String
-        else {
+        let status = AXUIElementCopyAttributeValue(
+            element,
+            kAXRoleAttribute as CFString,
+            &value
+        )
+        guard status == .success, let role = value as? String else {
+            log.error("AXRole unavailable status=\(status.rawValue)")
             return nil
         }
 
@@ -306,8 +326,12 @@ public final class AXFieldAdapter: FieldAdapter {
     }
 
     private static func isTextFieldOrArea(_ element: AXUIElement) -> Bool {
-        let role = role(of: element)
-        return role == kAXTextFieldRole || role == kAXTextAreaRole
+        guard let role = role(of: element) else { return false }
+        let accepted = role == kAXTextFieldRole || role == kAXTextAreaRole
+        if !accepted {
+            log.debug("Rejected focused AXRole=\(role, privacy: .public)")
+        }
+        return accepted
     }
 
     private func readComposition() -> CompositionState {

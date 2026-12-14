@@ -39,8 +39,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
 
-        log.notice("started OK")
-
         let promptKey =
             kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [promptKey: true] as CFDictionary
@@ -49,8 +47,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             log.notice("Waiting for Accessibility permission")
             return
         }
-
-        log.notice("Accessibility trusted: \(AXIsProcessTrusted())")
 
         accessibilityPatcher.start()
         fieldObserver.start()
