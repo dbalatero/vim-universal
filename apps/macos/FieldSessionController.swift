@@ -43,6 +43,7 @@ public final class FieldSessionController {
 
     // Shows a statusline below the field when actively in Vim mode(s)
     private let statusline = FieldStatusline()
+    private let blockCursor = FieldBlockCursor()
 
     private let postEvent: (CGEvent, pid_t) -> Void
 
@@ -299,6 +300,7 @@ public final class FieldSessionController {
     private func setFocused(_ field: FocusedField?) {
         focused = field
         statusline.update(nil)
+        blockCursor.hide()
     }
 
     func fulfillPlatformRequests(
@@ -423,6 +425,17 @@ public final class FieldSessionController {
 
                     pendingUpdates.append(update)
                 }
+            }
+        }
+
+        // Follow the observed caret after the host has finished the operation.
+        if focused?.session === field.session {
+            if lastUpdate.uiState.mode == .normal,
+                let adapter = field.adapter as? AXFieldAdapter
+            {
+                blockCursor.track(adapter)
+            } else {
+                blockCursor.hide()
             }
         }
 

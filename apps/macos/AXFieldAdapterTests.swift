@@ -4,6 +4,44 @@ import XCTest
 @testable import VimUniversalBridge
 
 final class AXFieldAdapterTests: XCTestCase {
+    // MARK: - Cursor geometry
+
+    @MainActor
+    func testCursorTracksCharactersWithoutChangingSelection() async throws {
+        for multiline in [false, true] {
+            let field = try await testAXField(
+                "First line. W😀", multiline: multiline
+            )
+            let reader = AXFieldAdapter(field.element).cursorReader
+            let editor = field.editor
+            editor.window?.center()
+
+            for index in editor.string.indices {
+                let end = editor.string.index(after: index)
+                let character = NSRange(index..<end, in: editor.string)
+                let caret = NSRange(location: character.location, length: 0)
+                editor.setSelectedRange(caret)
+                let expected = editor.firstRect(
+                    forCharacterRange: character, actualRange: nil
+                )
+
+                let bounds = await reader.bounds()
+
+                let cell = try XCTUnwrap(bounds)
+                XCTAssertEqual(cell.minX, expected.minX, accuracy: 1)
+                XCTAssertEqual(cell.width, expected.width, accuracy: 1)
+                XCTAssertEqual(cell.midY, expected.midY, accuracy: 2)
+                XCTAssertEqual(editor.selectedRange(), caret)
+            }
+
+            editor.setSelectedRange(NSRange(location: 0, length: 2))
+
+            let bounds = await reader.bounds()
+
+            XCTAssertNil(bounds)
+        }
+    }
+
     // MARK: - representsSameField
 
     func testSameFieldConsideredEqual() async throws {

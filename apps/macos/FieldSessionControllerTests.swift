@@ -366,6 +366,72 @@ final class FieldSessionControllerTests: XCTestCase {
 
     // MARK: - handleKey
 
+    func testBlockCursorFollowsNormalModeAndHidesOnInsertAndBlur() async throws {
+        let (element, editor) = try await testAXField(
+            "six two",
+            multiline: true,
+            selection: NSRange(location: 2, length: 0)
+        )
+        editor.window?.center()
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        let existingWindows = Set(NSApp.windows)
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(element))
+
+        func press(_ key: FieldKey) {
+            let decision = controller.handleKey(
+                key, targetPID: getpid(), event: event
+            )
+            XCTAssertEqual(decision, .consume)
+        }
+
+        func cursor(over index: Int) async throws -> NSWindow {
+            let rect = editor.firstRect(
+                forCharacterRange: NSRange(location: index, length: 1),
+                actualRange: nil
+            )
+            let point = NSPoint(x: rect.midX, y: rect.midY)
+            let deadline = ContinuousClock.now + .seconds(1)
+            while ContinuousClock.now < deadline {
+                if let panel = NSApp.windows.first(where: {
+                    !existingWindows.contains($0) && $0.isVisible
+                        && $0.frame.contains(point)
+                }) {
+                    return panel
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try XCTUnwrap(nil, "Missing block over \(index)")
+        }
+
+        press(.escape)
+        let panel = try await cursor(over: 1)
+
+        let narrowLetter = editor.firstRect(
+            forCharacterRange: NSRange(location: 1, length: 1),
+            actualRange: nil
+        )
+        XCTAssertEqual(panel.frame.width, narrowLetter.integral.width)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertFalse(panel.isKeyWindow)
+
+        press(.character("w"))
+        let moved = try await cursor(over: 4)
+
+        XCTAssertTrue(panel === moved)
+
+        press(.character("i"))
+        await waitForQueuedKeyWork()
+
+        XCTAssertFalse(panel.isVisible)
+
+        press(.escape)
+        _ = try await cursor(over: 3)
+        try controller.focusChanged(to: nil)
+
+        XCTAssertFalse(panel.isVisible)
+    }
+
     func testUndoAfterXRestoresAnEmojiAndUsesAppKitsCaret() async throws {
         let (element, editor) = try await testAXField(
             "a😀bc",

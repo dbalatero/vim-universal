@@ -191,7 +191,17 @@ public final class AXFieldAdapter: FieldAdapter {
             return .acquisitionFailed
         }
 
-        // Read the selection (position, length) range
+        do {
+            return .available(text: text, selection: try readSelection())
+        } catch {
+            return error == .unavailable
+                ? .targetUnavailable : .acquisitionFailed
+        }
+    }
+
+    private enum SelectionError: Error { case unavailable, failure }
+
+    private func readSelection() throws(SelectionError) -> NSRange {
         var selectionValue: CFTypeRef?
         let selectionValueStatus = AXUIElementCopyAttributeValue(
             element,
@@ -199,28 +209,81 @@ public final class AXFieldAdapter: FieldAdapter {
             &selectionValue
         )
 
-        if selectionValueStatus == .invalidUIElement {
-            return .targetUnavailable
-        }
+        if selectionValueStatus == .invalidUIElement { throw .unavailable }
         guard
             selectionValueStatus == .success,
             let selectionValue,
             CFGetTypeID(selectionValue) == AXValueGetTypeID()
         else {
-            return .acquisitionFailed
+            throw .failure
         }
 
         let axValue = selectionValue as! AXValue
         var range = CFRange()
 
         guard AXValueGetValue(axValue, .cfRange, &range) else {
-            return .acquisitionFailed
+            throw .failure
         }
 
-        return .available(
-            text: text,
-            selection: NSRange(location: range.location, length: range.length),
+        return NSRange(location: range.location, length: range.length)
+    }
+
+    // Only the immutable AX handle crosses to the geometry worker. No text
+    // snapshot or selection change is needed to draw the cursor.
+    struct CursorReader: @unchecked Sendable {
+        fileprivate let element: AXUIElement
+
+        @concurrent
+        func bounds() async -> CGRect? {
+            AXFieldAdapter(element).readCursorBounds()
+        }
+    }
+
+    var cursorReader: CursorReader { CursorReader(element: element) }
+
+    private func readCursorBounds() -> CGRect? {
+        guard let selection = try? readSelection(), selection.length == 0,
+            selection.location >= 0, selection.location != NSNotFound
+        else { return nil }
+
+        // Ask the host how many UTF-16 units make up the character here.
+        var value: CFTypeRef?
+        var range = CFRange()
+        guard
+            AXUIElementCopyParameterizedAttributeValue(
+                element,
+                kAXRangeForIndexParameterizedAttribute as CFString,
+                selection.location as NSNumber,
+                &value
+            ) == .success, let character = value,
+            CFGetTypeID(character) == AXValueGetTypeID(),
+            AXValueGetValue(character as! AXValue, .cfRange, &range),
+            range.location == selection.location, range.length >= 0,
+            let parameter = AXValueCreate(.cfRange, &range)
+        else { return nil }
+
+        var rect = CGRect.zero
+        guard
+            AXUIElementCopyParameterizedAttributeValue(
+                element,
+                kAXBoundsForRangeParameterizedAttribute as CFString,
+                parameter,
+                &value
+            ) == .success, let bounds = value,
+            CFGetTypeID(bounds) == AXValueGetTypeID(),
+            AXValueGetValue(bounds as! AXValue, .cgRect, &rect),
+            rect.height > 0, rect.height.isFinite, rect.width.isFinite,
+            let field = readVisibleBounds()
+        else { return nil }
+
+        let screenTop = CGDisplayBounds(CGMainDisplayID()).height
+        let cell = CGRect(
+            x: rect.minX,
+            y: screenTop - rect.maxY,
+            width: rect.width > 0 ? rect.width : rect.height / 2,
+            height: rect.height
         )
+        return field.contains(cell) ? cell : nil
     }
 
     public func representsSameField(as other: any FieldAdapter) -> Bool {
