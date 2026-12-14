@@ -190,34 +190,16 @@ public final class FieldSessionController {
         postManualEvent(down, field.processID)
         postManualEvent(up, field.processID)
 
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(100))
-
-        while true {
-            guard focused?.session === field.session else {
-                return .posted(readback: .targetUnavailable)
-            }
-
-            let latest = field.adapter.readSnapshot()
-            guard case .available(let text, let selection) = latest else {
-                return .posted(readback: latest)
-            }
-
-            let textChanged = !text.utf16.elementsEqual(originalText.utf16)
-            let selectionChanged = selection != originalSelection
-
-            if textChanged || selectionChanged {
-                return .posted(readback: latest)
-            }
-
-            if clock.now >= deadline { return .posted(readback: latest) }
-
-            do {
-                try await Task.sleep(for: .milliseconds(10))
-            } catch {
-                return .posted(readback: .acquisitionFailed)
-            }
+        let latest = await pollForSnapshot(
+            in: field,
+            timeout: .milliseconds(100),
+            interval: .milliseconds(10)
+        ) { text, selection in
+            selection != originalSelection
+                || !text.utf16.elementsEqual(originalText.utf16)
         }
+
+        return .posted(readback: latest)
     }
 
     private func deleteRange(
@@ -268,37 +250,77 @@ public final class FieldSessionController {
         postManualEvent(down, field.processID)
         postManualEvent(up, field.processID)
 
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(100))
-
-        while true {
-            guard focused?.session === field.session else {
-                return .targetUnavailable
-            }
-
-            let latest = field.adapter.readSnapshot()
-            guard case .available(let text, let selection) = latest else {
-                return latest
-            }
-
-            if selection.length == 0
+        return await pollForSnapshot(
+            in: field,
+            timeout: .milliseconds(100),
+            interval: .milliseconds(10)
+        ) { text, selection in
+            selection.length == 0
                 && !text.utf16.elementsEqual(originalText.utf16)
-            {
-                return latest
-            }
-            if clock.now >= deadline { return latest }
-
-            do {
-                try await Task.sleep(for: .milliseconds(10))
-            } catch {
-                return .acquisitionFailed
-            }
         }
     }
 
     private func setFocused(_ field: FocusedField?) {
         focused = field
         statusline.update(nil)
+    }
+
+    private func setCaret(in field: FocusedField, offset: UInt64) async
+        -> CaretChangeOutcome
+    {
+        guard focused?.session === field.session else {
+            return .finished(readback: .targetUnavailable)
+        }
+
+        let outcome = field.adapter.setCaret(atUTF16Offset: offset)
+        guard case .finished(let readback) = outcome else { return outcome }
+
+        // Slack can briefly report the old selection after a successful write.
+        let latest = await pollForSnapshot(
+            in: field,
+            startingWith: readback,
+            timeout: .milliseconds(50),
+            interval: .milliseconds(2)
+        ) { _, selection in
+            selection.location == offset && selection.length == 0
+        }
+
+        return .finished(readback: latest)
+    }
+
+    private func pollForSnapshot(
+        in field: FocusedField,
+        startingWith initial: FieldSnapshotOutcome? = nil,
+        timeout: Duration,
+        interval: Duration,
+        until satisfied: (String, NSRange) -> Bool
+    ) async -> FieldSnapshotOutcome {
+        guard focused?.session === field.session else {
+            return .targetUnavailable
+        }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        var latest = initial ?? field.adapter.readSnapshot()
+
+        while case .available(let text, let selection) = latest,
+            !satisfied(text, selection),
+            clock.now < deadline
+        {
+            let nextRead = min(clock.now.advanced(by: interval), deadline)
+            do {
+                try await clock.sleep(until: nextRead)
+            } catch {
+                return .acquisitionFailed
+            }
+
+            guard focused?.session === field.session else {
+                return .targetUnavailable
+            }
+            latest = field.adapter.readSnapshot()
+        }
+
+        return latest
     }
 
     func fulfillPlatformRequests(
@@ -337,15 +359,18 @@ public final class FieldSessionController {
                     )
                 case .setCaret(let sessionId, let operationId, let offset):
                     log.notice("Rust requested caret at \(offset)")
-                    pendingUpdates.append(
-                        try field.session.replyToCaretChange(
-                            sessionId: sessionId,
-                            operationId: operationId,
-                            outcome: field.adapter.setCaret(
-                                atUTF16Offset: offset
-                            )
-                        )
+                    let outcome = await setCaret(in: field, offset: offset)
+                    let update = try field.session.replyToCaretChange(
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        outcome: outcome
                     )
+
+                    guard focused?.session === field.session else {
+                        return update
+                    }
+
+                    pendingUpdates.append(update)
                 case .deleteRange(
                     let sessionId,
                     let operationId,
