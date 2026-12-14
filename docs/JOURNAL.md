@@ -1,5 +1,12 @@
 # Planning journal
 
+## 2026-12-14 — Reconcile Milestone 2 after the Slack fixes
+
+Marked VIM-43, VIM-44, VIM-28 and VIM-31 Done in Linear. VIM-40 remains
+in Todo for bounded recovery. This was a planning update. The pending-command
+click behavior and tap interruption cleanup in VIM-28 remain unfinished.
+VIM-32 still calls for independent verification of Visual delete followed by undo.
+
 ## 2026-11-24 — Reconcile Milestone 2 with the live editing loop
 
 Closed the fixture, AX snapshot and verified caret-move tickets (VIM-24,
