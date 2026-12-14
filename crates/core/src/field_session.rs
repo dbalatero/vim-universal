@@ -1,3 +1,8 @@
+mod execution;
+
+use execution::{
+    FieldExecutionState, FieldOperationPurpose, PendingFieldRequest,
+};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -40,7 +45,6 @@ pub struct FieldSession {
     next_operation_id: u64,
     lifecycle: FieldSessionLifecycle,
     queued_inputs: VecDeque<QueuedInput>,
-    input_suspended_after_overflow: bool,
 
     /// When we move with j/k, we want to remember what column the user started
     /// from so we can target that column if it exists on each line.
@@ -52,70 +56,7 @@ enum FieldSessionLifecycle {
     Retired,
 }
 
-#[derive(Clone, Copy)]
-enum FieldOperationPurpose {
-    ExecuteCommand(VimCommand),
-    EnterNormalMode,
-    RestoreCaretAfterEdit,
-}
-
-enum FieldExecutionState {
-    Idle,
-    InFlight { request: PendingFieldRequest },
-}
-
-enum PendingFieldRequest {
-    Snapshot {
-        operation_id: OperationId,
-        purpose: FieldOperationPurpose,
-    },
-    CaretChange {
-        operation_id: OperationId,
-        purpose: FieldOperationPurpose,
-        expected_position: Utf16Offset,
-        planning_text: Vec<u16>,
-    },
-    InputDelivery {
-        operation_id: OperationId,
-    },
-    Deletion {
-        operation_id: OperationId,
-        expected_text: Vec<u16>,
-        expected_caret: Utf16Offset,
-        mode_after_deletion: Mode,
-        caret_after_deletion: Option<Utf16Offset>,
-    },
-    HistoryStep {
-        operation_id: OperationId,
-    },
-}
-
 const MAX_QUEUED_INPUTS: usize = 64;
-
-impl FieldExecutionState {
-    fn pending_request(&self) -> Option<&PendingFieldRequest> {
-        match self {
-            Self::Idle => None,
-            Self::InFlight { request } => Some(request),
-        }
-    }
-
-    fn set_pending_request(&mut self, request: PendingFieldRequest) {
-        *self = Self::InFlight { request };
-    }
-
-    fn operation_id(&self) -> Option<OperationId> {
-        match self.pending_request()? {
-            PendingFieldRequest::Snapshot { operation_id, .. }
-            | PendingFieldRequest::CaretChange { operation_id, .. }
-            | PendingFieldRequest::Deletion { operation_id, .. }
-            | PendingFieldRequest::HistoryStep { operation_id }
-            | PendingFieldRequest::InputDelivery { operation_id } => {
-                Some(*operation_id)
-            }
-        }
-    }
-}
 
 impl FieldSession {
     pub fn new(id: FieldSessionId) -> Self {
@@ -127,7 +68,6 @@ impl FieldSession {
             next_operation_id: 0,
             lifecycle: FieldSessionLifecycle::Active,
             queued_inputs: VecDeque::new(),
-            input_suspended_after_overflow: false,
             preferred_column: None,
         }
     }
@@ -206,7 +146,7 @@ impl FieldSession {
             };
         }
 
-        if self.input_suspended_after_overflow {
+        if self.execution.is_input_suspended() {
             return KeyResponse {
                 decision: KeyHandlingDecision::Consume,
                 update: FieldSessionUpdate {
@@ -230,7 +170,12 @@ impl FieldSession {
                 let discard = if awaiting_field_delivery {
                     None
                 } else {
-                    self.input_suspended_after_overflow = true;
+                    if let FieldExecutionState::InFlight(operation) =
+                        &mut self.execution
+                    {
+                        operation.suspend_input();
+                    }
+
                     self.discard_queued_inputs()
                 };
 
@@ -614,7 +559,7 @@ impl FieldSession {
                 }
 
                 CaretChangeOutcome::RefusedBeforeChange => {
-                    if self.input_suspended_after_overflow {
+                    if self.execution.is_input_suspended() {
                         // After overflow, a refusal gives us no caret readback
                         // to verify, so retire the session and let keys pass
                         // through until focus changes.
@@ -757,7 +702,6 @@ impl FieldSession {
     // temporary until we move this to self.execution.reset()
     fn reset_execution(&mut self) {
         self.execution = FieldExecutionState::Idle;
-        self.input_suspended_after_overflow = false;
     }
 
     fn finish_operation(&mut self) -> FieldSessionUpdate {

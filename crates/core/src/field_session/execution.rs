@@ -1,0 +1,92 @@
+use crate::field_session_protocol::{Mode, OperationId};
+use crate::motion::Utf16Offset;
+use crate::pending_command::VimCommand;
+
+#[derive(Clone, Copy)]
+pub(super) enum FieldOperationPurpose {
+    ExecuteCommand(VimCommand),
+    EnterNormalMode,
+    RestoreCaretAfterEdit,
+}
+
+pub(super) struct InFlightOperation {
+    request: PendingFieldRequest,
+    input_suspended: bool,
+}
+
+impl InFlightOperation {
+    pub(super) fn suspend_input(&mut self) {
+        self.input_suspended = true;
+    }
+}
+
+pub(super) enum PendingFieldRequest {
+    Snapshot {
+        operation_id: OperationId,
+        purpose: FieldOperationPurpose,
+    },
+    CaretChange {
+        operation_id: OperationId,
+        purpose: FieldOperationPurpose,
+        expected_position: Utf16Offset,
+        planning_text: Vec<u16>,
+    },
+    InputDelivery {
+        operation_id: OperationId,
+    },
+    Deletion {
+        operation_id: OperationId,
+        expected_text: Vec<u16>,
+        expected_caret: Utf16Offset,
+        mode_after_deletion: Mode,
+        caret_after_deletion: Option<Utf16Offset>,
+    },
+    HistoryStep {
+        operation_id: OperationId,
+    },
+}
+
+pub(super) enum FieldExecutionState {
+    Idle,
+    InFlight(InFlightOperation),
+}
+
+impl FieldExecutionState {
+    pub(super) fn pending_request(&self) -> Option<&PendingFieldRequest> {
+        match self {
+            Self::Idle => None,
+            Self::InFlight(operation) => Some(&operation.request),
+        }
+    }
+
+    pub(super) fn set_pending_request(&mut self, request: PendingFieldRequest) {
+        match self {
+            Self::Idle => {
+                *self = Self::InFlight(InFlightOperation {
+                    request,
+                    input_suspended: false,
+                });
+            }
+            Self::InFlight(operation) => operation.request = request,
+        }
+    }
+
+    pub(super) fn operation_id(&self) -> Option<OperationId> {
+        match self.pending_request()? {
+            PendingFieldRequest::Snapshot { operation_id, .. }
+            | PendingFieldRequest::CaretChange { operation_id, .. }
+            | PendingFieldRequest::Deletion { operation_id, .. }
+            | PendingFieldRequest::HistoryStep { operation_id }
+            | PendingFieldRequest::InputDelivery { operation_id } => {
+                Some(*operation_id)
+            }
+        }
+    }
+
+    pub(super) fn is_input_suspended(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::InFlight(operation) => operation.input_suspended,
+        }
+    }
+}
