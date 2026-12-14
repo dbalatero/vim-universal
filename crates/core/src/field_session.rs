@@ -203,16 +203,14 @@ impl FieldSession {
         }
 
         let busy = !matches!(&self.execution, FieldExecutionState::Idle);
-        let awaiting_field_delivery = matches!(
-            &self.execution,
-            FieldExecutionState::AwaitingFieldDelivery { .. }
-        );
 
-        if !self.queued_inputs.is_empty()
-            || (busy && self.mode == Mode::Normal)
-            || awaiting_field_delivery
-        {
+        if !self.queued_inputs.is_empty() || busy {
             if self.queued_inputs.len() >= MAX_QUEUED_INPUTS {
+                let awaiting_field_delivery = matches!(
+                    &self.execution,
+                    FieldExecutionState::AwaitingFieldDelivery { .. }
+                );
+
                 // Mark suspended
                 let discard = if awaiting_field_delivery {
                     None
@@ -242,17 +240,6 @@ impl FieldSession {
             return KeyResponse {
                 decision: KeyHandlingDecision::Defer,
                 update: self.empty_update(),
-            };
-        }
-
-        if busy {
-            return KeyResponse {
-                decision: KeyHandlingDecision::Consume,
-                update: FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: Some(FieldSessionFailure::SessionBusy),
-                },
             };
         }
 
@@ -377,6 +364,8 @@ impl FieldSession {
                 }
             }
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
+                self.input_suspended_after_overflow = false;
+
                 FieldSessionUpdate {
                     ui_state: self.ui_state(),
                     requests: self
@@ -1553,8 +1542,9 @@ mod tests {
         }
 
         #[test]
-        fn unresolved_entry_and_busy_input_preserve_pending_work() {
+        fn normal_entry_defers_keys_until_caret_confirmation() {
             let text: Vec<u16> = "abc".encode_utf16().collect();
+
             for awaiting_caret in [false, true] {
                 let mut session = if awaiting_caret {
                     awaiting_entry_caret(&text)
@@ -1572,9 +1562,9 @@ mod tests {
                     assert_insert_update(&update, None);
                 }
 
-                for key in [Key::Escape, Key::Character('x')] {
+                for (id, key) in [(2, Key::Escape), (3, Key::Character('x'))] {
                     let response = session.handle_input_key(
-                        InputId(2),
+                        InputId(id),
                         KeyInput {
                             key,
                             modifiers: Modifiers::default(),
@@ -1582,22 +1572,29 @@ mod tests {
                         supported_field_facts(),
                     );
 
-                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
-                    assert_insert_update(
-                        &response.update,
-                        Some(FieldSessionFailure::SessionBusy),
-                    );
+                    assert_eq!(response.decision, KeyHandlingDecision::Defer);
+                    assert_insert_update(&response.update, None);
                     assert_eq!(session.execution.operation_id(), operation_id);
                 }
 
-                // The original operation can still complete after busy input.
                 if !awaiting_caret {
-                    session.handle_snapshot_reply(FieldSnapshotReply {
+                    let reply = FieldSnapshotReply {
                         session_id: FieldSessionId(1),
                         operation_id: OperationId(0),
                         result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
-                    });
+                    };
+                    let planned = session.handle_snapshot_reply(reply);
+
+                    assert!(matches!(
+                        planned.requests.as_slice(),
+                        [PlatformRequest::SetCaret {
+                            operation_id: OperationId(1),
+                            position: Utf16Offset(1),
+                            ..
+                        }]
+                    ));
                 }
+
                 let update =
                     session.handle_caret_change_reply(CaretChangeReply {
                         session_id: FieldSessionId(1),
@@ -1611,7 +1608,28 @@ mod tests {
 
                 assert_eq!(update.ui_state.mode, Mode::Normal);
                 assert_eq!(update.failure, None);
-                assert!(update.requests.is_empty());
+                let [
+                    PlatformRequest::DiscardInputs {
+                        session_id: FieldSessionId(1),
+                        input_ids: escape_ids,
+                    },
+                    PlatformRequest::DiscardInputs {
+                        session_id: FieldSessionId(1),
+                        input_ids: x_ids,
+                    },
+                    PlatformRequest::ReadFieldSnapshot {
+                        session_id: FieldSessionId(1),
+                        operation_id: OperationId(2),
+                    },
+                ] = update.requests.as_slice()
+                else {
+                    panic!(
+                        "expected two discards then a snapshot, got {:?}",
+                        update.requests
+                    );
+                };
+                assert_eq!(escape_ids.as_slice(), &[InputId(2)]);
+                assert_eq!(x_ids.as_slice(), &[InputId(3)]);
             }
         }
 
@@ -2227,6 +2245,69 @@ mod tests {
                 "release every retained ID in order"
             );
             assert!(session.queued_inputs.is_empty());
+        }
+
+        #[test]
+        fn failed_entry_snapshot_resumes_input_after_queue_overflow() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            let escape = KeyInput {
+                key: Key::Escape,
+                modifiers: Modifiers::default(),
+            };
+            let entry = session.handle_input_key(
+                InputId(1),
+                escape,
+                supported_field_facts(),
+            );
+            let [
+                PlatformRequest::ReadFieldSnapshot {
+                    session_id,
+                    operation_id,
+                },
+            ] = entry.update.requests.as_slice()
+            else {
+                panic!("expected a normal-entry snapshot");
+            };
+
+            let (overflow_id, overflow) = overflow_queue(&mut session, 2);
+
+            assert_eq!(
+                overflow.update.failure,
+                Some(FieldSessionFailure::QueueOverflowFailure)
+            );
+
+            let failed = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: *session_id,
+                operation_id: *operation_id,
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(
+                failed.failure,
+                Some(FieldSessionFailure::SnapshotAcquisitionFailed)
+            );
+            assert_eq!(failed.ui_state.mode, Mode::Insert);
+            assert!(failed.requests.is_empty());
+
+            let typed = press_char(&mut session, overflow_id + 1, 'a');
+
+            assert_eq!(typed.decision, KeyHandlingDecision::PassThrough);
+            assert_eq!(typed.update.failure, None);
+
+            let retry = session.handle_input_key(
+                InputId(overflow_id + 2),
+                escape,
+                supported_field_facts(),
+            );
+
+            assert_eq!(retry.decision, KeyHandlingDecision::Consume);
+            assert!(matches!(
+                retry.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot {
+                    session_id: id,
+                    operation_id: next,
+                }] if id == session_id && next != operation_id
+            ));
         }
 
         #[test]
