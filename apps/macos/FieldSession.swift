@@ -55,9 +55,24 @@ public enum SessionMode: Equatable {
     case normal
 }
 
+public enum UserFacingNotice: Equatable {
+    case warning(UserFacingWarning)
+    case error(UserFacingError)
+}
+
+public enum UserFacingWarning: Equatable {
+    case unsupportedCommand(command: String)
+}
+
+public enum UserFacingError: Equatable {
+    case caretReadbackMismatch
+    case inputQueueOverflow(limit: UInt32)
+}
+
 public struct SessionUiState {
     public let mode: SessionMode
     public let pendingInput: String
+    public let notice: UserFacingNotice?
 }
 
 public enum SessionError: Error {
@@ -72,6 +87,7 @@ public enum SessionError: Error {
     case unsupportedDeleteRange
     case invalidSessionFailure(UInt32)
     case unexpectedRequestCount(Int)
+    case invalidUserFacingNotice
 }
 
 public enum FieldKey {
@@ -688,6 +704,47 @@ public final class FieldSession {
     }
 }
 
+func decodeUserFacingNotice(_ raw: VUUserFacingNotice) throws
+    -> UserFacingNotice?
+{
+    switch (raw.severity, raw.code) {
+    case (VU_USER_NOTICE_TYPE_NONE, _):
+        return nil
+
+    case (
+        VU_USER_NOTICE_TYPE_WARNING, VU_USER_NOTICE_WARNING_UNSUPPORTED_COMMAND
+    ):
+        guard let pointer = raw.command_keys, raw.command_keys_len > 0 else {
+            throw SessionError.invalidUserFacingNotice
+        }
+
+        let bytes = UnsafeBufferPointer(
+            start: pointer,
+            count: raw.command_keys_len
+        )
+
+        guard let command = String(bytes: bytes, encoding: .utf8) else {
+            throw SessionError.invalidUserFacingNotice
+        }
+
+        return UserFacingNotice.warning(
+            UserFacingWarning.unsupportedCommand(command: command)
+        )
+
+    case (VU_USER_NOTICE_TYPE_ERROR, VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW):
+        return UserFacingNotice.error(
+            UserFacingError.inputQueueOverflow(limit: raw.queue_limit)
+        )
+    case (
+        VU_USER_NOTICE_TYPE_ERROR, VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
+    ):
+        return UserFacingNotice.error(UserFacingError.caretReadbackMismatch)
+
+    default:
+        throw SessionError.invalidUserFacingNotice
+    }
+}
+
 // Borrows the raw buffer only during this call; the caller retains cleanup
 // responsibility. The returned String owns its bytes independently.
 func decodeSessionUiState(_ raw: VUOwnedUiState) throws -> SessionUiState {
@@ -729,5 +786,11 @@ func decodeSessionUiState(_ raw: VUOwnedUiState) throws -> SessionUiState {
         pendingInput = text
     }
 
-    return SessionUiState(mode: mode, pendingInput: pendingInput)
+    let notice = try decodeUserFacingNotice(raw.notice)
+
+    return SessionUiState(
+        mode: mode,
+        pendingInput: pendingInput,
+        notice: notice
+    )
 }
