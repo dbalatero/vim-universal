@@ -1,6 +1,9 @@
 //! Platform-neutral inputs, outputs, and identities for field sessions.
 
-use crate::{field_snapshot::FieldSnapshot, key::Key, motion::Utf16Offset};
+use crate::{
+    field_snapshot::FieldSnapshot, key::Key, motion::Utf16Offset,
+    user_facing_notice::UserFacingNotice,
+};
 
 /// Identifies one interaction with a focused field. A fresh session needs a
 /// fresh ID so replies from a retired session cannot affect its replacement.
@@ -62,6 +65,10 @@ pub struct UiState {
 
     /// Unfinished command input, such as "3f"; empty once complete or canceled.
     pub pending_input: String,
+
+    /// Feedback for the user. Unlike an update's failure, it survives replies
+    /// until the next user input or the end of the session.
+    pub notice: Option<UserFacingNotice>,
 }
 
 /// Which way to step through the host application's edit history.

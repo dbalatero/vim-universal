@@ -2,6 +2,7 @@ use crate::{
     field_session_protocol::HistoryDirection,
     key::Key,
     motion::{FindDirection, FindLanding, LineMotion, PairTextObject},
+    user_facing_notice::UnsupportedCommand,
 };
 
 enum PendingCommandState {
@@ -11,10 +12,19 @@ enum PendingCommandState {
         landing: FindLanding,
     },
     AwaitInnerTextObject,
+    AwaitGCommand,
+}
+
+// Yank takes the same targets as change and delete, but must never reach
+// the deletion planner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingOperatorKind {
+    Edit(VimOperator),
+    Yank,
 }
 
 struct PendingOperator {
-    operator: VimOperator,
+    kind: PendingOperatorKind,
     count: Option<u32>,
 }
 
@@ -64,15 +74,17 @@ impl PendingCommand {
                 }
             }
             PendingCommandState::AwaitInnerTextObject => "i",
+            PendingCommandState::AwaitGCommand => "g",
         };
 
         if let Some(pending) = &self.pending_operator {
             let operator_count =
                 pending.count.map(|n| n.to_string()).unwrap_or_default();
 
-            let operator_key = match pending.operator {
-                VimOperator::Change => "c",
-                VimOperator::Delete => "d",
+            let operator_key = match pending.kind {
+                PendingOperatorKind::Edit(VimOperator::Change) => "c",
+                PendingOperatorKind::Edit(VimOperator::Delete) => "d",
+                PendingOperatorKind::Yank => "y",
             };
 
             format!(
@@ -115,12 +127,14 @@ impl PendingCommand {
                     Key::Character('b') => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
-                    Key::Character('c') => {
-                        self.handle_operator(VimOperator::Change, count)
-                    }
-                    Key::Character('d') => {
-                        self.handle_operator(VimOperator::Delete, count)
-                    }
+                    Key::Character('c') => self.handle_operator(
+                        PendingOperatorKind::Edit(VimOperator::Change),
+                        count,
+                    ),
+                    Key::Character('d') => self.handle_operator(
+                        PendingOperatorKind::Edit(VimOperator::Delete),
+                        count,
+                    ),
                     Key::Character('e') => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
@@ -132,6 +146,16 @@ impl PendingCommand {
                         FindDirection::Backward,
                         FindLanding::OnTarget,
                     ),
+                    Key::Character('g') => {
+                        self.state = PendingCommandState::AwaitGCommand;
+                        VimParseResult::Pending
+                    }
+                    Key::Character('G') if self.pending_operator.is_none() => {
+                        *self = Self::new();
+                        VimParseResult::Unimplemented(
+                            UnsupportedCommand::LastLine,
+                        )
+                    }
                     Key::Character('h') => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -180,6 +204,12 @@ impl PendingCommand {
                             HistoryDirection::Undo,
                         ))
                     }
+                    Key::Character('v') if self.pending_operator.is_none() => {
+                        *self = Self::new();
+                        VimParseResult::Unimplemented(
+                            UnsupportedCommand::VisualMode,
+                        )
+                    }
                     Key::Character('w') => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
@@ -190,6 +220,9 @@ impl PendingCommand {
                             operator: VimOperator::Delete,
                             motion: VimMotion::CharsUnderCursor { count },
                         })
+                    }
+                    Key::Character('y') => {
+                        self.handle_operator(PendingOperatorKind::Yank, count)
                     }
                     _ => {
                         *self = Self::new();
@@ -216,6 +249,18 @@ impl PendingCommand {
                     landing: *landing,
                     target,
                 })
+            }
+            PendingCommandState::AwaitGCommand => {
+                let result = match key {
+                    Key::Character('g') if self.pending_operator.is_none() => {
+                        VimParseResult::Unimplemented(
+                            UnsupportedCommand::FirstLine,
+                        )
+                    }
+                    _ => VimParseResult::Unsupported,
+                };
+                *self = Self::new();
+                result
             }
             PendingCommandState::AwaitInnerTextObject => match key {
                 Key::Character('\'') => {
@@ -261,11 +306,11 @@ impl PendingCommand {
 
     fn handle_operator(
         &mut self,
-        operator: VimOperator,
+        kind: PendingOperatorKind,
         count: u32,
     ) -> VimParseResult {
         if let Some(pending) = &self.pending_operator {
-            if pending.operator == operator {
+            if pending.kind == kind {
                 return self.complete_motion(VimMotion::CurrentLines { count });
             }
 
@@ -274,7 +319,7 @@ impl PendingCommand {
         }
 
         self.pending_operator = Some(PendingOperator {
-            operator,
+            kind,
             // Move the accumulated count into this pending operator, so we can
             // build an (optional) separate count for the target/motion
             // afterwards.
@@ -284,17 +329,24 @@ impl PendingCommand {
     }
 
     fn complete_motion(&mut self, motion: VimMotion) -> VimParseResult {
-        let command = match self.pending_operator.take() {
-            Some(pending) => VimCommand::Operate {
-                operator: pending.operator,
-                motion,
-            },
-            None => VimCommand::Move(motion),
-        };
-
+        let kind = self.pending_operator.take().map(|pending| pending.kind);
         *self = Self::new();
 
-        VimParseResult::Complete(command)
+        match kind {
+            None => VimParseResult::Complete(VimCommand::Move(motion)),
+            Some(PendingOperatorKind::Edit(operator)) => {
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator,
+                    motion,
+                })
+            }
+            Some(PendingOperatorKind::Yank) => match motion {
+                VimMotion::CurrentLines { .. } => {
+                    VimParseResult::Unimplemented(UnsupportedCommand::YankLine)
+                }
+                _ => VimParseResult::Unsupported,
+            },
+        }
     }
 
     fn try_extend_count(&mut self, key: Key) -> bool {
@@ -328,7 +380,7 @@ pub(crate) enum VimOperator {
 /// A motion that can move the caret or supply a range to an operator.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum VimMotion {
-    // dd, cc
+    // dd, cc, yy
     CurrentLines {
         count: u32,
     },
@@ -409,6 +461,9 @@ pub(crate) enum VimParseResult {
     /// Unfinished command input was canceled
     Canceled,
 
+    /// A recognized command that can be named in a user-facing warning.
+    Unimplemented(UnsupportedCommand),
+
     /// Input is unsupported. We can clear the unfinished command
     Unsupported,
 }
@@ -419,6 +474,60 @@ mod tests {
 
     mod handle_key {
         use super::*;
+
+        #[test]
+        fn yank_accepts_separate_operator_and_motion_counts() {
+            let mut pending = PendingCommand::new();
+            for key in "2y2".chars() {
+                assert!(matches!(
+                    pending.handle_key(Key::Character(key)),
+                    VimParseResult::Pending
+                ));
+            }
+            assert_eq!(pending.display_text(), "2y2");
+            assert_eq!(pending.effective_count(), 4);
+
+            let result = pending.handle_key(Key::Character('y'));
+
+            assert!(matches!(
+                result,
+                VimParseResult::Unimplemented(UnsupportedCommand::YankLine)
+            ));
+            assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn unsupported_operator_targets_are_consumed_as_one_command() {
+            for (prefix, last) in [
+                ("y", 'w'),
+                ("yi", 'w'),
+                ("yf", 'x'),
+                ("2y3t", 'x'),
+                ("yg", 'g'),
+                ("dg", 'g'),
+                ("cg", 'g'),
+            ] {
+                let mut pending = PendingCommand::new();
+                for key in prefix.chars() {
+                    assert!(
+                        matches!(
+                            pending.handle_key(Key::Character(key)),
+                            VimParseResult::Pending
+                        ),
+                        "{prefix}{last}"
+                    );
+                }
+                assert_eq!(pending.display_text(), prefix);
+
+                let result = pending.handle_key(Key::Character(last));
+
+                assert!(
+                    matches!(result, VimParseResult::Unsupported),
+                    "{prefix}{last}"
+                );
+                assert!(pending.display_text().is_empty());
+            }
+        }
 
         #[test]
         fn double_quote_completes_the_pending_inner_pair_operator() {

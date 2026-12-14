@@ -21,3 +21,4 @@ mod normal_entry;
 mod pending_command;
 
 mod motion;
+mod user_facing_notice;
