@@ -727,14 +727,82 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(press(.character("x")), .passThrough)
     }
 
+    func testDeleteWordWaitsForSelectionAfterStaleReadback() async throws {
+        let field = SnapshotProbeField()
+        let caret = NSRange(location: 0, length: 0)
+        let word = NSRange(location: 0, length: 4)
+        let original = FieldSnapshotOutcome.available(
+            text: "one two",
+            selection: caret
+        )
+        var selectionWrites = 0
+        var selectionReads = 0
+        var posts: [CGEventType] = []
+        let deleted = XCTestExpectation(description: "Read back the deletion")
+
+        field.onSetCaret = { _ in .finished(readback: original) }
+        field.onSetSelection = { start, length in
+            XCTAssertEqual(start, 0)
+            XCTAssertEqual(length, 4)
+            selectionWrites += 1
+            return .finished(readback: original)
+        }
+        field.onReadSnapshot = {
+            guard selectionWrites > 0 else { return original }
+            if !posts.isEmpty {
+                deleted.fulfill()
+                return .available(text: "two", selection: caret)
+            }
+
+            // The first retry still sees the old, collapsed caret.
+            selectionReads += 1
+            guard selectionReads > 1 else { return original }
+            return .available(text: "one two", selection: word)
+        }
+
+        let controller = FieldSessionController { event, _ in
+            XCTAssertGreaterThan(
+                selectionReads,
+                1,
+                "Backspace must wait for the requested selection"
+            )
+            XCTAssertEqual(
+                event.getIntegerValueField(.keyboardEventKeycode),
+                Int64(kVK_Delete)
+            )
+            posts.append(event.type)
+        }
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(press(.character("d")), .consume)
+        XCTAssertEqual(press(.character("w")), .consume)
+        let result = await XCTWaiter.fulfillment(of: [deleted], timeout: 1)
+
+        XCTAssertEqual(selectionWrites, 1)
+        XCTAssertEqual(posts, [.keyDown, .keyUp])
+        XCTAssertEqual(result, .completed, "Expected deletion readback")
+        XCTAssertEqual(press(.character("i")), .consume)
+    }
+
     func testDeleteWordWithCollapsedSelectionSkipsBackspaceAndRetiresSession() async throws {
         let field = SnapshotProbeField()
         let snapshot = FieldSnapshotOutcome.available(
             text: "one two", selection: NSRange(location: 0, length: 0)
         )
-        field.onReadSnapshot = { snapshot }
-        field.onSetCaret = { _ in .finished(readback: snapshot) }
         var selectionAttempts = 0
+        var selectionReads = 0
+        field.onReadSnapshot = {
+            if selectionAttempts > 0 { selectionReads += 1 }
+            return snapshot
+        }
+        field.onSetCaret = { _ in .finished(readback: snapshot) }
         field.onSetSelection = { start, length in
             selectionAttempts += 1
             XCTAssertEqual(start, 0)
@@ -755,13 +823,18 @@ final class FieldSessionControllerTests: XCTestCase {
 
         XCTAssertEqual(press(.character("d")), .consume)
         XCTAssertEqual(press(.character("w")), .consume)
-        let deadline = ContinuousClock.now + .seconds(2)
-        while selectionAttempts == 0 && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+
+        // Input stays deferred until selection polling times out.
+        let deadline = ContinuousClock.now + .seconds(1)
+        var decision: KeyHandlingDecision
+        repeat {
+            try await Task.sleep(for: .milliseconds(20))
+            decision = press(.character("w"))
+        } while decision == .deferInput && ContinuousClock.now < deadline
 
         XCTAssertEqual(selectionAttempts, 1)
-        XCTAssertEqual(press(.character("w")), .passThrough)
+        XCTAssertGreaterThan(selectionReads, 0)
+        XCTAssertEqual(decision, .passThrough)
     }
 
     func testEscapePassesThroughWithoutAFocusedField() throws {
