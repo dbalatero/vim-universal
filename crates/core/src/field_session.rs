@@ -113,12 +113,11 @@ impl FieldSession {
 
         match reply.outcome {
             InputDeliveryOutcome::Delivered => {
-                self.execution = FieldExecutionState::Idle;
-
+                self.execution.reset();
                 self.drain_queued_normal_keys()
             }
             InputDeliveryOutcome::Refused | InputDeliveryOutcome::Partial => {
-                self.execution = FieldExecutionState::Idle;
+                self.execution.reset();
 
                 FieldSessionUpdate {
                     requests: self
@@ -567,7 +566,7 @@ impl FieldSession {
                     } else {
                         // An ordinary refusal leaves the session ready for the
                         // next command.
-                        self.execution = FieldExecutionState::Idle;
+                        self.execution.reset();
                     }
 
                     failure = Some(FieldSessionFailure::CaretChangeRefused);
@@ -699,13 +698,8 @@ impl FieldSession {
         })
     }
 
-    // temporary until we move this to self.execution.reset()
-    fn reset_execution(&mut self) {
-        self.execution = FieldExecutionState::Idle;
-    }
-
     fn finish_operation(&mut self) -> FieldSessionUpdate {
-        self.reset_execution();
+        self.execution.reset();
         self.drain_queued_normal_keys()
     }
 
@@ -713,7 +707,7 @@ impl FieldSession {
         &mut self,
         failure: FieldSessionFailure,
     ) -> FieldSessionUpdate {
-        self.reset_execution();
+        self.execution.reset();
 
         FieldSessionUpdate {
             ui_state: self.ui_state(),
@@ -812,7 +806,7 @@ impl FieldSession {
 
     pub fn retire(&mut self) -> FieldSessionUpdate {
         self.lifecycle = FieldSessionLifecycle::Retired;
-        self.reset_execution();
+        self.execution.reset();
         self.mode = Mode::Insert;
         self.pending_command = PendingCommand::new();
 

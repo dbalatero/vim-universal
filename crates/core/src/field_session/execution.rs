@@ -52,6 +52,10 @@ pub(super) enum FieldExecutionState {
 }
 
 impl FieldExecutionState {
+    pub(super) fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+
     pub(super) fn pending_request(&self) -> Option<&PendingFieldRequest> {
         match self {
             Self::Idle => None,
