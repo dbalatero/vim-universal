@@ -892,7 +892,7 @@ const VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT: u32 = 4;
 const VU_SESSION_FAILURE_CARET_READBACK_MISMATCH: u32 = 5;
 const VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE: u32 = 6;
 const VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT: u32 = 7;
-const VU_SESSION_FAILURE_SESSION_BUSY: u32 = 8;
+// Code 8 is reserved for the former SessionBusy failure.
 const VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE: u32 = 9;
 const VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH: u32 = 10;
 
@@ -921,7 +921,6 @@ impl FieldSessionFailure {
             Self::UnsupportedModifiedInput => {
                 VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT
             }
-            Self::SessionBusy => VU_SESSION_FAILURE_SESSION_BUSY,
             Self::QueueOverflowFailure => {
                 VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE
             }
