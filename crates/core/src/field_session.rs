@@ -1769,9 +1769,16 @@ mod tests {
         #[test]
         fn only_complete_known_unimplemented_commands_show_a_warning() {
             for (prefix, last, command) in [
+                ("", 'p', UnsupportedCommand::Put),
+                ("3", 'p', UnsupportedCommand::Put),
                 ("", 'v', UnsupportedCommand::VisualMode),
                 ("", 'G', UnsupportedCommand::LastLine),
                 ("g", 'g', UnsupportedCommand::FirstLine),
+                ("y", 'w', UnsupportedCommand::Yank),
+                ("yi", 'w', UnsupportedCommand::Yank),
+                ("yi", '"', UnsupportedCommand::Yank),
+                ("yf", 'x', UnsupportedCommand::Yank),
+                ("2y3t", 'x', UnsupportedCommand::Yank),
                 ("y", 'y', UnsupportedCommand::YankLine),
                 ("3g", 'g', UnsupportedCommand::FirstLine),
                 ("2y", 'y', UnsupportedCommand::YankLine),
@@ -1787,7 +1794,8 @@ mod tests {
                     assert!(response.update.requests.is_empty());
                 }
 
-                let response = press_char(&mut session, 3, last);
+                let response =
+                    press_char(&mut session, prefix.len() as u64, last);
 
                 assert_eq!(response.decision, KeyHandlingDecision::Consume);
                 assert_unchanged_update(&response.update);
@@ -1859,7 +1867,7 @@ mod tests {
 
         #[test]
         fn unknown_commands_and_invalid_continuations_are_silent() {
-            for keys in ["?", "g?", "yv", "dG", "cv", "div"] {
+            for keys in ["?", "g?", "yv", "dG", "cv", "div", "dp", "yp"] {
                 let mut session = normal_session();
                 for (id, key) in keys.chars().enumerate() {
                     let response = press_char(&mut session, id as u64, key);
@@ -1875,6 +1883,8 @@ mod tests {
         fn only_the_last_queued_command_can_warn() {
             for (keys, pending, warning) in [
                 ("gg", "", Some(UnsupportedCommand::FirstLine)),
+                ("yw", "", Some(UnsupportedCommand::Yank)),
+                ("yyp", "", Some(UnsupportedCommand::Put)),
                 ("vf", "f", None),
                 ("vi", "", None),
                 ("v?", "", None),
