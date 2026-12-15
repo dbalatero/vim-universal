@@ -48,7 +48,9 @@ impl UserFacingWarning {
 pub enum UnsupportedCommand {
     FirstLine,
     LastLine,
+    Put,
     VisualMode,
+    Yank,
     YankLine,
 }
 
@@ -57,7 +59,9 @@ impl UnsupportedCommand {
         match self {
             Self::FirstLine => "gg",
             Self::LastLine => "G",
+            Self::Put => "p",
             Self::VisualMode => "v",
+            Self::Yank => "y",
             Self::YankLine => "yy",
         }
     }
@@ -72,7 +76,9 @@ mod tests {
         for (command, keys) in [
             (UnsupportedCommand::FirstLine, "gg"),
             (UnsupportedCommand::LastLine, "G"),
+            (UnsupportedCommand::Put, "p"),
             (UnsupportedCommand::VisualMode, "v"),
+            (UnsupportedCommand::Yank, "y"),
             (UnsupportedCommand::YankLine, "yy"),
         ] {
             let warning = UserFacingWarning::UnsupportedCommand { command };

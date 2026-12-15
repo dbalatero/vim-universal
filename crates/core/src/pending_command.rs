@@ -189,6 +189,10 @@ impl PendingCommand {
                             motion: LineMotion::Right,
                         })
                     }
+                    Key::Character('p') if self.pending_operator.is_none() => {
+                        *self = Self::new();
+                        VimParseResult::Unimplemented(UnsupportedCommand::Put)
+                    }
                     Key::Character('t') => self.await_find_target(
                         FindDirection::Forward,
                         FindLanding::BeforeTarget,
@@ -340,12 +344,14 @@ impl PendingCommand {
                     motion,
                 })
             }
-            Some(PendingOperatorKind::Yank) => match motion {
-                VimMotion::CurrentLines { .. } => {
-                    VimParseResult::Unimplemented(UnsupportedCommand::YankLine)
-                }
-                _ => VimParseResult::Unsupported,
-            },
+            Some(PendingOperatorKind::Yank) => {
+                VimParseResult::Unimplemented(match motion {
+                    VimMotion::CurrentLines { .. } => {
+                        UnsupportedCommand::YankLine
+                    }
+                    _ => UnsupportedCommand::Yank,
+                })
+            }
         }
     }
 
@@ -498,15 +504,7 @@ mod tests {
 
         #[test]
         fn unsupported_operator_targets_are_consumed_as_one_command() {
-            for (prefix, last) in [
-                ("y", 'w'),
-                ("yi", 'w'),
-                ("yf", 'x'),
-                ("2y3t", 'x'),
-                ("yg", 'g'),
-                ("dg", 'g'),
-                ("cg", 'g'),
-            ] {
+            for (prefix, last) in [("yg", 'g'), ("dg", 'g'), ("cg", 'g')] {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
                     assert!(
