@@ -95,6 +95,7 @@ final class FieldSessionTests: XCTestCase {
 
         XCTAssertEqual(created.uiState.mode, .insert)
         XCTAssertEqual(created.uiState.pendingInput, "")
+        XCTAssertNil(created.uiState.notice)
     }
 
     func testCloseCanBeCalledTwice() throws {
@@ -167,6 +168,41 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertTrue(completed.requests.isEmpty)
         XCTAssertEqual(completed.uiState.mode, .normal)
         XCTAssertEqual(session.uiState.mode, .normal)
+    }
+
+    func testGgWarnsOnlyWhenCompleteAndNextKeyClearsTheNotice() throws {
+        let session = try FieldSession()
+        let facts = supportedFieldFacts()
+        var field = BridgeTestField(text: "one two")
+
+        let entered = try field.finishMotion(
+            session.submitKey(.escape, facts: facts),
+            in: session
+        )
+        XCTAssertEqual(entered.uiState.mode, .normal)
+
+        let prefix = try session.submitKey(.character("g"), facts: facts)
+
+        XCTAssertEqual(prefix.update.uiState.pendingInput, "g")
+        XCTAssertNil(prefix.update.uiState.notice)
+        XCTAssertTrue(prefix.update.requests.isEmpty)
+
+        let completed = try session.submitKey(.character("g"), facts: facts)
+
+        XCTAssertEqual(completed.update.uiState.pendingInput, "")
+        XCTAssertEqual(
+            completed.update.uiState.notice,
+            .warning(.unsupportedCommand(command: "gg"))
+        )
+        XCTAssertEqual(session.uiState.notice, completed.update.uiState.notice)
+        XCTAssertNil(completed.update.failure)
+        XCTAssertTrue(completed.update.requests.isEmpty)
+
+        let next = try session.submitKey(.character("d"), facts: facts)
+
+        XCTAssertEqual(next.update.uiState.pendingInput, "d")
+        XCTAssertNil(next.update.uiState.notice)
+        XCTAssertNil(session.uiState.notice)
     }
 
     func testHistoryStepRejectsAnUnknownDirection() {
@@ -471,6 +507,86 @@ final class FieldSessionTests: XCTestCase {
             XCTAssertEqual(update.failure, .caretReadbackUnavailable)
             XCTAssertEqual(session.uiState.mode, .insert)
             XCTAssertTrue(update.requests.isEmpty)
+        }
+    }
+
+    func testDecodesErrorNoticesAndPreservesQueueLimit() throws {
+        var raw = VUUserFacingNotice()
+        raw.severity = VU_USER_NOTICE_TYPE_ERROR
+        raw.code = VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
+
+        XCTAssertEqual(
+            try decodeUserFacingNotice(raw),
+            .error(.caretReadbackMismatch)
+        )
+
+        raw.code = VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW
+        raw.queue_limit = 17
+
+        XCTAssertEqual(
+            try decodeUserFacingNotice(raw),
+            .error(.inputQueueOverflow(limit: 17))
+        )
+    }
+
+    func testDecodesOnlyTheDeclaredCommandBytes() throws {
+        let bytes = Array("yyx".utf8)
+        let notice = try bytes.withUnsafeBufferPointer { buffer in
+            var raw = VUUserFacingNotice()
+            raw.severity = VU_USER_NOTICE_TYPE_WARNING
+            raw.code = VU_USER_NOTICE_WARNING_UNSUPPORTED_COMMAND
+            raw.command_keys = buffer.baseAddress
+            raw.command_keys_len = 2
+
+            return try decodeUserFacingNotice(raw)
+        }
+
+        XCTAssertEqual(notice, .warning(.unsupportedCommand(command: "yy")))
+    }
+
+    private func assertInvalidNotice(
+        _ raw: VUUserFacingNotice,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertThrowsError(
+            try decodeUserFacingNotice(raw), file: file, line: line
+        ) { error in
+            guard case SessionError.invalidUserFacingNotice = error else {
+                return XCTFail(
+                    "Unexpected error: \(error)", file: file, line: line
+                )
+            }
+        }
+    }
+
+    func testRejectsUnknownNoticeSeverityAndCode() {
+        var raw = VUUserFacingNotice()
+        raw.severity = UInt32.max
+        raw.code = VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
+        assertInvalidNotice(raw)
+
+        raw.severity = VU_USER_NOTICE_TYPE_ERROR
+        raw.code = UInt32.max
+        assertInvalidNotice(raw)
+    }
+
+    func testRejectsMissingEmptyAndInvalidUTF8CommandKeys() {
+        var raw = VUUserFacingNotice()
+        raw.severity = VU_USER_NOTICE_TYPE_WARNING
+        raw.code = VU_USER_NOTICE_WARNING_UNSUPPORTED_COMMAND
+        raw.command_keys_len = 1
+        assertInvalidNotice(raw)
+
+        let bytes: [UInt8] = [0xFF]
+        bytes.withUnsafeBufferPointer { buffer in
+            var raw = raw
+            raw.command_keys = buffer.baseAddress
+            raw.command_keys_len = 0
+            assertInvalidNotice(raw)
+
+            raw.command_keys_len = buffer.count
+            assertInvalidNotice(raw)
         }
     }
 
