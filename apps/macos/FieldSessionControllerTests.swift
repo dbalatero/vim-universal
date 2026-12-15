@@ -387,6 +387,49 @@ final class FieldSessionControllerTests: XCTestCase {
         try await waitForCaret(at: 3, in: editor)
     }
 
+    func testUnsupportedVShowsNoticeBelowNormalUntilNextKey() async throws {
+        let field = try await testAXField(
+            "one two",
+            multiline: true,
+            selection: NSRange(location: 1, length: 0)
+        )
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(field.element))
+        defer { try? controller.focusChanged(to: nil) }
+        let visible = NSApp.windows.filter { $0.isVisible }
+
+        func press(_ key: FieldKey) async {
+            let decision = controller.handleKey(
+                key,
+                targetPID: getpid(),
+                event: event
+            )
+            XCTAssertEqual(decision, .consume)
+            await waitForQueuedKeyWork()
+        }
+
+        await press(.escape)
+        let panel = try XCTUnwrap(
+            NSApp.windows.first {
+                $0 is NSPanel && $0.isVisible && !visible.contains($0)
+            }
+        )
+        let normalFrame = panel.frame
+
+        await press(.character("v"))
+
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertGreaterThan(panel.frame.height, normalFrame.height)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertTrue(panel.childWindows?.isEmpty ?? true)
+
+        await press(.character("d"))
+
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.frame, normalFrame)
+    }
+
     func testSwitchingFieldsStartsTheNewFieldInInsertMode() async throws {
         let first = try await testAXField(
             "first",
