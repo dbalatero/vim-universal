@@ -485,7 +485,8 @@ final class FieldSessionTests: XCTestCase {
                     status: VU_STATUS_OK,
                     mode: VU_MODE_NORMAL,
                     pending_text: buffer.baseAddress,
-                    pending_text_len: buffer.count
+                    pending_text_len: buffer.count,
+                    notice: VUUserFacingNotice()
                 )
             )
         }
@@ -543,7 +544,8 @@ final class FieldSessionTests: XCTestCase {
                         status: VU_STATUS_OK,
                         mode: VU_MODE_NORMAL,
                         pending_text: buffer.baseAddress,
-                        pending_text_len: buffer.count
+                        pending_text_len: buffer.count,
+                        notice: VUUserFacingNotice()
                     )
                 )
             ) { error in

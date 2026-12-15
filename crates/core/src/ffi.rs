@@ -11,6 +11,9 @@ use crate::{
         OperationId, PlatformRequest,
     },
     field_snapshot::FieldSnapshot,
+    user_facing_notice::{
+        UserFacingError, UserFacingNotice, UserFacingWarning,
+    },
 };
 
 const MAX_UTF16_UNITS: usize = isize::MAX as usize / size_of::<u16>();
@@ -342,10 +345,66 @@ pub extern "C" fn vu_session_release(handle: VUSessionHandle) -> u32 {
 const VU_MODE_INSERT: u32 = 0;
 const VU_MODE_NORMAL: u32 = 1;
 
+const VU_USER_NOTICE_TYPE_NONE: u32 = 0;
+const VU_USER_NOTICE_TYPE_WARNING: u32 = 1;
+const VU_USER_NOTICE_TYPE_ERROR: u32 = 2;
+
+/// Severity and code select a localized message. Command keys borrow static
+/// UTF-8 bytes, so the notice never needs a separate allocation or destructor.
+#[repr(C)]
+pub struct VUUserFacingNotice {
+    severity: u32,
+    code: u32,
+    queue_limit: u32,
+    command_keys: *const u8,
+    command_keys_len: usize,
+}
+
+impl VUUserFacingNotice {
+    const NONE: Self = Self {
+        severity: VU_USER_NOTICE_TYPE_NONE,
+        code: 0,
+        queue_limit: 0,
+        command_keys: std::ptr::null(),
+        command_keys_len: 0,
+    };
+
+    fn from_notice(notice: Option<UserFacingNotice>) -> Self {
+        let Some(notice) = notice else {
+            return Self::NONE;
+        };
+
+        let code = notice.code();
+        match notice {
+            UserFacingNotice::Warning(
+                UserFacingWarning::UnsupportedCommand { command },
+            ) => {
+                let keys: &'static str = command.keys();
+                Self {
+                    severity: VU_USER_NOTICE_TYPE_WARNING,
+                    code,
+                    command_keys: keys.as_ptr(),
+                    command_keys_len: keys.len(),
+                    ..Self::NONE
+                }
+            }
+            UserFacingNotice::Error(error) => Self {
+                severity: VU_USER_NOTICE_TYPE_ERROR,
+                code,
+                queue_limit: match error {
+                    UserFacingError::CaretReadbackMismatch => 0,
+                    UserFacingError::InputQueueOverflow { limit } => limit,
+                },
+                ..Self::NONE
+            },
+        }
+    }
+}
+
 /// Owned UI snapshot independent of the session's lifetime and later changes.
 /// On success, mode is a `VU_MODE_*` tag and text is UTF-8 without a NUL
 /// terminator; length counts bytes. Empty text uses null and length zero.
-/// On failure, mode is ignored and text is null with length zero.
+/// On failure, mode is ignored, text is null with length zero and notice is empty.
 /// The caller must use `vu_owned_ui_state_free` for cleanup. Copying this value
 /// does not duplicate ownership of its buffer.
 #[repr(C)]
@@ -354,6 +413,7 @@ pub struct VUOwnedUiState {
     mode: u32,
     pending_text: *const u8,
     pending_text_len: usize,
+    notice: VUUserFacingNotice,
 }
 
 impl VUOwnedUiState {
@@ -363,6 +423,7 @@ impl VUOwnedUiState {
             mode: 0,
             pending_text: std::ptr::null(),
             pending_text_len: 0,
+            notice: VUUserFacingNotice::NONE,
         }
     }
 
@@ -392,6 +453,7 @@ impl VUOwnedUiState {
             mode,
             pending_text,
             pending_text_len,
+            notice: VUUserFacingNotice::from_notice(ui.notice),
         }
     }
 }
