@@ -1595,6 +1595,7 @@ mod tests {
                 ui_state: UiState {
                     mode: Mode::Normal,
                     pending_input: String::new(),
+                    notice: None,
                 },
                 requests: vec![PlatformRequest::DiscardInputs {
                     session_id: FieldSessionId(17),
@@ -1640,6 +1641,7 @@ mod tests {
             let raw = VUOwnedUiState::from_ui_state(UiState {
                 mode: Mode::Normal,
                 pending_input: pending.to_owned(),
+                notice: None,
             });
             assert_eq!(raw.status, VU_STATUS_OK);
             assert_eq!(raw.mode, VU_MODE_NORMAL);

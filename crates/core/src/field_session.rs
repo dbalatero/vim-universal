@@ -29,6 +29,9 @@ use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
     PendingCommand, VimCommand, VimMotion, VimOperator, VimParseResult,
 };
+use crate::user_facing_notice::{
+    UserFacingError, UserFacingNotice, UserFacingWarning,
+};
 
 struct QueuedInput {
     id: InputId,
@@ -41,6 +44,7 @@ pub struct FieldSession {
     id: FieldSessionId,
     mode: Mode,
     pending_command: PendingCommand,
+    notice: Option<UserFacingNotice>,
     execution: FieldExecutionState,
     next_operation_id: u64,
     lifecycle: FieldSessionLifecycle,
@@ -64,6 +68,7 @@ impl FieldSession {
             id,
             mode: Mode::Insert,
             pending_command: PendingCommand::new(),
+            notice: None,
             execution: FieldExecutionState::Idle,
             next_operation_id: 0,
             lifecycle: FieldSessionLifecycle::Active,
@@ -76,6 +81,7 @@ impl FieldSession {
         UiState {
             mode: self.mode,
             pending_input: self.pending_command.display_text(),
+            notice: self.notice.clone(),
         }
     }
 
@@ -137,6 +143,8 @@ impl FieldSession {
         input: KeyInput,
         facts: FieldInputFacts,
     ) -> KeyResponse {
+        self.notice = None;
+
         if self.is_retired() {
             // If this session is retired, we should passthru keys to the OS
             return KeyResponse {
@@ -146,14 +154,7 @@ impl FieldSession {
         }
 
         if self.execution.is_input_suspended() {
-            return KeyResponse {
-                decision: KeyHandlingDecision::Consume,
-                update: FieldSessionUpdate {
-                    ui_state: self.ui_state(),
-                    requests: Vec::new(),
-                    failure: Some(FieldSessionFailure::QueueOverflowFailure),
-                },
-            };
+            return self.queue_overflow_response(None);
         }
 
         let busy = !matches!(&self.execution, FieldExecutionState::Idle);
@@ -178,16 +179,7 @@ impl FieldSession {
                     self.discard_queued_inputs()
                 };
 
-                return KeyResponse {
-                    decision: KeyHandlingDecision::Consume,
-                    update: FieldSessionUpdate {
-                        ui_state: self.ui_state(),
-                        requests: discard.into_iter().collect(),
-                        failure: Some(
-                            FieldSessionFailure::QueueOverflowFailure,
-                        ),
-                    },
-                };
+                return self.queue_overflow_response(discard);
             }
 
             self.queued_inputs.push_back(QueuedInput {
@@ -225,6 +217,34 @@ impl FieldSession {
                 }
             }
             Mode::Normal => self.handle_normal_input(input),
+        }
+    }
+
+    fn warn(&mut self, warning: UserFacingWarning) {
+        // Newer keys supersede this warning. An overflow notice may also
+        // have been raised after the queued command was typed.
+        if self.queued_inputs.is_empty() && self.notice.is_none() {
+            self.notice = Some(UserFacingNotice::Warning(warning));
+        }
+    }
+
+    fn queue_overflow_response(
+        &mut self,
+        discard: Option<PlatformRequest>,
+    ) -> KeyResponse {
+        self.notice = Some(UserFacingNotice::Error(
+            UserFacingError::InputQueueOverflow {
+                limit: MAX_QUEUED_INPUTS as u32,
+            },
+        ));
+
+        KeyResponse {
+            decision: KeyHandlingDecision::Consume,
+            update: FieldSessionUpdate {
+                ui_state: self.ui_state(),
+                requests: discard.into_iter().collect(),
+                failure: Some(FieldSessionFailure::QueueOverflowFailure),
+            },
         }
     }
 
@@ -549,9 +569,17 @@ impl FieldSession {
                         }
                         Err(reason) => {
                             // TODO(VIM-40): Reconcile readback failures when safe
+                            let notice = match reason {
+                                FieldSessionFailure::CaretReadbackMismatch => {
+                                    Some(UserFacingNotice::Error(
+                                        UserFacingError::CaretReadbackMismatch,
+                                    ))
+                                }
+                                _ => None,
+                            };
                             return FieldSessionUpdate {
                                 failure: Some(reason),
-                                ..self.retire()
+                                ..self.retire_with_notice(notice)
                             };
                         }
                     }
@@ -805,6 +833,14 @@ impl FieldSession {
     }
 
     pub fn retire(&mut self) -> FieldSessionUpdate {
+        self.retire_with_notice(None)
+    }
+
+    fn retire_with_notice(
+        &mut self,
+        notice: Option<UserFacingNotice>,
+    ) -> FieldSessionUpdate {
+        self.notice = notice;
         self.lifecycle = FieldSessionLifecycle::Retired;
         self.execution.reset();
         self.mode = Mode::Insert;
@@ -872,6 +908,10 @@ impl FieldSession {
             }
             VimParseResult::Complete(VimCommand::HistoryStep(direction)) => {
                 vec![self.request_history_step(direction)]
+            }
+            VimParseResult::Unimplemented(command) => {
+                self.warn(UserFacingWarning::UnsupportedCommand { command });
+                Vec::new()
             }
             VimParseResult::Pending
             | VimParseResult::Canceled
@@ -1678,6 +1718,7 @@ mod tests {
         };
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
+        use crate::user_facing_notice::UnsupportedCommand;
 
         #[test]
         fn typing_replaces_the_marked_selection_in_utf16() {
@@ -1723,6 +1764,150 @@ mod tests {
             assert_eq!(update.failure, None);
             assert_eq!(update.ui_state.mode, Mode::Normal);
             assert_eq!(update.ui_state.pending_input, "");
+        }
+
+        #[test]
+        fn only_complete_known_unimplemented_commands_show_a_warning() {
+            for (prefix, last, command) in [
+                ("", 'v', UnsupportedCommand::VisualMode),
+                ("", 'G', UnsupportedCommand::LastLine),
+                ("g", 'g', UnsupportedCommand::FirstLine),
+                ("y", 'y', UnsupportedCommand::YankLine),
+                ("3g", 'g', UnsupportedCommand::FirstLine),
+                ("2y", 'y', UnsupportedCommand::YankLine),
+            ] {
+                let mut session = normal_session();
+                let mut pending = String::new();
+                for (id, key) in prefix.chars().enumerate() {
+                    pending.push(key);
+                    let response = press_char(&mut session, id as u64, key);
+
+                    assert_eq!(response.update.ui_state.pending_input, pending);
+                    assert_eq!(response.update.ui_state.notice, None);
+                    assert!(response.update.requests.is_empty());
+                }
+
+                let response = press_char(&mut session, 3, last);
+
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert_unchanged_update(&response.update);
+                assert_eq!(
+                    response.update.ui_state.notice,
+                    Some(UserFacingNotice::Warning(
+                        UserFacingWarning::UnsupportedCommand { command }
+                    ))
+                );
+                assert_eq!(session.ui_state(), response.update.ui_state);
+            }
+        }
+
+        #[test]
+        fn warning_survives_stale_replies_until_the_next_user_key() {
+            let mut session = normal_session();
+            let warning = press_char(&mut session, 1, 'v').update.ui_state;
+            assert!(warning.notice.is_some());
+
+            let stale = session.handle_snapshot_reply(FieldSnapshotReply {
+                session_id: session.id,
+                operation_id: OperationId(99),
+                result: Err(FieldSnapshotFailure::AcquisitionFailed),
+            });
+
+            assert_eq!(stale.ui_state, warning);
+            assert_eq!(session.ui_state(), warning);
+
+            let prefix = press_char(&mut session, 2, 'f');
+
+            assert_eq!(prefix.update.ui_state.notice, None);
+            assert_eq!(prefix.update.ui_state.pending_input, "f");
+
+            let target = press_char(&mut session, 3, 'v');
+
+            assert_eq!(target.update.ui_state.notice, None);
+            assert!(matches!(
+                target.update.requests.as_slice(),
+                [PlatformRequest::ReadFieldSnapshot { .. }]
+            ));
+        }
+
+        #[test]
+        fn escape_cancels_a_warning_prefix_and_retirement_clears_feedback() {
+            let mut session = normal_session();
+            assert_eq!(session.ui_state().notice, None);
+            press_char(&mut session, 1, 'g');
+
+            let cancel = session.handle_input_key(
+                InputId(2),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            );
+
+            assert_unchanged_update(&cancel.update);
+            assert_eq!(cancel.update.ui_state.notice, None);
+
+            let warning = press_char(&mut session, 3, 'v');
+            assert!(warning.update.ui_state.notice.is_some());
+
+            let retired = session.retire();
+
+            assert_eq!(retired.ui_state.notice, None);
+            assert_eq!(session.ui_state().notice, None);
+        }
+
+        #[test]
+        fn unknown_commands_and_invalid_continuations_are_silent() {
+            for keys in ["?", "g?", "yv", "dG", "cv", "div"] {
+                let mut session = normal_session();
+                for (id, key) in keys.chars().enumerate() {
+                    let response = press_char(&mut session, id as u64, key);
+
+                    assert_eq!(response.update.ui_state.notice, None, "{keys}");
+                    assert!(response.update.requests.is_empty());
+                }
+                assert!(session.ui_state().pending_input.is_empty());
+            }
+        }
+
+        #[test]
+        fn only_the_last_queued_command_can_warn() {
+            for (keys, pending, warning) in [
+                ("gg", "", Some(UnsupportedCommand::FirstLine)),
+                ("vf", "f", None),
+                ("vi", "", None),
+                ("v?", "", None),
+                ("vgg", "", Some(UnsupportedCommand::FirstLine)),
+                ("ggv", "", Some(UnsupportedCommand::VisualMode)),
+            ] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("|one two");
+                let motion = field.type_char(&mut session, 1, 'w');
+                let [snapshot] = motion.update.requests.try_into().unwrap();
+                for (id, key) in keys.chars().enumerate() {
+                    let queued =
+                        field.type_char(&mut session, id as u64 + 2, key);
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                    assert_eq!(queued.update.ui_state.notice, None);
+                }
+
+                let completed =
+                    finish_word_motion(&mut session, &mut field, snapshot);
+
+                let expected = warning.map(|command| {
+                    UserFacingNotice::Warning(
+                        UserFacingWarning::UnsupportedCommand { command },
+                    )
+                });
+                assert_eq!(completed.ui_state.notice, expected, "{keys}");
+                assert_eq!(completed.ui_state.pending_input, pending);
+                assert_eq!(session.ui_state(), completed.ui_state);
+                for request in completed.requests {
+                    assert!(field.execute(&mut session, request).is_none());
+                }
+                assert!(field.retained.is_empty());
+            }
         }
 
         #[test]
@@ -2193,6 +2378,11 @@ mod tests {
 
             let acknowledged = field.fulfill(&mut session, delivery);
 
+            assert!(overflow.update.ui_state.notice.is_some());
+            assert_eq!(
+                acknowledged.ui_state.notice,
+                overflow.update.ui_state.notice
+            );
             assert_eq!(field.marked_text(), "one x|two");
             let [PlatformRequest::DeliverInputs { input_ids, .. }] =
                 acknowledged.requests.as_slice()
@@ -2209,8 +2399,51 @@ mod tests {
             let fresh = field.type_char(&mut session, overflow_id + 1, 'z');
 
             assert_eq!(fresh.decision, KeyHandlingDecision::Defer);
+            assert_eq!(fresh.update.ui_state.notice, None);
             assert_eq!(fresh.update.failure, None);
             assert!(fresh.update.requests.is_empty());
+        }
+
+        #[test]
+        fn older_queued_keys_cannot_clear_or_replace_an_overflow_notice() {
+            for key in ['w', 'v'] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("|one two");
+                let delivery =
+                    pending_delivery(&mut field, &mut session, 'w', 'x');
+
+                // Escape will take us back to Normal when delivery finishes.
+                let escape = session.handle_input_key(
+                    InputId(4),
+                    KeyInput {
+                        key: Key::Escape,
+                        modifiers: Modifiers::default(),
+                    },
+                    supported_field_facts(),
+                );
+                assert_eq!(escape.decision, KeyHandlingDecision::Defer);
+
+                let overflow_id = 4 + MAX_QUEUED_INPUTS as u64;
+                for id in 5..overflow_id {
+                    let queued = field.type_char(&mut session, id, key);
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                }
+                let overflow = field.type_char(&mut session, overflow_id, 'z');
+                let notice = overflow.update.ui_state.notice;
+                assert!(matches!(notice, Some(UserFacingNotice::Error(_))));
+
+                let delivered = field.fulfill(&mut session, delivery);
+                let [_, snapshot] = delivered.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [caret] = planned.requests.try_into().unwrap();
+                let entered = field.fulfill(&mut session, caret);
+
+                assert_eq!(entered.ui_state.mode, Mode::Normal);
+                assert_eq!(entered.ui_state.notice, notice, "queued {key}");
+
+                let fresh = press_char(&mut session, overflow_id + 1, 'f');
+                assert_eq!(fresh.update.ui_state.notice, None);
+            }
         }
 
         #[test]
@@ -2313,6 +2546,12 @@ mod tests {
                 blocked.update.failure,
                 Some(FieldSessionFailure::QueueOverflowFailure)
             );
+            assert_eq!(
+                blocked.update.ui_state.notice,
+                Some(UserFacingNotice::Error(
+                    UserFacingError::InputQueueOverflow { limit: 64 }
+                ))
+            );
             assert!(blocked.update.requests.is_empty());
             assert!(session.queued_inputs.is_empty());
         }
@@ -2325,6 +2564,7 @@ mod tests {
 
             assert_eq!(fresh.decision, KeyHandlingDecision::Consume);
             assert_eq!(fresh.update.failure, None);
+            assert_eq!(fresh.update.ui_state.notice, None);
             assert!(matches!(
                 fresh.update.requests.as_slice(),
                 [PlatformRequest::ReadFieldSnapshot { .. }]
@@ -2350,11 +2590,14 @@ mod tests {
                 overflow.update.failure,
                 Some(FieldSessionFailure::QueueOverflowFailure)
             );
+            let notice = overflow.update.ui_state.notice;
+            assert!(notice.is_some());
             assert_input_suspended(&mut session, overflow_id + 1);
 
             let planned = field.fulfill(&mut session, snapshot);
 
             assert_eq!(planned.failure, None);
+            assert_eq!(planned.ui_state.notice, notice);
             let [caret] = planned
                 .requests
                 .try_into()
@@ -2366,6 +2609,7 @@ mod tests {
 
             assert_eq!(field.marked_text(), "one |two three");
             assert_unchanged_update(&completed);
+            assert_eq!(completed.ui_state.notice, notice);
             assert_fresh_word_motion_starts(&mut session, overflow_id + 3);
         }
 
@@ -5015,6 +5259,7 @@ mod tests {
     }
 
     mod handle_caret_change_reply {
+        use super::super::test_support::press_char;
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
 
@@ -5059,6 +5304,7 @@ mod tests {
                 update.failure,
                 Some(FieldSessionFailure::CaretReadbackUnavailable)
             );
+            assert_eq!(update.ui_state.notice, None);
             assert_only_discard(&update, InputId(3));
             assert_eq!(update.ui_state.mode, Mode::Insert);
             assert_eq!(update.ui_state.pending_input, "");
@@ -5125,6 +5371,13 @@ mod tests {
                     Some(FieldSessionFailure::CaretReadbackMismatch),
                     "case: {name}",
                 );
+                assert_eq!(
+                    update.ui_state.notice,
+                    Some(UserFacingNotice::Error(
+                        UserFacingError::CaretReadbackMismatch
+                    ))
+                );
+                assert_eq!(session.ui_state(), update.ui_state);
 
                 assert_only_discard(&update, InputId(3));
                 assert_eq!(
@@ -5134,6 +5387,10 @@ mod tests {
   {name}"
                 );
                 assert!(session.is_retired(), "case: {name}");
+
+                let next = press_char(&mut session, 4, 'a');
+                assert_eq!(next.decision, KeyHandlingDecision::PassThrough);
+                assert_eq!(next.update.ui_state.notice, None);
             }
         }
 
@@ -5881,6 +6138,7 @@ mod tests {
                     response.update.failure,
                     Some(FieldSessionFailure::UnsupportedModifiedInput)
                 );
+                assert_eq!(response.update.ui_state.notice, None);
                 assert!(response.update.requests.is_empty());
                 assert_eq!(response.update.ui_state.mode, Mode::Normal);
                 assert_eq!(response.update.ui_state.pending_input, "");

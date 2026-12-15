@@ -22,6 +22,7 @@ rust_library(
         "src/motion.rs",
         "src/normal_entry.rs",
         "src/pending_command.rs",
+        "src/user_facing_notice.rs",
     ],
     crate_name = "vim_universal_core",
     crate_root = "src/lib.rs",
