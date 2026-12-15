@@ -1,7 +1,7 @@
 //! Platform-neutral inputs, outputs, and identities for field sessions.
 
 use crate::{
-    field_snapshot::FieldSnapshot, key::Key, motion::Utf16Offset,
+    field_snapshot::FieldSnapshot, motion::Utf16Offset,
     user_facing_notice::UserFacingNotice,
 };
 
@@ -116,35 +116,6 @@ pub(crate) enum PlatformRequest {
         operation_id: OperationId,
         direction: HistoryDirection,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Modifiers {
-    pub shift: bool,
-    pub control: bool,
-    pub alt: bool,
-    pub meta: bool,
-}
-
-impl Modifiers {
-    pub fn has_non_shift_modifiers(&self) -> bool {
-        self.control || self.alt || self.meta
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyInput {
-    pub key: Key,
-    pub modifiers: Modifiers,
-}
-
-impl KeyInput {
-    pub fn for_char(character: char) -> Self {
-        Self {
-            key: Key::Character(character),
-            modifiers: Modifiers::default(),
-        }
-    }
 }
 
 pub enum FieldSnapshotFailure {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::field_session_protocol::CompositionState;
 use crate::field_snapshot::FieldSnapshot;
+use crate::key::Modifiers;
 use std::ops::Range;
 
 struct BeforeEdit {
@@ -257,6 +258,13 @@ pub(super) fn supported_field_facts() -> FieldInputFacts {
     }
 }
 
+pub(super) fn char_input(character: char) -> KeyInput {
+    KeyInput {
+        key: Key::Character(character),
+        modifiers: Modifiers::default(),
+    }
+}
+
 pub(super) fn press_char(
     session: &mut FieldSession,
     id: u64,
@@ -264,7 +272,7 @@ pub(super) fn press_char(
 ) -> KeyResponse {
     session.handle_input_key(
         InputId(id),
-        KeyInput::for_char(key),
+        char_input(key),
         supported_field_facts(),
     )
 }
