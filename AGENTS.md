@@ -1,5 +1,9 @@
 The goal of this project is to seamlessly embed a Vim mode in every input box of macOS.
 
+# Git
+
+- Never branch or commit for me
+
 # Deep research
 
 We've done a lot of deep research based on my prior work in this area. See @docs/RESEARCH.md for an overview when looking into research tasks.
