@@ -17,7 +17,7 @@ use crate::field_session_protocol::{
     UiState,
 };
 use crate::field_snapshot::FieldSnapshot;
-use crate::key::{Key, KeyInput};
+use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
     caret_grapheme_column, chars_under_cursor_range, current_lines_range,
@@ -258,7 +258,7 @@ impl FieldSession {
     }
 
     fn handle_normal_input(&mut self, input: KeyInput) -> KeyResponse {
-        if input.modifiers.has_non_shift_modifiers() {
+        let Ok(key) = VimKey::try_from(input) else {
             // TODO(VIM-41): Apply interrupt and host-shortcut policies
             self.pending_command = PendingCommand::new();
 
@@ -272,9 +272,9 @@ impl FieldSession {
                     ),
                 },
             };
-        }
+        };
 
-        self.handle_idle_normal_key(input.key)
+        self.handle_idle_normal_key(key)
     }
 
     pub fn handle_snapshot_reply(
@@ -879,7 +879,7 @@ impl FieldSession {
             )
     }
 
-    fn handle_idle_normal_key(&mut self, key: Key) -> KeyResponse {
+    fn handle_idle_normal_key(&mut self, key: VimKey) -> KeyResponse {
         let parsed = self.pending_command.handle_key(key);
 
         if let VimParseResult::Complete(command) = &parsed
@@ -896,6 +896,13 @@ impl FieldSession {
         ) {
             self.mode = Mode::Insert;
         }
+
+        let failure = match (&parsed, key) {
+            (VimParseResult::Unsupported, VimKey(_, VimModifiers::Ctrl)) => {
+                Some(FieldSessionFailure::UnsupportedModifiedInput)
+            }
+            _ => None,
+        };
 
         let platform_requests = match parsed {
             VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
@@ -923,7 +930,7 @@ impl FieldSession {
             update: FieldSessionUpdate {
                 ui_state: self.ui_state(),
                 requests: platform_requests,
-                failure: None,
+                failure,
             },
         }
     }
