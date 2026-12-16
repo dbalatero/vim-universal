@@ -91,6 +91,7 @@ typedef struct {
 #define VU_REQUEST_HISTORY_STEP 5U
 
 #define VU_HISTORY_DIRECTION_UNDO 1U
+#define VU_HISTORY_DIRECTION_REDO 2U
 
 typedef struct {
   uint32_t request_type; // VU_REQUEST_*

@@ -75,6 +75,7 @@ pub struct UiState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryDirection {
     Undo,
+    Redo,
 }
 
 /// Defines work that the platform adapter needs to do on behalf of a field session

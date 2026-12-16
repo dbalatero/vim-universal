@@ -4614,6 +4614,74 @@ mod tests {
             }
 
             #[test]
+            fn redo_replays_undone_edits_in_order_and_stops_at_the_end() {
+                use HistoryDirection::{Redo, Undo};
+
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|b");
+                field.insert_char('😀');
+                field.insert_char('x');
+
+                for (direction, expected) in [
+                    (Undo, "a😀|b"),
+                    (Undo, "a|b"),
+                    (Redo, "a😀|b"),
+                    (Redo, "a😀x|b"),
+                    (Redo, "a😀x|b"),
+                    (Undo, "a😀|b"),
+                ] {
+                    let request = session.request_history_step(direction);
+                    let update = field.fulfill(&mut session, request);
+
+                    assert_unchanged_update(&update);
+                    assert_eq!(field.marked_text(), expected);
+                }
+            }
+
+            #[test]
+            fn new_edit_after_undo_discards_redo_history() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|b");
+                field.insert_char('x');
+                let undo = session.request_history_step(HistoryDirection::Undo);
+                field.fulfill(&mut session, undo);
+                assert_eq!(field.marked_text(), "a|b");
+
+                field.insert_char('y');
+                let redo = session.request_history_step(HistoryDirection::Redo);
+                let update = field.fulfill(&mut session, redo);
+
+                assert_unchanged_update(&update);
+                assert_eq!(field.marked_text(), "ay|b");
+            }
+
+            #[test]
+            fn redo_survives_caret_collapse_after_undoing_a_deletion() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|😀b");
+                let delete = field.type_char(&mut session, 1, 'x');
+                let [snapshot] = delete.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [deletion] = planned.requests.try_into().unwrap();
+                field.fulfill(&mut session, deletion);
+                assert_eq!(field.marked_text(), "a|b");
+
+                let undo = session.request_history_step(HistoryDirection::Undo);
+                let restored = field.fulfill(&mut session, undo);
+                assert_eq!(field.marked_text(), "a|😀|b");
+
+                let [caret] = restored.requests.try_into().unwrap();
+                field.fulfill(&mut session, caret);
+                assert_eq!(field.marked_text(), "a|😀b");
+
+                let redo = session.request_history_step(HistoryDirection::Redo);
+                let update = field.fulfill(&mut session, redo);
+
+                assert_unchanged_update(&update);
+                assert_eq!(field.marked_text(), "a|b");
+            }
+
+            #[test]
             fn restored_selection_collapses_before_queued_motion() {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text("😀|one two");
