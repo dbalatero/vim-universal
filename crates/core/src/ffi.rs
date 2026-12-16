@@ -553,11 +553,8 @@ enum KeyInputDecodeError {
 }
 
 impl VUKeyInput {
-    fn decode(
-        &self,
-    ) -> Result<crate::field_session_protocol::KeyInput, KeyInputDecodeError>
-    {
-        use crate::field_session_protocol::{KeyInput, Modifiers};
+    fn decode(&self) -> Result<crate::key::KeyInput, KeyInputDecodeError> {
+        use crate::key::{KeyInput, Modifiers};
 
         let known_modifiers = VU_MODIFIER_SHIFT
             | VU_MODIFIER_CONTROL
@@ -1726,6 +1723,7 @@ mod tests {
 
     mod vu_key_input {
         use super::*;
+        use crate::key::{Key, Modifiers};
 
         #[test]
         fn decodes_escape_without_character_payload() {
@@ -1736,11 +1734,8 @@ mod tests {
             };
 
             let decoded = raw.decode().ok().expect("valid Escape");
-            assert_eq!(decoded.key, crate::key::Key::Escape);
-            assert_eq!(
-                decoded.modifiers,
-                crate::field_session_protocol::Modifiers::default()
-            );
+            assert_eq!(decoded.key, Key::Escape);
+            assert_eq!(decoded.modifiers, Modifiers::default());
         }
 
         #[test]
@@ -1803,9 +1798,6 @@ mod tests {
 
         #[test]
         fn decodes_character_with_held_modifiers() {
-            use crate::field_session_protocol::Modifiers;
-            use crate::key::Key;
-
             let raw = VUKeyInput {
                 key_type: VU_KEY_CHARACTER,
                 character_code_point: 'f' as u32,

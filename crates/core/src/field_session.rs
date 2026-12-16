@@ -13,11 +13,11 @@ use crate::field_session_protocol::{
     FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
     FieldSnapshotFailure, FieldSnapshotReply, HistoryDirection,
     HistoryStepReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
-    KeyHandlingDecision, KeyInput, KeyResponse, Mode, OperationId,
-    PlatformRequest, UiState,
+    KeyHandlingDecision, KeyResponse, Mode, OperationId, PlatformRequest,
+    UiState,
 };
 use crate::field_snapshot::FieldSnapshot;
-use crate::key::Key;
+use crate::key::{Key, KeyInput};
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
     caret_grapheme_column, chars_under_cursor_range, current_lines_range,
@@ -1184,9 +1184,10 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::supported_field_facts;
+    use super::test_support::{char_input, supported_field_facts};
     use super::*;
-    use crate::field_session_protocol::{CompositionState, Modifiers};
+    use crate::field_session_protocol::CompositionState;
+    use crate::key::Modifiers;
     use crate::motion::FindLanding;
 
     mod normal_entry_flow {
@@ -1749,12 +1750,12 @@ mod tests {
         fn begin_find(session: &mut FieldSession, first_input: u64) {
             session.handle_input_key(
                 InputId(first_input),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(first_input + 1),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
         }
@@ -2005,7 +2006,7 @@ mod tests {
 
             let prefix = session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
 
@@ -2017,7 +2018,7 @@ mod tests {
 
             let find = session.handle_input_key(
                 InputId(3),
-                KeyInput::for_char('i'),
+                char_input('i'),
                 supported_field_facts(),
             );
 
@@ -2042,7 +2043,7 @@ mod tests {
 
             let insert = session.handle_input_key(
                 InputId(4),
-                KeyInput::for_char('i'),
+                char_input('i'),
                 supported_field_facts(),
             );
 
@@ -2059,7 +2060,7 @@ mod tests {
             for (index, character) in "fix".chars().enumerate() {
                 let response = session.handle_input_key(
                     InputId(5 + index as u64),
-                    KeyInput::for_char(character),
+                    char_input(character),
                     supported_field_facts(),
                 );
 
@@ -2078,12 +2079,12 @@ mod tests {
 
             let first = session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
             let second = session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
 
@@ -2186,17 +2187,17 @@ mod tests {
             //     the cursor to 'two'
             let prefix = session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             let find = session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('z'),
+                char_input('z'),
                 supported_field_facts(),
             );
             let queued_word = session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
 
@@ -2226,13 +2227,13 @@ mod tests {
 
             let first = session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
             for (id, key) in [(2, '2'), (3, 'w')] {
                 let queued = session.handle_input_key(
                     InputId(id),
-                    KeyInput::for_char(key),
+                    char_input(key),
                     supported_field_facts(),
                 );
 
@@ -3540,14 +3541,12 @@ mod tests {
 
             let first = session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
-            for (id, input) in [
-                (2, KeyInput::for_char('2')),
-                (3, escape),
-                (4, KeyInput::for_char('w')),
-            ] {
+            for (id, input) in
+                [(2, char_input('2')), (3, escape), (4, char_input('w'))]
+            {
                 let queued = session.handle_input_key(
                     InputId(id),
                     input,
@@ -4763,7 +4762,7 @@ mod tests {
 
                 let prefix = session.handle_input_key(
                     InputId(1),
-                    KeyInput::for_char('2'),
+                    char_input('2'),
                     supported_field_facts(),
                 );
 
@@ -4833,7 +4832,7 @@ mod tests {
                 ] {
                     let response = session.handle_input_key(
                         InputId(id),
-                        KeyInput::for_char(character),
+                        char_input(character),
                         supported_field_facts(),
                     );
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
@@ -4843,7 +4842,7 @@ mod tests {
                 }
                 let response = session.handle_input_key(
                     InputId(3),
-                    KeyInput::for_char('e'),
+                    char_input('e'),
                     supported_field_facts(),
                 );
                 assert_eq!(response.update.ui_state.pending_input, "");
@@ -5019,7 +5018,7 @@ mod tests {
             let mut session = normal_session();
             let prefix = session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
 
@@ -5051,7 +5050,7 @@ mod tests {
             let mut field_a = FakeField::from_marked_text("|one two");
             let motion = session_a.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
             let snapshot = motion.update.requests.into_iter().next().unwrap();
@@ -5170,7 +5169,7 @@ mod tests {
             let mut session = normal_session();
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('2'),
+                char_input('2'),
                 supported_field_facts(),
             );
 
@@ -5188,13 +5187,13 @@ mod tests {
 
             session.handle_input_key(
                 InputId(4),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
 
             let response = session.handle_input_key(
                 InputId(5),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5227,12 +5226,12 @@ mod tests {
 
                 session.handle_input_key(
                     InputId(1),
-                    KeyInput::for_char('3'),
+                    char_input('3'),
                     supported_field_facts(),
                 );
                 session.handle_input_key(
                     InputId(2),
-                    KeyInput::for_char('f'),
+                    char_input('f'),
                     supported_field_facts(),
                 );
 
@@ -5279,12 +5278,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5297,7 +5296,7 @@ mod tests {
 
             let queued = session.handle_input_key(
                 InputId(3),
-                KeyInput::for_char('w'),
+                char_input('w'),
                 supported_field_facts(),
             );
             assert_eq!(queued.decision, KeyHandlingDecision::Defer);
@@ -5334,12 +5333,12 @@ mod tests {
                 session.mode = Mode::Normal;
                 session.handle_input_key(
                     InputId(1),
-                    KeyInput::for_char('f'),
+                    char_input('f'),
                     supported_field_facts(),
                 );
                 session.handle_input_key(
                     InputId(2),
-                    KeyInput::for_char('e'),
+                    char_input('e'),
                     supported_field_facts(),
                 );
 
@@ -5355,7 +5354,7 @@ mod tests {
 
                 let queued = session.handle_input_key(
                     InputId(3),
-                    KeyInput::for_char('w'),
+                    char_input('w'),
                     supported_field_facts(),
                 );
                 assert_eq!(queued.decision, KeyHandlingDecision::Defer);
@@ -5410,12 +5409,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5459,12 +5458,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5515,12 +5514,12 @@ mod tests {
 
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5560,12 +5559,12 @@ mod tests {
 
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5618,12 +5617,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('z'),
+                char_input('z'),
                 supported_field_facts(),
             );
 
@@ -5648,12 +5647,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5680,12 +5679,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5712,12 +5711,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5739,7 +5738,7 @@ mod tests {
             // Try sending a key after retiring the session, it should passthru
             let result = session.handle_input_key(
                 InputId(3),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
 
@@ -5754,12 +5753,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5795,12 +5794,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5848,12 +5847,12 @@ mod tests {
 
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5893,12 +5892,12 @@ mod tests {
 
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -5995,12 +5994,12 @@ mod tests {
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
             session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -6043,7 +6042,7 @@ mod tests {
             });
             let response = session.handle_input_key(
                 InputId(4),
-                KeyInput::for_char('f'),
+                char_input('f'),
                 supported_field_facts(),
             );
 
@@ -6092,7 +6091,7 @@ mod tests {
             // The queued f is now waiting for its find target.
             let response = session.handle_input_key(
                 InputId(5),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
 
@@ -6126,12 +6125,12 @@ mod tests {
                 session.mode = Mode::Normal;
                 session.handle_input_key(
                     InputId(1),
-                    KeyInput::for_char('3'),
+                    char_input('3'),
                     supported_field_facts(),
                 );
                 session.handle_input_key(
                     InputId(2),
-                    KeyInput::for_char('f'),
+                    char_input('f'),
                     supported_field_facts(),
                 );
 
@@ -6156,12 +6155,12 @@ mod tests {
 
                 session.handle_input_key(
                     InputId(4),
-                    KeyInput::for_char('f'),
+                    char_input('f'),
                     supported_field_facts(),
                 );
                 session.handle_input_key(
                     InputId(5),
-                    KeyInput::for_char('e'),
+                    char_input('e'),
                     supported_field_facts(),
                 );
                 assert!(matches!(
@@ -6202,7 +6201,7 @@ mod tests {
 
             let response = session.handle_input_key(
                 InputId(2),
-                KeyInput::for_char('e'),
+                char_input('e'),
                 supported_field_facts(),
             );
             assert_eq!(response.update.failure, None);

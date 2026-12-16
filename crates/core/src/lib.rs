@@ -7,10 +7,6 @@ mod ffi;
 
 mod field_session;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Session integration follows in VIM-26")
-)]
 mod field_session_protocol;
 
 mod field_snapshot;
