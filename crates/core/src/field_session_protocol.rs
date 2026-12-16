@@ -247,10 +247,6 @@ pub enum FieldSessionFailure {
     /// does not interpret.
     UnsupportedModifiedInput,
 
-    /// Input arrived while platform work was outstanding.
-    /// No input was retained; the existing operation remains pending.
-    SessionBusy,
-
     /// We queued more keys than MAX_QUEUED_INPUTS, so we return a failure here.
     QueueOverflowFailure,
 }
