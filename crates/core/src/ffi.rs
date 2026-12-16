@@ -2,7 +2,7 @@ mod session_registry;
 
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
-    field_session_protocol::{
+    field_session::protocol::{
         CaretChangeOutcome, CaretChangeReply, CompositionState, DeletionReply,
         FieldInputFacts, FieldSessionFailure, FieldSessionId,
         FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
@@ -427,8 +427,8 @@ impl VUOwnedUiState {
         }
     }
 
-    fn from_ui_state(ui: crate::field_session_protocol::UiState) -> Self {
-        use crate::field_session_protocol::Mode;
+    fn from_ui_state(ui: crate::field_session::protocol::UiState) -> Self {
+        use crate::field_session::protocol::Mode;
 
         let mode = match ui.mode {
             Mode::Insert => VU_MODE_INSERT,
@@ -1648,7 +1648,7 @@ mod tests {
 
     #[test]
     fn owned_discard_request_preserves_input_order_and_empty_lists() {
-        use crate::field_session_protocol::{Mode, UiState};
+        use crate::field_session::protocol::{Mode, UiState};
 
         for expected in [&[9_u64, 2][..], &[]] {
             let update = FieldSessionUpdate {
@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn owned_ui_state_preserves_nonempty_utf8_until_freed() {
-        use crate::field_session_protocol::{Mode, UiState};
+        use crate::field_session::protocol::{Mode, UiState};
 
         for pending in ["3f", "3fé😀\0x"] {
             let raw = VUOwnedUiState::from_ui_state(UiState {

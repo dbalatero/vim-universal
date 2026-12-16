@@ -1,4 +1,4 @@
-use crate::field_session_protocol::{Mode, OperationId};
+use super::protocol::{Mode, OperationId};
 use crate::motion::Utf16Offset;
 use crate::pending_command::VimCommand;
 

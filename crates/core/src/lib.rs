@@ -7,8 +7,6 @@ mod ffi;
 
 mod field_session;
 
-mod field_session_protocol;
-
 mod field_snapshot;
 
 mod key;

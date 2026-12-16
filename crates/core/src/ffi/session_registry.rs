@@ -6,7 +6,7 @@ use std::{
 use crate::{
     ffi::VUSessionHandle,
     field_session::FieldSession,
-    field_session_protocol::{FieldSessionId, UiState},
+    field_session::protocol::{FieldSessionId, UiState},
 };
 
 static SESSION_REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
@@ -112,7 +112,7 @@ impl SessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field_session_protocol::Mode;
+    use crate::field_session::protocol::Mode;
 
     #[test]
     fn creates_distinct_nonzero_handles_for_insert_sessions() {
