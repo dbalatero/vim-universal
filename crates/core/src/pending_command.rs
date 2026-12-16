@@ -1,6 +1,10 @@
 use crate::{
     field_session_protocol::HistoryDirection,
-    key::Key,
+    key::{
+        Key::{Character as Char, Escape},
+        VimKey,
+        VimModifiers::Plain,
+    },
     motion::{FindDirection, FindLanding, LineMotion, PairTextObject},
     user_facing_notice::UnsupportedCommand,
 };
@@ -95,8 +99,8 @@ impl PendingCommand {
         }
     }
 
-    pub fn handle_key(&mut self, key: Key) -> VimParseResult {
-        if key == Key::Escape {
+    pub fn handle_key(&mut self, key: VimKey) -> VimParseResult {
+        if key == VimKey(Escape, Plain) {
             *self = Self::new();
             return VimParseResult::Canceled;
         }
@@ -112,57 +116,59 @@ impl PendingCommand {
 
                 let count = self.effective_count();
                 match key {
-                    Key::Character('$') => {
+                    VimKey(Char('$'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::End,
                         })
                     }
-                    Key::Character('0') => {
+                    VimKey(Char('0'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Start,
                         })
                     }
-                    Key::Character('b') => {
+                    VimKey(Char('b'), Plain) => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
-                    Key::Character('c') => self.handle_operator(
+                    VimKey(Char('c'), Plain) => self.handle_operator(
                         PendingOperatorKind::Edit(VimOperator::Change),
                         count,
                     ),
-                    Key::Character('d') => self.handle_operator(
+                    VimKey(Char('d'), Plain) => self.handle_operator(
                         PendingOperatorKind::Edit(VimOperator::Delete),
                         count,
                     ),
-                    Key::Character('e') => {
+                    VimKey(Char('e'), Plain) => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
-                    Key::Character('f') => self.await_find_target(
+                    VimKey(Char('f'), Plain) => self.await_find_target(
                         FindDirection::Forward,
                         FindLanding::OnTarget,
                     ),
-                    Key::Character('F') => self.await_find_target(
+                    VimKey(Char('F'), Plain) => self.await_find_target(
                         FindDirection::Backward,
                         FindLanding::OnTarget,
                     ),
-                    Key::Character('g') => {
+                    VimKey(Char('g'), Plain) => {
                         self.state = PendingCommandState::AwaitGCommand;
                         VimParseResult::Pending
                     }
-                    Key::Character('G') if self.pending_operator.is_none() => {
+                    VimKey(Char('G'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
                         *self = Self::new();
                         VimParseResult::Unimplemented(
                             UnsupportedCommand::LastLine,
                         )
                     }
-                    Key::Character('h') => {
+                    VimKey(Char('h'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Left,
                         })
                     }
-                    Key::Character('i') => match self.pending_operator {
+                    VimKey(Char('i'), Plain) => match self.pending_operator {
                         None => {
                             *self = Self::new();
                             VimParseResult::Complete(
@@ -171,53 +177,61 @@ impl PendingCommand {
                         }
                         Some(_) => self.await_inner_text_object(),
                     },
-                    Key::Character('j') => {
+                    VimKey(Char('j'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Down,
                         })
                     }
-                    Key::Character('k') => {
+                    VimKey(Char('k'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Up,
                         })
                     }
-                    Key::Character('l') => {
+                    VimKey(Char('l'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Right,
                         })
                     }
-                    Key::Character('p') if self.pending_operator.is_none() => {
+                    VimKey(Char('p'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
                         *self = Self::new();
                         VimParseResult::Unimplemented(UnsupportedCommand::Put)
                     }
-                    Key::Character('t') => self.await_find_target(
+                    VimKey(Char('t'), Plain) => self.await_find_target(
                         FindDirection::Forward,
                         FindLanding::BeforeTarget,
                     ),
-                    Key::Character('T') => self.await_find_target(
+                    VimKey(Char('T'), Plain) => self.await_find_target(
                         FindDirection::Backward,
                         FindLanding::BeforeTarget,
                     ),
-                    Key::Character('u') if self.pending_operator.is_none() => {
+                    VimKey(Char('u'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
                         *self = Self::new();
 
                         VimParseResult::Complete(VimCommand::HistoryStep(
                             HistoryDirection::Undo,
                         ))
                     }
-                    Key::Character('v') if self.pending_operator.is_none() => {
+                    VimKey(Char('v'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
                         *self = Self::new();
                         VimParseResult::Unimplemented(
                             UnsupportedCommand::VisualMode,
                         )
                     }
-                    Key::Character('w') => {
+                    VimKey(Char('w'), Plain) => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
-                    Key::Character('x') if self.pending_operator.is_none() => {
+                    VimKey(Char('x'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
                         *self = Self::new();
 
                         VimParseResult::Complete(VimCommand::Operate {
@@ -225,7 +239,7 @@ impl PendingCommand {
                             motion: VimMotion::CharsUnderCursor { count },
                         })
                     }
-                    Key::Character('y') => {
+                    VimKey(Char('y'), Plain) => {
                         self.handle_operator(PendingOperatorKind::Yank, count)
                     }
                     _ => {
@@ -236,7 +250,7 @@ impl PendingCommand {
             }
             PendingCommandState::AwaitFindTarget { direction, landing } => {
                 let target = match key {
-                    Key::Character(target)
+                    VimKey(Char(target), Plain)
                         if target.is_ascii_graphic() || target == ' ' =>
                     {
                         target
@@ -256,7 +270,9 @@ impl PendingCommand {
             }
             PendingCommandState::AwaitGCommand => {
                 let result = match key {
-                    Key::Character('g') if self.pending_operator.is_none() => {
+                    VimKey(Char('g'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
                         VimParseResult::Unimplemented(
                             UnsupportedCommand::FirstLine,
                         )
@@ -267,21 +283,21 @@ impl PendingCommand {
                 result
             }
             PendingCommandState::AwaitInnerTextObject => match key {
-                Key::Character('\'') => {
+                VimKey(Char('\''), Plain) => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerPair {
                         count,
                         object: PairTextObject::SingleQuote,
                     })
                 }
-                Key::Character('"') => {
+                VimKey(Char('"'), Plain) => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerPair {
                         count,
                         object: PairTextObject::DoubleQuote,
                     })
                 }
-                Key::Character('w') => {
+                VimKey(Char('w'), Plain) => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerWord { count })
                 }
@@ -355,8 +371,8 @@ impl PendingCommand {
         }
     }
 
-    fn try_extend_count(&mut self, key: Key) -> bool {
-        let Key::Character(digit @ '0'..='9') = key else {
+    fn try_extend_count(&mut self, key: VimKey) -> bool {
+        let VimKey(Char(digit @ '0'..='9'), Plain) = key else {
             return false;
         };
 
@@ -478,22 +494,40 @@ pub(crate) enum VimParseResult {
 mod tests {
     use super::*;
 
+    fn plain_char(character: char) -> VimKey {
+        VimKey(Char(character), Plain)
+    }
+
     mod handle_key {
         use super::*;
+        use crate::key::VimModifiers::Ctrl;
+
+        #[test]
+        fn ctrl_keys_do_not_extend_counts_or_cancel_like_plain_escape() {
+            for key in [Char('3'), Escape] {
+                let mut pending = PendingCommand::new();
+                pending.handle_key(plain_char('2'));
+
+                let result = pending.handle_key(VimKey(key, Ctrl));
+
+                assert!(matches!(result, VimParseResult::Unsupported));
+                assert!(pending.display_text().is_empty());
+            }
+        }
 
         #[test]
         fn yank_accepts_separate_operator_and_motion_counts() {
             let mut pending = PendingCommand::new();
             for key in "2y2".chars() {
                 assert!(matches!(
-                    pending.handle_key(Key::Character(key)),
+                    pending.handle_key(plain_char(key)),
                     VimParseResult::Pending
                 ));
             }
             assert_eq!(pending.display_text(), "2y2");
             assert_eq!(pending.effective_count(), 4);
 
-            let result = pending.handle_key(Key::Character('y'));
+            let result = pending.handle_key(plain_char('y'));
 
             assert!(matches!(
                 result,
@@ -509,7 +543,7 @@ mod tests {
                 for key in prefix.chars() {
                     assert!(
                         matches!(
-                            pending.handle_key(Key::Character(key)),
+                            pending.handle_key(plain_char(key)),
                             VimParseResult::Pending
                         ),
                         "{prefix}{last}"
@@ -517,7 +551,7 @@ mod tests {
                 }
                 assert_eq!(pending.display_text(), prefix);
 
-                let result = pending.handle_key(Key::Character(last));
+                let result = pending.handle_key(plain_char(last));
 
                 assert!(
                     matches!(result, VimParseResult::Unsupported),
@@ -538,13 +572,13 @@ mod tests {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
                     assert!(matches!(
-                        pending.handle_key(Key::Character(key)),
+                        pending.handle_key(plain_char(key)),
                         VimParseResult::Pending
                     ));
                 }
                 assert_eq!(pending.display_text(), prefix);
 
-                let result = pending.handle_key(Key::Character('"'));
+                let result = pending.handle_key(plain_char('"'));
 
                 let VimParseResult::Complete(VimCommand::Operate {
                     operator,
@@ -570,10 +604,10 @@ mod tests {
         #[test]
         fn single_quote_completes_delete_with_inner_pair_motion() {
             let mut pending = PendingCommand::new();
-            pending.handle_key(Key::Character('d'));
-            pending.handle_key(Key::Character('i'));
+            pending.handle_key(plain_char('d'));
+            pending.handle_key(plain_char('i'));
 
-            let result = pending.handle_key(Key::Character('\''));
+            let result = pending.handle_key(plain_char('\''));
 
             assert!(matches!(
                 result,
@@ -591,12 +625,12 @@ mod tests {
         #[test]
         fn cw_completes_change_with_word_forward_motion() {
             let mut pending = PendingCommand::new();
-            let prefix = pending.handle_key(Key::Character('c'));
+            let prefix = pending.handle_key(plain_char('c'));
 
             assert!(matches!(prefix, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "c");
 
-            let result = pending.handle_key(Key::Character('w'));
+            let result = pending.handle_key(plain_char('w'));
             assert!(matches!(
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
@@ -625,14 +659,14 @@ mod tests {
             ] {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
-                    let result = pending.handle_key(Key::Character(key));
+                    let result = pending.handle_key(plain_char(key));
                     assert!(
                         matches!(result, VimParseResult::Pending),
                         "expected {prefix}w to stay pending after {key}, but got {result:?}"
                     );
                 }
 
-                let result = pending.handle_key(Key::Character('w'));
+                let result = pending.handle_key(plain_char('w'));
 
                 assert!(
                     matches!(
@@ -656,7 +690,7 @@ mod tests {
 
                 for key in prefix.chars() {
                     typed.push(key);
-                    let result = pending.handle_key(Key::Character(key));
+                    let result = pending.handle_key(plain_char(key));
 
                     assert!(
                         matches!(result, VimParseResult::Pending),
@@ -674,12 +708,12 @@ mod tests {
         #[test]
         fn cc_completes_change_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
-            let prefix = pending.handle_key(Key::Character('c'));
+            let prefix = pending.handle_key(plain_char('c'));
 
             assert!(matches!(prefix, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "c");
 
-            let result = pending.handle_key(Key::Character('c'));
+            let result = pending.handle_key(plain_char('c'));
             assert!(matches!(
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
@@ -694,16 +728,16 @@ mod tests {
         #[test]
         fn counted_cc_completes_change_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
-            let count = pending.handle_key(Key::Character('9'));
+            let count = pending.handle_key(plain_char('9'));
             assert!(matches!(count, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "9");
 
-            let prefix = pending.handle_key(Key::Character('c'));
+            let prefix = pending.handle_key(plain_char('c'));
 
             assert!(matches!(prefix, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "9c");
 
-            let result = pending.handle_key(Key::Character('c'));
+            let result = pending.handle_key(plain_char('c'));
             assert!(matches!(
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
@@ -718,12 +752,12 @@ mod tests {
         #[test]
         fn dd_completes_delete_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
-            let prefix = pending.handle_key(Key::Character('d'));
+            let prefix = pending.handle_key(plain_char('d'));
 
             assert!(matches!(prefix, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "d");
 
-            let result = pending.handle_key(Key::Character('d'));
+            let result = pending.handle_key(plain_char('d'));
             assert!(matches!(
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
@@ -738,17 +772,17 @@ mod tests {
         #[test]
         fn counted_dd_completes_delete_with_current_lines_motion() {
             let mut pending = PendingCommand::new();
-            let count = pending.handle_key(Key::Character('2'));
+            let count = pending.handle_key(plain_char('2'));
             assert!(matches!(count, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "2");
 
-            let prefix = pending.handle_key(Key::Character('d'));
+            let prefix = pending.handle_key(plain_char('d'));
 
             assert!(matches!(prefix, VimParseResult::Pending));
             assert_eq!(pending.display_text(), "2d");
 
-            pending.handle_key(Key::Character('3'));
-            let result = pending.handle_key(Key::Character('d'));
+            pending.handle_key(plain_char('3'));
+            let result = pending.handle_key(plain_char('d'));
             assert!(matches!(
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
@@ -765,15 +799,15 @@ mod tests {
             for (first, second) in [('d', 'c'), ('c', 'd')] {
                 let mut pending = PendingCommand::new();
                 for key in ['2', first, '3'] {
-                    pending.handle_key(Key::Character(key));
+                    pending.handle_key(plain_char(key));
                 }
 
-                let result = pending.handle_key(Key::Character(second));
+                let result = pending.handle_key(plain_char(second));
 
                 assert!(matches!(result, VimParseResult::Unsupported));
                 assert!(pending.display_text().is_empty());
                 assert!(matches!(
-                    pending.handle_key(Key::Character('w')),
+                    pending.handle_key(plain_char('w')),
                     VimParseResult::Complete(VimCommand::Move(
                         VimMotion::WordForward { count: 1 }
                     ))
@@ -785,10 +819,10 @@ mod tests {
         fn counted_e_completes_a_word_end_motion() {
             let mut pending = PendingCommand::new();
 
-            let prefix = pending.handle_key(Key::Character('2'));
+            let prefix = pending.handle_key(plain_char('2'));
             assert!(matches!(prefix, VimParseResult::Pending));
 
-            let result = pending.handle_key(Key::Character('e'));
+            let result = pending.handle_key(plain_char('e'));
 
             assert!(matches!(
                 result,
@@ -803,11 +837,11 @@ mod tests {
         fn plain_b_uses_count_one_after_a_counted_b() {
             let mut pending = PendingCommand::new();
 
-            let prefix = pending.handle_key(Key::Character('3'));
+            let prefix = pending.handle_key(plain_char('3'));
             assert!(matches!(prefix, VimParseResult::Pending));
 
             for expected in [3, 1] {
-                let result = pending.handle_key(Key::Character('b'));
+                let result = pending.handle_key(plain_char('b'));
 
                 assert!(matches!(
                     result,
@@ -823,7 +857,7 @@ mod tests {
         fn idle_u_completes_undo() {
             let mut pending = PendingCommand::new();
 
-            let result = pending.handle_key(Key::Character('u'));
+            let result = pending.handle_key(plain_char('u'));
 
             assert!(matches!(
                 result,
@@ -840,12 +874,12 @@ mod tests {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
                     assert!(matches!(
-                        pending.handle_key(Key::Character(key)),
+                        pending.handle_key(plain_char(key)),
                         VimParseResult::Pending
                     ));
                 }
 
-                let result = pending.handle_key(Key::Character('u'));
+                let result = pending.handle_key(plain_char('u'));
 
                 assert!(
                     matches!(result, VimParseResult::Unsupported),
@@ -853,7 +887,7 @@ mod tests {
                 );
                 assert!(pending.display_text().is_empty());
 
-                let next = pending.handle_key(Key::Character('w'));
+                let next = pending.handle_key(plain_char('w'));
 
                 assert!(matches!(
                     next,
@@ -868,7 +902,7 @@ mod tests {
         fn idle_i_completes_enter_insert_mode() {
             let mut pending = PendingCommand::new();
 
-            let result = pending.handle_key(Key::Character('i'));
+            let result = pending.handle_key(plain_char('i'));
 
             assert!(matches!(
                 result,
@@ -887,13 +921,13 @@ mod tests {
             ] {
                 let mut pending = PendingCommand::new();
                 assert!(matches!(
-                    pending.handle_key(Key::Character(key)),
+                    pending.handle_key(plain_char(key)),
                     VimParseResult::Pending
                 ));
 
                 assert_eq!(pending.display_text(), key.to_string());
 
-                let result = pending.handle_key(Key::Character('i'));
+                let result = pending.handle_key(plain_char('i'));
 
                 assert!(matches!(
                     result,
@@ -919,13 +953,13 @@ mod tests {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
                     assert!(matches!(
-                        pending.handle_key(Key::Character(key)),
+                        pending.handle_key(plain_char(key)),
                         VimParseResult::Pending
                     ));
                 }
                 assert_eq!(pending.display_text(), prefix);
 
-                let result = pending.handle_key(Key::Character(','));
+                let result = pending.handle_key(plain_char(','));
 
                 assert!(matches!(
                     result,
@@ -948,13 +982,13 @@ mod tests {
             let mut pending = PendingCommand::new();
             for character in "20F".chars() {
                 assert!(matches!(
-                    pending.handle_key(Key::Character(character)),
+                    pending.handle_key(plain_char(character)),
                     VimParseResult::Pending
                 ));
             }
             assert_eq!(pending.display_text(), "20F");
             assert!(matches!(
-                pending.handle_key(Key::Character('e')),
+                pending.handle_key(plain_char('e')),
                 VimParseResult::Complete(VimCommand::Move(
                     VimMotion::FindCharacter {
                         count: 20,
@@ -972,7 +1006,7 @@ mod tests {
             let mut pending = PendingCommand::new();
             for _ in 0..100 {
                 assert!(matches!(
-                    pending.handle_key(Key::Character('9')),
+                    pending.handle_key(plain_char('9')),
                     VimParseResult::Pending
                 ));
                 assert!(pending.display_text().len() <= 9);
@@ -980,17 +1014,17 @@ mod tests {
             assert_eq!(pending.display_text(), "999999999");
             // Even a zero after saturation must remain part of the count.
             assert!(matches!(
-                pending.handle_key(Key::Character('0')),
+                pending.handle_key(plain_char('0')),
                 VimParseResult::Pending
             ));
             assert_eq!(pending.display_text(), "999999999");
             assert!(matches!(
-                pending.handle_key(Key::Character('f')),
+                pending.handle_key(plain_char('f')),
                 VimParseResult::Pending
             ));
             assert_eq!(pending.display_text(), "999999999f");
             assert!(matches!(
-                pending.handle_key(Key::Character('e')),
+                pending.handle_key(plain_char('e')),
                 VimParseResult::Complete(VimCommand::Move(
                     VimMotion::FindCharacter {
                         count: 999_999_999,
@@ -1009,13 +1043,13 @@ mod tests {
                 [('h', LineMotion::Left), ('$', LineMotion::End)]
             {
                 let mut pending = PendingCommand::new();
-                let prefix = pending.handle_key(Key::Character('d'));
+                let prefix = pending.handle_key(plain_char('d'));
                 assert!(
                     matches!(prefix, VimParseResult::Pending),
                     "expected pending delete, but got {prefix:?}"
                 );
 
-                let result = pending.handle_key(Key::Character(key));
+                let result = pending.handle_key(plain_char(key));
 
                 assert!(
                     matches!(
@@ -1037,10 +1071,10 @@ mod tests {
         #[test]
         fn d0_completes_delete_to_line_start() {
             let mut pending = PendingCommand::new();
-            let prefix = pending.handle_key(Key::Character('d'));
+            let prefix = pending.handle_key(plain_char('d'));
             assert!(matches!(prefix, VimParseResult::Pending));
 
-            let result = pending.handle_key(Key::Character('0'));
+            let result = pending.handle_key(plain_char('0'));
 
             assert!(matches!(
                 result,
@@ -1059,7 +1093,7 @@ mod tests {
         fn zero_extends_the_count_before_a_right_motion() {
             let mut pending = PendingCommand::new();
             for digit in ['1', '0'] {
-                let prefix = pending.handle_key(Key::Character(digit));
+                let prefix = pending.handle_key(plain_char(digit));
                 assert!(
                     matches!(prefix, VimParseResult::Pending),
                     "expected Pending after {digit}, but got {prefix:?}"
@@ -1067,7 +1101,7 @@ mod tests {
             }
             assert_eq!(pending.display_text(), "10");
 
-            let result = pending.handle_key(Key::Character('l'));
+            let result = pending.handle_key(plain_char('l'));
 
             assert!(
                 matches!(
@@ -1089,7 +1123,7 @@ mod tests {
             let mut pending = PendingCommand::new();
 
             assert!(matches!(
-                pending.handle_key(Key::Character('0')),
+                pending.handle_key(plain_char('0')),
                 VimParseResult::Complete(VimCommand::Move(VimMotion::Line {
                     count: 1,
                     motion: LineMotion::Start,
@@ -1111,20 +1145,20 @@ mod tests {
                 let mut pending = PendingCommand::new();
                 for character in prefix.chars() {
                     assert!(matches!(
-                        pending.handle_key(Key::Character(character)),
+                        pending.handle_key(plain_char(character)),
                         VimParseResult::Pending
                     ));
                 }
                 assert!(matches!(
-                    pending.handle_key(Key::Character(unsupported)),
+                    pending.handle_key(plain_char(unsupported)),
                     VimParseResult::Unsupported
                 ));
                 assert_eq!(pending.display_text(), "");
 
-                pending.handle_key(Key::Character('f'));
+                pending.handle_key(plain_char('f'));
                 assert_eq!(pending.display_text(), "f");
                 assert!(matches!(
-                    pending.handle_key(Key::Character('e')),
+                    pending.handle_key(plain_char('e')),
                     VimParseResult::Complete(VimCommand::Move(
                         VimMotion::FindCharacter {
                             count: 1,
@@ -1141,9 +1175,9 @@ mod tests {
         fn accepts_space_and_command_letters_as_find_targets() {
             for target in [' ', 'f', 'F', 'w', 'i', 'u'] {
                 let mut pending = PendingCommand::new();
-                pending.handle_key(Key::Character('f'));
+                pending.handle_key(plain_char('f'));
                 assert!(matches!(
-                    pending.handle_key(Key::Character(target)),
+                    pending.handle_key(plain_char(target)),
                     VimParseResult::Complete(VimCommand::Move(
                         VimMotion::FindCharacter {
                             count: 1,
@@ -1163,13 +1197,13 @@ mod tests {
                 let mut pending = PendingCommand::new();
                 for character in prefix.chars() {
                     assert!(matches!(
-                        pending.handle_key(Key::Character(character)),
+                        pending.handle_key(plain_char(character)),
                         VimParseResult::Pending
                     ));
                 }
                 assert_eq!(pending.display_text(), prefix);
                 assert!(matches!(
-                    pending.handle_key(Key::Character('e')),
+                    pending.handle_key(plain_char('e')),
                     VimParseResult::Complete(VimCommand::Move(
                         VimMotion::FindCharacter {
                             count: 1,
@@ -1188,25 +1222,25 @@ mod tests {
 
             for character in ['3', 'f'] {
                 assert!(matches!(
-                    pending.handle_key(Key::Character(character)),
+                    pending.handle_key(plain_char(character)),
                     VimParseResult::Pending
                 ));
             }
             assert_eq!(pending.display_text(), "3f");
 
             assert!(matches!(
-                pending.handle_key(Key::Escape),
+                pending.handle_key(VimKey(Escape, Plain)),
                 VimParseResult::Canceled
             ));
             assert_eq!(pending.display_text(), "");
 
             assert!(matches!(
-                pending.handle_key(Key::Character('f')),
+                pending.handle_key(plain_char('f')),
                 VimParseResult::Pending
             ));
             assert_eq!(pending.display_text(), "f");
             assert!(matches!(
-                pending.handle_key(Key::Character('e')),
+                pending.handle_key(plain_char('e')),
                 VimParseResult::Complete(VimCommand::Move(
                     VimMotion::FindCharacter {
                         count: 1,
@@ -1224,19 +1258,19 @@ mod tests {
             let mut pending = PendingCommand::new();
 
             assert!(matches!(
-                pending.handle_key(Key::Character('3')),
+                pending.handle_key(plain_char('3')),
                 VimParseResult::Pending
             ));
             assert_eq!(pending.display_text(), "3");
 
             assert!(matches!(
-                pending.handle_key(Key::Character('f')),
+                pending.handle_key(plain_char('f')),
                 VimParseResult::Pending
             ));
             assert_eq!(pending.display_text(), "3f");
 
             assert!(matches!(
-                pending.handle_key(Key::Character('2')),
+                pending.handle_key(plain_char('2')),
                 VimParseResult::Complete(VimCommand::Move(
                     VimMotion::FindCharacter {
                         count: 3,
@@ -1255,12 +1289,12 @@ mod tests {
             let mut pending = PendingCommand::new();
 
             assert!(matches!(
-                pending.handle_key(Key::Character('f')),
+                pending.handle_key(plain_char('f')),
                 VimParseResult::Pending
             ));
             assert_eq!(pending.display_text(), "f");
 
-            let result = pending.handle_key(Key::Character('e'));
+            let result = pending.handle_key(plain_char('e'));
 
             assert!(matches!(
                 result,
