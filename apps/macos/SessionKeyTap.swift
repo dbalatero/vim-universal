@@ -18,7 +18,17 @@ private func fieldKey(from event: CGEvent) -> FieldKey? {
         keyEvent.specialKey == nil
     else { return nil }
 
-    guard let scalars = keyEvent.characters?.unicodeScalars,
+    // Preserve Shift in the character and report Control separately to Rust.
+    //
+    // Using charactersIgnoringModifiers lets us grab the pure character
+    // regardless of ctrl/alt/meta modifiers held.
+    //
+    // Key           characters    charactersIgnoringModifiers
+    // r             "r"           "r"
+    // Shift-R       "R"           "R"
+    // Ctrl-R        U+0012        "r"
+    // Ctrl-Shift-R  U+0012        "R"
+    guard let scalars = keyEvent.charactersIgnoringModifiers?.unicodeScalars,
         scalars.count == 1, let scalar = scalars.first
     else { return nil }
 
