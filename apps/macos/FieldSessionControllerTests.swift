@@ -552,7 +552,7 @@ final class FieldSessionControllerTests: XCTestCase {
 
     // MARK: - handleKey
 
-    func testUndoAfterXRestoresAnEmojiAndUsesAppKitsCaret() async throws {
+    func testUndoAndCtrlRRoundTripAnEmojiDeletion() async throws {
         let (element, editor) = try await testAXField(
             "a😀bc",
             multiline: true,
@@ -561,6 +561,7 @@ final class FieldSessionControllerTests: XCTestCase {
         editor.allowsUndo = true
         let undoManager = try XCTUnwrap(editor.undoManager)
         var undoEvents: [CGEventType] = []
+        var redoEvents: [CGEventType] = []
         var restoredSelection: NSRange?
         let controller = FieldSessionController { event, pid in
             XCTAssertEqual(pid, getpid())
@@ -572,6 +573,13 @@ final class FieldSessionControllerTests: XCTestCase {
             switch key {
             case Int64(kVK_Delete):
                 if event.type == .keyDown { editor.deleteBackward(nil) }
+            case Int64(kVK_ANSI_Z) where event.flags.contains(.maskShift):
+                XCTAssertEqual(event.flags, [.maskCommand, .maskShift])
+                redoEvents.append(event.type)
+                if event.type == .keyDown {
+                    XCTAssertTrue(undoManager.canRedo)
+                    undoManager.redo()
+                }
             case Int64(kVK_ANSI_Z):
                 XCTAssertEqual(event.flags, .maskCommand)
                 undoEvents.append(event.type)
@@ -608,7 +616,37 @@ final class FieldSessionControllerTests: XCTestCase {
             editor.selectedRange(),
             NSRange(location: restored.location, length: 0)
         )
+
+        // Let AppKit translate the physical key and Control flag.
+        let tap = SessionKeyTap { key, modifiers, pid, event in
+            controller.handleKey(
+                key,
+                modifiers: modifiers,
+                targetPID: pid,
+                event: event
+            )
+        }
+        let ctrlR = try XCTUnwrap(
+            CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: CGKeyCode(kVK_ANSI_R),
+                keyDown: true
+            )
+        )
+        ctrlR.flags = .maskControl
+        ctrlR.setIntegerValueField(
+            .eventTargetUnixProcessID,
+            value: Int64(getpid())
+        )
+
+        XCTAssertEqual(tap.handleEvent(ctrlR), .consume)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(redoEvents, [.keyDown, .keyUp])
+        XCTAssertEqual(editor.string, "abc")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 1, length: 0))
         XCTAssertEqual(press(.character("i")), .consume)
+        XCTAssertEqual(tap.handleEvent(ctrlR), .passThrough)
         XCTAssertEqual(press(.character("x")), .passThrough)
     }
 
