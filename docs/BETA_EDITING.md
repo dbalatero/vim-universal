@@ -35,7 +35,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [ ] `p` puts the yanked text back. Pair this with yank so a tester can actually duplicate a line with `yyp`.
 - [x] `i"` targets the contents of double quotes. Try `di"` to empty a quoted string and `ci"` to replace its contents while keeping both quotes.
 - [x] `u` fires undo (should it just fire cmd z?)
-- [ ] `ctrl r` fires redo
+- [x] `ctrl r` fires redo
 
 ## 4. See the range before editing
 
