@@ -205,6 +205,66 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertNil(session.uiState.notice)
     }
 
+    func testCtrlRQueuedBehindUndoKeepsItsModifierAndHandlesEmptyRedo() throws {
+        let session = try FieldSession()
+        let facts = supportedFieldFacts()
+        var field = BridgeTestField(text: "abc")
+        let entered = try field.finishMotion(
+            session.submitKey(.escape, facts: facts),
+            in: session
+        )
+        XCTAssertEqual(entered.uiState.mode, .normal)
+
+        let undo = try session.submitKey(.character("u"), facts: facts)
+        guard
+            case .historyStep(let sessionId, let undoId, .undo)? =
+                undo.update.requests.first
+        else { return XCTFail("Expected an undo request") }
+
+        let redo = try session.submitKey(
+            .character("r"),
+            modifiers: .control,
+            facts: facts
+        )
+
+        XCTAssertEqual(redo.decision, .deferInput)
+        XCTAssertTrue(redo.update.requests.isEmpty)
+
+        let unchanged = FieldSnapshotOutcome.available(
+            text: field.text,
+            selection: NSRange(location: field.caret, length: 0)
+        )
+        let resumed = try session.replyToHistoryStep(
+            sessionId: sessionId,
+            operationId: undoId,
+            outcome: .posted(readback: unchanged)
+        )
+
+        let requests = resumed.requests
+        guard requests.count == 2,
+            case .discardInputs(_, let discarded) = requests[0],
+            case .historyStep(let target, let redoId, .redo) = requests[1]
+        else { return XCTFail("Expected to release Ctrl-R and request redo") }
+        XCTAssertEqual(discarded, [redo.inputId])
+        XCTAssertEqual(target, sessionId)
+        XCTAssertNotEqual(redoId, undoId)
+
+        let finished = try session.replyToHistoryStep(
+            sessionId: target,
+            operationId: redoId,
+            outcome: .posted(readback: unchanged)
+        )
+
+        XCTAssertNil(finished.failure)
+        XCTAssertTrue(finished.requests.isEmpty)
+        XCTAssertEqual(finished.uiState.mode, .normal)
+        XCTAssertEqual(finished.uiState.pendingInput, "")
+
+        let insert = try session.submitKey(.character("i"), facts: facts)
+        XCTAssertEqual(insert.decision, .consume)
+        XCTAssertEqual(insert.update.uiState.mode, .insert)
+    }
+
     func testHistoryStepRejectsAnUnknownDirection() {
         var request = VUPlatformRequest()
         request.request_type = VU_REQUEST_HISTORY_STEP

@@ -3,7 +3,7 @@ use crate::{
     key::{
         Key::{Character as Char, Escape},
         VimKey,
-        VimModifiers::Plain,
+        VimModifiers::{Ctrl, Plain},
     },
     motion::{FindDirection, FindLanding, LineMotion, PairTextObject},
     user_facing_notice::UnsupportedCommand,
@@ -201,6 +201,11 @@ impl PendingCommand {
                         *self = Self::new();
                         VimParseResult::Unimplemented(UnsupportedCommand::Put)
                     }
+                    VimKey(Char('r'), Ctrl)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.complete_history_step(HistoryDirection::Redo)
+                    }
                     VimKey(Char('t'), Plain) => self.await_find_target(
                         FindDirection::Forward,
                         FindLanding::BeforeTarget,
@@ -212,11 +217,7 @@ impl PendingCommand {
                     VimKey(Char('u'), Plain)
                         if self.pending_operator.is_none() =>
                     {
-                        *self = Self::new();
-
-                        VimParseResult::Complete(VimCommand::HistoryStep(
-                            HistoryDirection::Undo,
-                        ))
+                        self.complete_history_step(HistoryDirection::Undo)
                     }
                     VimKey(Char('v'), Plain)
                         if self.pending_operator.is_none() =>
@@ -307,6 +308,15 @@ impl PendingCommand {
                 }
             },
         }
+    }
+
+    fn complete_history_step(
+        &mut self,
+        direction: HistoryDirection,
+    ) -> VimParseResult {
+        *self = Self::new();
+
+        VimParseResult::Complete(VimCommand::HistoryStep(direction))
     }
 
     fn await_find_target(
@@ -500,7 +510,6 @@ mod tests {
 
     mod handle_key {
         use super::*;
-        use crate::key::VimModifiers::Ctrl;
 
         #[test]
         fn ctrl_keys_do_not_extend_counts_or_cancel_like_plain_escape() {
@@ -866,6 +875,65 @@ mod tests {
                 ))
             ));
             assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn idle_ctrl_r_completes_redo() {
+            let mut pending = PendingCommand::new();
+
+            let result = pending.handle_key(VimKey(Char('r'), Ctrl));
+
+            assert!(matches!(
+                result,
+                VimParseResult::Complete(VimCommand::HistoryStep(
+                    HistoryDirection::Redo
+                ))
+            ));
+            assert!(pending.display_text().is_empty());
+        }
+
+        #[test]
+        fn plain_r_and_ctrl_shift_r_do_not_step_history() {
+            for key in [plain_char('r'), VimKey(Char('R'), Ctrl)] {
+                let mut pending = PendingCommand::new();
+
+                let result = pending.handle_key(key);
+
+                assert!(!matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::HistoryStep(_))
+                ));
+            }
+        }
+
+        #[test]
+        fn ctrl_r_clears_an_unfinished_command_without_redoing() {
+            for prefix in ["d", "c", "y", "2d3", "di", "g", "f"] {
+                let mut pending = PendingCommand::new();
+                for key in prefix.chars() {
+                    assert!(matches!(
+                        pending.handle_key(plain_char(key)),
+                        VimParseResult::Pending
+                    ));
+                }
+
+                let result = pending.handle_key(VimKey(Char('r'), Ctrl));
+
+                assert!(
+                    matches!(result, VimParseResult::Unsupported),
+                    "{prefix}<C-r> returned {result:?}"
+                );
+                assert!(pending.display_text().is_empty());
+
+                let next = pending.handle_key(plain_char('w'));
+
+                assert!(matches!(
+                    next,
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::WordForward { count: 1 }
+                    ))
+                ));
+            }
         }
 
         #[test]
