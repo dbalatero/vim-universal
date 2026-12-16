@@ -223,9 +223,7 @@ impl PendingCommand {
                         if self.pending_operator.is_none() =>
                     {
                         *self = Self::new();
-                        VimParseResult::Unimplemented(
-                            UnsupportedCommand::VisualMode,
-                        )
+                        VimParseResult::Complete(VimCommand::EnterVisualMode)
                     }
                     VimKey(Char('w'), Plain) => {
                         self.complete_motion(VimMotion::WordForward { count })
@@ -455,6 +453,7 @@ pub(crate) enum VimMotion {
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum VimCommand {
     EnterInsertMode,
+    EnterVisualMode,
 
     /// Move the caret using a motion without an operator.
     Move(VimMotion),
@@ -547,7 +546,15 @@ mod tests {
 
         #[test]
         fn unsupported_operator_targets_are_consumed_as_one_command() {
-            for (prefix, last) in [("yg", 'g'), ("dg", 'g'), ("cg", 'g')] {
+            for (prefix, last) in [
+                ("yg", 'g'),
+                ("dg", 'g'),
+                ("cg", 'g'),
+                ("y", 'v'),
+                ("d", 'v'),
+                ("c", 'v'),
+                ("2d3", 'v'),
+            ] {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
                     assert!(
@@ -980,6 +987,50 @@ mod tests {
         }
 
         #[test]
+        fn v_completes_enter_visual_mode_and_clears_the_count() {
+            for prefix in ["", "3"] {
+                let mut pending = PendingCommand::new();
+                for key in prefix.chars() {
+                    assert!(matches!(
+                        pending.handle_key(plain_char(key)),
+                        VimParseResult::Pending
+                    ));
+                }
+
+                let result = pending.handle_key(plain_char('v'));
+
+                assert!(matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::EnterVisualMode)
+                ));
+                assert!(pending.display_text().is_empty());
+
+                let next = pending.handle_key(plain_char('w'));
+
+                assert!(matches!(
+                    next,
+                    VimParseResult::Complete(VimCommand::Move(
+                        VimMotion::WordForward { count: 1 }
+                    ))
+                ));
+            }
+        }
+
+        #[test]
+        fn uppercase_v_and_ctrl_v_do_not_enter_characterwise_visual_mode() {
+            for key in [plain_char('V'), VimKey(Char('v'), Ctrl)] {
+                let mut pending = PendingCommand::new();
+
+                let result = pending.handle_key(key);
+
+                assert!(!matches!(
+                    result,
+                    VimParseResult::Complete(VimCommand::EnterVisualMode)
+                ));
+            }
+        }
+
+        #[test]
         fn i_after_find_is_a_target_not_a_mode_change() {
             for (key, expected_direction, expected_landing) in [
                 ('f', FindDirection::Forward, FindLanding::OnTarget),
@@ -1241,7 +1292,7 @@ mod tests {
 
         #[test]
         fn accepts_space_and_command_letters_as_find_targets() {
-            for target in [' ', 'f', 'F', 'w', 'i', 'u'] {
+            for target in [' ', 'f', 'F', 'w', 'i', 'u', 'v'] {
                 let mut pending = PendingCommand::new();
                 pending.handle_key(plain_char('f'));
                 assert!(matches!(

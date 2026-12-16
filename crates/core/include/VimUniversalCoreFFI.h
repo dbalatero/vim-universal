@@ -40,6 +40,7 @@ typedef uint64_t VUSessionHandle;
 
 #define VU_MODE_INSERT 0U
 #define VU_MODE_NORMAL 1U
+#define VU_MODE_VISUAL 2U
 
 #define VU_USER_NOTICE_TYPE_NONE 0U
 #define VU_USER_NOTICE_TYPE_WARNING 1U

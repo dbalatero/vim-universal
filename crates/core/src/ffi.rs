@@ -344,6 +344,7 @@ pub extern "C" fn vu_session_release(handle: VUSessionHandle) -> u32 {
 
 const VU_MODE_INSERT: u32 = 0;
 const VU_MODE_NORMAL: u32 = 1;
+const VU_MODE_VISUAL: u32 = 2;
 
 const VU_USER_NOTICE_TYPE_NONE: u32 = 0;
 const VU_USER_NOTICE_TYPE_WARNING: u32 = 1;
@@ -433,6 +434,7 @@ impl VUOwnedUiState {
         let mode = match ui.mode {
             Mode::Insert => VU_MODE_INSERT,
             Mode::Normal => VU_MODE_NORMAL,
+            Mode::Visual(_) => VU_MODE_VISUAL,
         };
 
         let bytes = ui.pending_input.into_bytes().into_boxed_slice();
