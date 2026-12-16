@@ -191,11 +191,14 @@ public struct FieldKeyResponse {
 
 public enum HistoryDirection {
     case undo
+    case redo
 
     init(_ raw: UInt32) throws {
         switch raw {
         case VU_HISTORY_DIRECTION_UNDO:
             self = .undo
+        case VU_HISTORY_DIRECTION_REDO:
+            self = .redo
         default:
             throw SessionError.invalidHistoryDirection(raw)
         }

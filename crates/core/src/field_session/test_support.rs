@@ -4,7 +4,7 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::Modifiers;
 use std::ops::Range;
 
-struct BeforeEdit {
+struct HistoryEntry {
     text: Vec<u16>,
     selection: Range<usize>,
 }
@@ -14,7 +14,8 @@ struct BeforeEdit {
 pub(super) struct FakeField {
     pub(super) text: Vec<u16>,
     selection: Range<usize>,
-    undo_history: Vec<BeforeEdit>,
+    undo_history: Vec<HistoryEntry>,
+    redo_history: Vec<HistoryEntry>,
     pub(super) retained: Vec<(InputId, char)>,
 }
 
@@ -40,6 +41,7 @@ impl FakeField {
             text,
             selection,
             undo_history: Vec::new(),
+            redo_history: Vec::new(),
             retained: Vec::new(),
         }
     }
@@ -114,7 +116,8 @@ impl FakeField {
 
     // Each replacement is one host undo step. Moving the caret adds none.
     fn replace_selection(&mut self, units: &[u16]) {
-        self.undo_history.push(BeforeEdit {
+        self.redo_history.clear();
+        self.undo_history.push(HistoryEntry {
             text: self.text.clone(),
             selection: self.selection.clone(),
         });
@@ -123,6 +126,23 @@ impl FakeField {
             .splice(self.selection.clone(), units.iter().copied());
         let caret = self.selection.start + units.len();
         self.selection = caret..caret;
+    }
+
+    fn step_history(&mut self, direction: HistoryDirection) {
+        let (from, to) = match direction {
+            HistoryDirection::Undo => {
+                (&mut self.undo_history, &mut self.redo_history)
+            }
+            HistoryDirection::Redo => {
+                (&mut self.redo_history, &mut self.undo_history)
+            }
+        };
+
+        if let Some(mut entry) = from.pop() {
+            std::mem::swap(&mut self.text, &mut entry.text);
+            std::mem::swap(&mut self.selection, &mut entry.selection);
+            to.push(entry);
+        }
     }
 
     pub(super) fn take_retained(&mut self, id: InputId) -> char {
@@ -229,13 +249,10 @@ impl FakeField {
             PlatformRequest::HistoryStep {
                 session_id,
                 operation_id,
-                direction: HistoryDirection::Undo,
+                direction,
             } => {
                 assert_eq!(session_id, session.id);
-                if let Some(previous) = self.undo_history.pop() {
-                    self.text = previous.text;
-                    self.selection = previous.selection;
-                }
+                self.step_history(direction);
 
                 session.handle_history_step_reply(HistoryStepReply {
                     session_id,

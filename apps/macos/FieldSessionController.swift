@@ -210,6 +210,7 @@ public final class FieldSessionController {
         let modifiers: CGEventFlags =
             switch direction {
             case .undo: .maskCommand
+            case .redo: [.maskCommand, .maskShift]
             }
         down.flags = modifiers
         up.flags = modifiers

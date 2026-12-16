@@ -933,6 +933,7 @@ const VU_REQUEST_DELETE_RANGE: u32 = 4;
 const VU_REQUEST_HISTORY_STEP: u32 = 5;
 
 const VU_HISTORY_DIRECTION_UNDO: u32 = 1;
+const VU_HISTORY_DIRECTION_REDO: u32 = 2;
 
 // Unused payload fields are zero or null for every request type.
 #[derive(Default)]
@@ -1050,6 +1051,7 @@ impl VUPlatformRequest {
                 operation_id: operation_id.0,
                 history_direction: match direction {
                     HistoryDirection::Undo => VU_HISTORY_DIRECTION_UNDO,
+                    HistoryDirection::Redo => VU_HISTORY_DIRECTION_REDO,
                 },
                 ..Self::default()
             },
