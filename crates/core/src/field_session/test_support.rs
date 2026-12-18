@@ -23,9 +23,9 @@ impl FakeField {
     /// A single pipe marks the caret; two pipes enclose selected text.
     pub(super) fn from_marked_text(marked: &str) -> Self {
         let parts: Vec<_> = marked.split('|').collect();
-        let (before, selected, after) = match parts.as_slice() {
-            &[before, after] => (before, "", after),
-            &[before, selected, after] => (before, selected, after),
+        let (before, selected, after) = match *parts.as_slice() {
+            [before, after] => (before, "", after),
+            [before, selected, after] => (before, selected, after),
             _ => panic!(
                 "expected one caret or two selection markers in {marked:?}"
             ),
@@ -177,17 +177,21 @@ impl FakeField {
                 operation_id,
                 result: Ok(self.snapshot()),
             }),
-            PlatformRequest::SetCaret {
+            PlatformRequest::SetSelection {
                 session_id,
                 operation_id,
-                position,
+                start,
+                length,
             } => {
-                let caret = usize::try_from(position.0).unwrap();
-                self.selection = caret..caret;
-                session.handle_caret_change_reply(CaretChangeReply {
+                assert_eq!(session_id, session.id);
+                let start = usize::try_from(start.0).unwrap();
+                let length = usize::try_from(length).unwrap();
+                self.selection = start..start + length;
+
+                session.handle_selection_change_reply(SelectionChangeReply {
                     session_id,
                     operation_id,
-                    outcome: CaretChangeOutcome::Finished {
+                    outcome: SelectionChangeOutcome::Finished {
                         readback: Ok(self.snapshot()),
                     },
                 })

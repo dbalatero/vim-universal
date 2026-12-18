@@ -19,14 +19,12 @@ public protocol FieldAdapter {
     /// Read the text and its UTF-16 selection together.
     func readSnapshot() -> FieldSnapshotOutcome
 
-    /// Move the caret and report the observed selection.
-    func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome
-
-    /// Set a selection range from start, with given length
+    /// Set a UTF-16 range and report the observed selection.
+    /// A zero length places the caret at the start.
     func setSelection(
         atUTF16Start utf16Start: UInt64,
         withUTF16Length utf16Length: UInt64
-    ) -> CaretChangeOutcome
+    ) -> SelectionChangeOutcome
 
     /// Return the process ID associated with this
     func readProcessID() -> pid_t?
@@ -132,16 +130,13 @@ public final class AXFieldAdapter: FieldAdapter {
         )
     }
 
-    public func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome {
-        return setSelection(atUTF16Start: offset, withUTF16Length: 0)
-    }
-
     public func setSelection(
         atUTF16Start utf16Start: UInt64,
         withUTF16Length utf16Length: UInt64
-    ) -> CaretChangeOutcome {
+    ) -> SelectionChangeOutcome {
         guard let location = Int(exactly: utf16Start),
-            let length = Int(exactly: utf16Length)
+            let length = Int(exactly: utf16Length),
+            length <= Int.max - location
         else { return .refusedBeforeChange }
 
         var range = CFRange(location: location, length: length)

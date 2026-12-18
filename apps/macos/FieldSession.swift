@@ -65,7 +65,7 @@ public enum UserFacingWarning: Equatable {
 }
 
 public enum UserFacingError: Equatable {
-    case caretReadbackMismatch
+    case selectionReadbackMismatch
     case inputQueueOverflow(limit: UInt32)
 }
 
@@ -134,13 +134,13 @@ public enum KeyHandlingDecision: Equatable, Sendable {
 }
 
 public enum FieldSessionFailure: Equatable {
-    case caretChangeRefused
+    case selectionChangeRefused
     case snapshotAcquisitionFailed
     case fieldTargetUnavailable
     case invalidPlanningContext
-    case caretReadbackMismatch
+    case selectionReadbackMismatch
     case deletionReadbackMismatch
-    case caretReadbackUnavailable
+    case selectionReadbackUnavailable
     case unsupportedModifiedInput
     case sessionBusy
     case queueOverflowFailure
@@ -151,8 +151,8 @@ extension FieldSessionFailure {
         switch code {
         case VU_SESSION_FAILURE_NONE:
             return nil
-        case VU_SESSION_FAILURE_CARET_CHANGE_REFUSED:
-            return .caretChangeRefused
+        case VU_SESSION_FAILURE_SELECTION_CHANGE_REFUSED:
+            return .selectionChangeRefused
         case VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED:
             return .snapshotAcquisitionFailed
         case VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE:
@@ -161,10 +161,10 @@ extension FieldSessionFailure {
             return .invalidPlanningContext
         case VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH:
             return .deletionReadbackMismatch
-        case VU_SESSION_FAILURE_CARET_READBACK_MISMATCH:
-            return .caretReadbackMismatch
-        case VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE:
-            return .caretReadbackUnavailable
+        case VU_SESSION_FAILURE_SELECTION_READBACK_MISMATCH:
+            return .selectionReadbackMismatch
+        case VU_SESSION_FAILURE_SELECTION_READBACK_UNAVAILABLE:
+            return .selectionReadbackUnavailable
         case VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT:
             return .unsupportedModifiedInput
         case VU_SESSION_FAILURE_SESSION_BUSY:
@@ -207,7 +207,12 @@ public enum HistoryDirection {
 
 public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
-    case setCaret(sessionId: UInt64, operationId: UInt64, utf16Offset: UInt64)
+    case setSelection(
+        sessionId: UInt64,
+        operationId: UInt64,
+        utf16Start: UInt64,
+        utf16Length: UInt64
+    )
     case deleteRange(
         sessionId: UInt64,
         operationId: UInt64,
@@ -242,11 +247,12 @@ extension PlatformRequest {
                 sessionId: raw.session_id,
                 operationId: raw.operation_id
             )
-        case VU_REQUEST_SET_CARET:
-            self = .setCaret(
+        case VU_REQUEST_SET_SELECTION:
+            self = .setSelection(
                 sessionId: raw.session_id,
                 operationId: raw.operation_id,
-                utf16Offset: raw.caret_position
+                utf16Start: raw.range_start,
+                utf16Length: raw.range_length
             )
         case VU_REQUEST_DELETE_RANGE:
             self = .deleteRange(
@@ -299,7 +305,7 @@ enum HistoryStepOutcome {
     case posted(readback: FieldSnapshotOutcome)
 }
 
-public enum CaretChangeOutcome {
+public enum SelectionChangeOutcome {
     case unresolved
     case refusedBeforeChange
     case finished(readback: FieldSnapshotOutcome)
@@ -609,70 +615,35 @@ public final class FieldSession {
         return update
     }
 
-    func replyToCaretChange(
+    func replyToSelectionChange(
         sessionId: UInt64,
         operationId: UInt64,
-        outcome: CaretChangeOutcome
+        outcome: SelectionChangeOutcome
     ) throws -> FieldSessionUpdate {
         guard let handle else { throw SessionError.closedSession }
 
-        var reply = VUCaretChangeReply()
+        var reply = VUSelectionChangeReply()
         reply.session_id = sessionId
         reply.operation_id = operationId
 
         let raw: VUSessionUpdateResult
         switch outcome {
         case .unresolved:
-            reply.outcome = VU_CARET_CHANGE_OUTCOME_UNRESOLVED
-            raw = vu_session_reply_to_caret_change(handle, reply)
+            reply.outcome = VU_SELECTION_CHANGE_OUTCOME_UNRESOLVED
+            raw = vu_session_reply_to_selection_change(handle, reply)
         case .refusedBeforeChange:
-            reply.outcome = VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE
-            raw = vu_session_reply_to_caret_change(handle, reply)
+            reply.outcome = VU_SELECTION_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE
+            raw = vu_session_reply_to_selection_change(handle, reply)
         case .finished(let readback):
-            reply.outcome = VU_CARET_CHANGE_OUTCOME_FINISHED
+            reply.outcome = VU_SELECTION_CHANGE_OUTCOME_FINISHED
 
-            switch readback {
-            case .acquisitionFailed:
-                reply.readback_outcome = VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED
-                raw = vu_session_reply_to_caret_change(handle, reply)
-            case .targetUnavailable:
-                reply.readback_outcome = VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE
-                raw = vu_session_reply_to_caret_change(handle, reply)
-            case .available(let text, let selection):
-                guard let start = UInt64(exactly: selection.location),
-                    let length = UInt64(exactly: selection.length)
-                else {
-                    return try replyToCaretChange(
-                        sessionId: sessionId,
-                        operationId: operationId,
-                        outcome: .finished(readback: .acquisitionFailed)
-                    )
-                }
-
-                reply.readback_outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
-
-                raw = Array(text.utf16).withUnsafeBufferPointer { buffer in
-                    reply.readback = VUFieldSnapshot(
-                        text: buffer.baseAddress,
-                        text_len: buffer.count,
-                        selection: VUSelection(start: start, length: length)
-                    )
-                    return vu_session_reply_to_caret_change(handle, reply)
-                }
+            return try replyWithReadback(readback) { handle, status, snapshot in
+                reply.readback_outcome = status
+                reply.readback = snapshot
+                return vu_session_reply_to_selection_change(handle, reply)
             }
         }
         defer { vu_owned_session_update_free(raw.update) }
-
-        // A rejected payload leaves this operation waiting for a valid reply.
-        if raw.status == VU_STATUS_INVALID_SNAPSHOT,
-            case .finished(readback: .available) = outcome
-        {
-            return try replyToCaretChange(
-                sessionId: sessionId,
-                operationId: operationId,
-                outcome: .finished(readback: .acquisitionFailed)
-            )
-        }
 
         guard raw.status == VU_STATUS_OK else {
             if raw.status == VU_STATUS_INVALID_HANDLE {
@@ -739,9 +710,10 @@ func decodeUserFacingNotice(_ raw: VUUserFacingNotice) throws
             UserFacingError.inputQueueOverflow(limit: raw.queue_limit)
         )
     case (
-        VU_USER_NOTICE_TYPE_ERROR, VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
+        VU_USER_NOTICE_TYPE_ERROR,
+        VU_USER_NOTICE_ERROR_SELECTION_READBACK_MISMATCH
     ):
-        return UserFacingNotice.error(UserFacingError.caretReadbackMismatch)
+        return UserFacingNotice.error(UserFacingError.selectionReadbackMismatch)
 
     default:
         throw SessionError.invalidUserFacingNotice

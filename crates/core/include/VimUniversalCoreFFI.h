@@ -17,7 +17,7 @@ extern "C" {
 #define VU_STATUS_INVALID_KEY_INPUT 6U
 #define VU_STATUS_INVALID_FIELD_INPUT_FACTS 7U
 #define VU_STATUS_INVALID_SNAPSHOT_REPLY 8U
-#define VU_STATUS_INVALID_CARET_CHANGE_REPLY 9U
+#define VU_STATUS_INVALID_SELECTION_CHANGE_REPLY 9U
 #define VU_STATUS_INVALID_INPUT_DELIVERY_REPLY 10U
 #define VU_STATUS_INVALID_HISTORY_STEP_REPLY 11U
 
@@ -47,7 +47,7 @@ typedef uint64_t VUSessionHandle;
 #define VU_USER_NOTICE_TYPE_ERROR 2U
 
 #define VU_USER_NOTICE_WARNING_UNSUPPORTED_COMMAND 1U
-#define VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH 1U
+#define VU_USER_NOTICE_ERROR_SELECTION_READBACK_MISMATCH 1U
 #define VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW 2U
 
 /**
@@ -85,7 +85,7 @@ typedef struct {
 } VUOwnedUiState;
 
 #define VU_REQUEST_READ_FIELD_SNAPSHOT 0U
-#define VU_REQUEST_SET_CARET 1U
+#define VU_REQUEST_SET_SELECTION 1U
 #define VU_REQUEST_DISCARD_INPUTS 2U
 #define VU_REQUEST_DELIVER_INPUTS 3U
 #define VU_REQUEST_DELETE_RANGE 4U
@@ -106,26 +106,24 @@ typedef struct {
   // Echo this ID in the reply. Zero for DISCARD_INPUTS.
   uint64_t operation_id;
 
-  // UTF-16 offset for SET_CARET. Zero for all other requests.
-  uint64_t caret_position;
-
   // Ordered input IDs for DISCARD_INPUTS and DELIVER_INPUTS.
   // Valid until the owning update is freed.
   const uint64_t *input_ids;
   size_t input_ids_len;
 
-  // Start and length in UTF-16 code units for DELETE_RANGE. Zero otherwise.
+  // UTF-16 range for SET_SELECTION and DELETE_RANGE. Zero otherwise.
+  // SET_SELECTION with length zero places the caret at range_start.
   uint64_t range_start;
   uint64_t range_length;
 } VUPlatformRequest;
 
 #define VU_SESSION_FAILURE_NONE 0U
-#define VU_SESSION_FAILURE_CARET_CHANGE_REFUSED 1U
+#define VU_SESSION_FAILURE_SELECTION_CHANGE_REFUSED 1U
 #define VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED 2U
 #define VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE 3U
 #define VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT 4U
-#define VU_SESSION_FAILURE_CARET_READBACK_MISMATCH 5U
-#define VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE 6U
+#define VU_SESSION_FAILURE_SELECTION_READBACK_MISMATCH 5U
+#define VU_SESSION_FAILURE_SELECTION_READBACK_UNAVAILABLE 6U
 #define VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT 7U
 #define VU_SESSION_FAILURE_SESSION_BUSY 8U
 #define VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE 9U
@@ -233,9 +231,9 @@ typedef struct {
   VUFieldSnapshot snapshot;
 } VUFieldSnapshotReply;
 
-#define VU_CARET_CHANGE_OUTCOME_FINISHED 0U
-#define VU_CARET_CHANGE_OUTCOME_UNRESOLVED 1U
-#define VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE 2U
+#define VU_SELECTION_CHANGE_OUTCOME_FINISHED 0U
+#define VU_SELECTION_CHANGE_OUTCOME_UNRESOLVED 1U
+#define VU_SELECTION_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE 2U
 
 typedef struct {
   uint64_t session_id;
@@ -243,7 +241,7 @@ typedef struct {
   uint32_t outcome;
   uint32_t readback_outcome;
   VUFieldSnapshot readback;
-} VUCaretChangeReply;
+} VUSelectionChangeReply;
 
 typedef struct {
   uint64_t session_id;
@@ -284,14 +282,14 @@ VUSessionUpdateResult vu_session_reply_to_snapshot(VUSessionHandle handle,
                                                    VUFieldSnapshotReply reply);
 
 /**
- * Echo the session and operation IDs from the SET_CARET request.
+ * Echo the session and operation IDs from the SET_SELECTION request.
  * Only FINISHED with AVAILABLE readback borrows the snapshot text. Keep its
  * UTF-16 storage readable and unchanged until this call returns.
  * Free result.update once with vu_owned_session_update_free on every result.
  */
 VUSessionUpdateResult
-vu_session_reply_to_caret_change(VUSessionHandle handle,
-                                 VUCaretChangeReply reply);
+vu_session_reply_to_selection_change(VUSessionHandle handle,
+                                     VUSelectionChangeReply reply);
 
 /**
  * Report the field's text and selection after a deletion attempt. Copy

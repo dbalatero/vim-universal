@@ -26,9 +26,9 @@ extension UserFacingNotice {
             message = String(
                 localized: "Command “\(command)” isn’t supported yet"
             )
-        case .error(.caretReadbackMismatch):
-            code = VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
-            message = String(localized: "Couldn’t verify cursor position")
+        case .error(.selectionReadbackMismatch):
+            code = VU_USER_NOTICE_ERROR_SELECTION_READBACK_MISMATCH
+            message = String(localized: "Couldn’t verify the selection")
         case .error(.inputQueueOverflow(let limit)):
             code = VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW
             message = String(localized: "Input queue full (limit \(limit))")

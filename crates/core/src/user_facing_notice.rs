@@ -17,14 +17,14 @@ impl UserFacingNotice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserFacingError {
-    CaretReadbackMismatch,
+    SelectionReadbackMismatch,
     InputQueueOverflow { limit: u32 },
 }
 
 impl UserFacingError {
     pub fn code(&self) -> u32 {
         match self {
-            Self::CaretReadbackMismatch => 1,
+            Self::SelectionReadbackMismatch => 1,
             Self::InputQueueOverflow { .. } => 2,
         }
     }
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn error_codes_are_stable_across_payloads() {
-        let mismatch = UserFacingError::CaretReadbackMismatch;
+        let mismatch = UserFacingError::SelectionReadbackMismatch;
         assert_eq!(UserFacingNotice::Error(mismatch).code(), 1);
 
         for limit in [1, 64] {

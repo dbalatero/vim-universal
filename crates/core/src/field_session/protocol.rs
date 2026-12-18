@@ -98,10 +98,12 @@ pub(crate) enum PlatformRequest {
         session_id: FieldSessionId,
         operation_id: OperationId,
     },
-    SetCaret {
+    /// Set a UTF-16 range. A zero length places the caret at `start`.
+    SetSelection {
         session_id: FieldSessionId,
         operation_id: OperationId,
-        position: Utf16Offset,
+        start: Utf16Offset,
+        length: u64,
     },
     /// Delete `length` UTF-16 code units beginning at `start`.
     DeleteRange {
@@ -159,13 +161,13 @@ pub struct HistoryStepReply<'text> {
     pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
 }
 
-pub struct CaretChangeReply<'text> {
+pub struct SelectionChangeReply<'text> {
     pub session_id: FieldSessionId,
     pub operation_id: OperationId,
-    pub outcome: CaretChangeOutcome<'text>,
+    pub outcome: SelectionChangeOutcome<'text>,
 }
 
-pub enum CaretChangeOutcome<'text> {
+pub enum SelectionChangeOutcome<'text> {
     /// The adapter refused the request before changing the field.
     RefusedBeforeChange,
 
@@ -198,10 +200,10 @@ pub(crate) struct InputDeliveryReply {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldSessionFailure {
-    /// The adapter refused the caret change before making any change,
+    /// The adapter refused the selection change before making any change,
     /// for example because the field became read-only or no safe
     /// selection-setting mechanism was available.
-    CaretChangeRefused,
+    SelectionChangeRefused,
 
     /// The adapter could not acquire usable field text and selection,
     /// for example because a platform read failed or returned incomplete
@@ -217,14 +219,14 @@ pub enum FieldSessionFailure {
 
     /// The attempt finished, but observed text or selection differed
     /// from the expected result, such as after an external edit.
-    CaretReadbackMismatch,
+    SelectionReadbackMismatch,
 
     /// The observed text or selection differs from the planned deletion.
     DeletionReadbackMismatch,
 
     /// The attempt finished, but the adapter could not obtain usable
-    /// readback, so Rust cannot verify the resulting text and caret.
-    CaretReadbackUnavailable,
+    /// readback, so Rust cannot verify the resulting text and selection.
+    SelectionReadbackUnavailable,
 
     /// Normal-mode input used a modifier combination this slice
     /// does not interpret.
