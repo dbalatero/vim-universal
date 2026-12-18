@@ -143,7 +143,8 @@ private struct StatuslineView: View {
             ("NORMAL", Color(red: 129 / 255, green: 175 / 255, blue: 250 / 255))
         case .insert:
             ("INSERT", Color(red: 151 / 255, green: 219 / 255, blue: 142 / 255))
-        // case .visual: ("VISUAL", Color(red: 206/255, green: 158/255, blue: 252/255))
+        case .visual:
+            ("VISUAL", Color(red: 206 / 255, green: 158 / 255, blue: 252 / 255))
         }
     }
 }
@@ -179,7 +180,7 @@ final class FieldStatusline {
 
         // A caret mismatch retires the session in Insert with an error.
         let hasNotice = state?.notice != nil
-        guard state?.mode == .normal || hasNotice else {
+        guard let state, state.mode != .insert || hasNotice else {
             fieldBounds = nil
             panel.orderOut(nil)
             return
