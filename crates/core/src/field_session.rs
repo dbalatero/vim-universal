@@ -1,14 +1,10 @@
 mod execution;
+pub(crate) mod protocol;
 
 use execution::{
     FieldExecutionState, FieldOperationPurpose, PendingFieldRequest,
 };
-use std::collections::VecDeque;
-use std::ops::Range;
-
-use icu_segmenter::GraphemeClusterSegmenter;
-
-use crate::field_session_protocol::{
+use protocol::{
     CaretChangeOutcome, CaretChangeReply, DeletionReply, FieldInputFacts,
     FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
     FieldSnapshotFailure, FieldSnapshotReply, HistoryDirection,
@@ -16,6 +12,11 @@ use crate::field_session_protocol::{
     KeyHandlingDecision, KeyResponse, Mode, OperationId, PlatformRequest,
     UiState,
 };
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use icu_segmenter::GraphemeClusterSegmenter;
+
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
@@ -1193,7 +1194,7 @@ pub(crate) mod test_support;
 mod tests {
     use super::test_support::{char_input, supported_field_facts};
     use super::*;
-    use crate::field_session_protocol::CompositionState;
+    use crate::field_session::protocol::CompositionState;
     use crate::key::Modifiers;
     use crate::motion::FindLanding;
 
@@ -3343,7 +3344,7 @@ mod tests {
 
         #[test]
         fn later_typing_waits_for_pending_insert_delivery() {
-            use crate::field_session_protocol::{
+            use crate::field_session::protocol::{
                 InputDeliveryOutcome, InputDeliveryReply,
             };
 
@@ -5681,7 +5682,7 @@ mod tests {
     mod handle_snapshot_reply {
         use super::*;
         use crate::{
-            field_session_protocol::FieldSnapshotFailure,
+            field_session::protocol::FieldSnapshotFailure,
             field_snapshot::FieldSnapshot, motion::FindDirection,
             pending_command::VimMotion,
         };

@@ -1,5 +1,5 @@
 use crate::{
-    field_session_protocol::HistoryDirection,
+    field_session::protocol::HistoryDirection,
     key::{
         Key::{Character as Char, Escape},
         VimKey,

@@ -1,5 +1,5 @@
+use super::protocol::CompositionState;
 use super::*;
-use crate::field_session_protocol::CompositionState;
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Modifiers;
 use std::ops::Range;
