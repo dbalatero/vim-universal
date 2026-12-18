@@ -7,7 +7,7 @@
 use icu_properties::CodePointSetData;
 use icu_properties::props::{ExtendedPictographic, RegionalIndicator};
 use icu_segmenter::GraphemeClusterSegmenter;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use crate::field_snapshot::FieldSnapshot;
 
@@ -163,6 +163,34 @@ impl PairTextObject {
             _ => None,
         }
     }
+}
+
+pub(super) fn characterwise_range(
+    text: &[u16],
+    origin: Utf16Offset,
+    destination: Utf16Offset,
+    endpoint: MotionEndpoint,
+) -> Range<usize> {
+    // origin and destination can be either something like (0, 4) or (4, 0)
+    // depending on direction, so we have to figure out which is the lower
+    // or upper value
+    let lower = origin.0.min(destination.0);
+    let upper = origin.0.max(destination.0);
+
+    let end = match endpoint {
+        MotionEndpoint::Exclusive => upper,
+        MotionEndpoint::Inclusive => {
+            let tail = &text[upper as usize..];
+            let width = GraphemeClusterSegmenter::new()
+                .segment_utf16(tail)
+                .nth(1) // grab the next boundary after `upper` position
+                .unwrap_or(0); // 0 if we're at EOF
+
+            upper + width as u64
+        }
+    };
+
+    (lower as usize)..(end as usize)
 }
 
 /// Returns the characterwise, end-exclusive object range in UTF-16 units.
