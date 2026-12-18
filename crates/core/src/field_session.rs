@@ -5,11 +5,11 @@ use execution::{
     FieldExecutionState, FieldOperationPurpose, PendingFieldRequest,
 };
 use protocol::{
-    CaretChangeOutcome, CaretChangeReply, DeletionReply, FieldInputFacts,
-    FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
-    FieldSnapshotFailure, FieldSnapshotReply, HistoryDirection,
-    HistoryStepReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
-    KeyHandlingDecision, KeyResponse, Mode, OperationId, PlatformRequest,
+    DeletionReply, FieldInputFacts, FieldSessionFailure, FieldSessionId,
+    FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
+    HistoryDirection, HistoryStepReply, InputDeliveryOutcome,
+    InputDeliveryReply, InputId, KeyHandlingDecision, KeyResponse, Mode,
+    OperationId, PlatformRequest, SelectionChangeOutcome, SelectionChangeReply,
     UiState,
 };
 use std::collections::VecDeque;
@@ -308,7 +308,7 @@ impl FieldSession {
             }
             FieldOperationPurpose::RestoreCaretAfterEdit => {
                 unreachable!(
-                    "restoring the caret after edit only requests SetCaret"
+                    "restoring the caret after edit only requests SetSelection"
                 )
             }
         }
@@ -324,9 +324,10 @@ impl FieldSession {
 
                 match destination {
                     Ok(position) => {
-                        let request = self.request_caret_change(
+                        let request = self.request_selection_change(
                             FieldOperationPurpose::EnterNormalMode,
                             position,
+                            0,
                             snapshot.text(),
                         );
 
@@ -419,9 +420,10 @@ impl FieldSession {
                 };
 
                 let request = match &command {
-                    VimCommand::Move(_) => self.request_caret_change(
+                    VimCommand::Move(_) => self.request_selection_change(
                         FieldOperationPurpose::ExecuteCommand(command),
                         range.destination,
+                        0,
                         text,
                     ),
                     VimCommand::Operate { operator, .. } => {
@@ -436,11 +438,12 @@ impl FieldSession {
                             if let Some(position) = caret
                                 && position.0 != snapshot.selection().start()
                             {
-                                self.request_caret_change(
+                                self.request_selection_change(
                                     FieldOperationPurpose::ExecuteCommand(
                                         command,
                                     ),
                                     position,
+                                    0,
                                     text,
                                 )
                             } else {
@@ -511,106 +514,79 @@ impl FieldSession {
         }
     }
 
-    pub fn handle_caret_change_reply(
+    pub fn handle_selection_change_reply(
         &mut self,
-        reply: CaretChangeReply<'_>,
+        reply: SelectionChangeReply<'_>,
     ) -> FieldSessionUpdate {
-        let mut failure = None;
-        let mut requests = Vec::new();
+        let Some(PendingFieldRequest::SelectionChange {
+            operation_id,
+            expected_start,
+            expected_length,
+            planning_text,
+            purpose,
+        }) = self.execution.pending_request()
+        else {
+            return self.empty_update();
+        };
 
-        if !self.is_retired()
-            && self.matches_caret_change_request(
-                reply.session_id,
-                reply.operation_id,
-            )
-            && let Some(PendingFieldRequest::CaretChange {
-                expected_position,
-                planning_text,
-                purpose,
-                ..
-            }) = self.execution.pending_request()
+        if self.is_retired()
+            || reply.session_id != self.id
+            || reply.operation_id != *operation_id
         {
-            match reply.outcome {
-                CaretChangeOutcome::Unresolved => {}
-                CaretChangeOutcome::Finished { readback } => {
-                    let verification = match readback {
-                        Ok(snapshot)
-                            if snapshot.text() == planning_text.as_slice()
-                                && snapshot.selection().start()
-                                    == expected_position.0
-                                && snapshot.selection().length() == 0 =>
-                        {
-                            Ok(())
-                        }
-                        Ok(_) => {
-                            // Usable readback, but we are not matching the
-                            // if booleans above (wrong result)
-                            Err(FieldSessionFailure::CaretReadbackMismatch)
-                        }
-                        Err(_) => {
-                            Err(FieldSessionFailure::CaretReadbackUnavailable)
-                        }
+            return self.empty_update();
+        }
+
+        let readback = match reply.outcome {
+            SelectionChangeOutcome::Unresolved => return self.empty_update(),
+            SelectionChangeOutcome::RefusedBeforeChange => {
+                let failure = FieldSessionFailure::SelectionChangeRefused;
+                // After overflow we need a verified readback to resume input.
+                if self.execution.is_input_suspended() {
+                    return FieldSessionUpdate {
+                        failure: Some(failure),
+                        ..self.retire()
                     };
-
-                    match verification {
-                        Ok(()) => {
-                            match purpose {
-                                FieldOperationPurpose::EnterNormalMode => {
-                                    self.mode = Mode::Normal
-                                }
-                                // A change can finish with just a caret move.
-                                FieldOperationPurpose::ExecuteCommand(
-                                    VimCommand::Operate {
-                                        operator: VimOperator::Change,
-                                        ..
-                                    },
-                                ) => self.mode = Mode::Insert,
-                                _ => {}
-                            }
-
-                            return self.finish_operation();
-                        }
-                        Err(reason) => {
-                            // TODO(VIM-40): Reconcile readback failures when safe
-                            let notice = match reason {
-                                FieldSessionFailure::CaretReadbackMismatch => {
-                                    Some(UserFacingNotice::Error(
-                                        UserFacingError::CaretReadbackMismatch,
-                                    ))
-                                }
-                                _ => None,
-                            };
-                            return FieldSessionUpdate {
-                                failure: Some(reason),
-                                ..self.retire_with_notice(notice)
-                            };
-                        }
-                    }
                 }
-
-                CaretChangeOutcome::RefusedBeforeChange => {
-                    if self.execution.is_input_suspended() {
-                        // After overflow, a refusal gives us no caret readback
-                        // to verify, so retire the session and let keys pass
-                        // through until focus changes.
-                        self.retire();
-                    } else {
-                        // An ordinary refusal leaves the session ready for the
-                        // next command.
-                        self.execution.reset();
-                    }
-
-                    failure = Some(FieldSessionFailure::CaretChangeRefused);
-                    requests.extend(self.discard_queued_inputs());
-                }
+                return self.fail_operation(failure);
             }
+            SelectionChangeOutcome::Finished { readback } => readback,
+        };
+
+        // TODO(VIM-40): Reconcile readback failures when safe.
+        let Ok(snapshot) = readback else {
+            return FieldSessionUpdate {
+                failure: Some(
+                    FieldSessionFailure::SelectionReadbackUnavailable,
+                ),
+                ..self.retire()
+            };
+        };
+
+        let observed = snapshot.selection();
+        if snapshot.text() != planning_text.as_slice()
+            || observed.start() != expected_start.0
+            || observed.length() != *expected_length
+        {
+            let notice = UserFacingNotice::Error(
+                UserFacingError::SelectionReadbackMismatch,
+            );
+            return FieldSessionUpdate {
+                failure: Some(FieldSessionFailure::SelectionReadbackMismatch),
+                ..self.retire_with_notice(Some(notice))
+            };
         }
 
-        FieldSessionUpdate {
-            ui_state: self.ui_state(),
-            requests,
-            failure,
+        match purpose {
+            FieldOperationPurpose::EnterNormalMode => self.mode = Mode::Normal,
+            // A change can finish with just a caret move.
+            FieldOperationPurpose::ExecuteCommand(VimCommand::Operate {
+                operator: VimOperator::Change,
+                ..
+            }) => self.mode = Mode::Insert,
+            _ => {}
         }
+
+        self.finish_operation()
     }
 
     pub fn handle_history_step_reply(
@@ -633,9 +609,10 @@ impl FieldSession {
                 let selection = snapshot.selection();
 
                 if reply.posted && selection.length() > 0 {
-                    let request = self.request_caret_change(
+                    let request = self.request_selection_change(
                         FieldOperationPurpose::RestoreCaretAfterEdit,
                         Utf16Offset(selection.start()),
+                        0,
                         snapshot.text(),
                     );
 
@@ -683,9 +660,10 @@ impl FieldSession {
                 if let Some(target) = *caret_after_deletion
                     && target != *expected_caret
                 {
-                    let request = self.request_caret_change(
+                    let request = self.request_selection_change(
                         FieldOperationPurpose::RestoreCaretAfterEdit,
                         target,
+                        0,
                         snapshot.text(),
                     );
 
@@ -870,19 +848,6 @@ impl FieldSession {
             )
     }
 
-    fn matches_caret_change_request(
-        &self,
-        session_id: FieldSessionId,
-        operation_id: OperationId,
-    ) -> bool {
-        session_id == self.id
-            && self.execution.operation_id() == Some(operation_id)
-            && matches!(
-                self.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange { .. })
-            )
-    }
-
     fn handle_idle_normal_key(&mut self, key: VimKey) -> KeyResponse {
         let parsed = self.pending_command.handle_key(key);
 
@@ -911,7 +876,7 @@ impl FieldSession {
 
         let platform_requests = match parsed {
             VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
-            // Keep the existing warning until the adapter can set selections.
+            // Keep the existing warning until Visual entry is implemented.
             VimParseResult::Complete(VimCommand::EnterVisualMode) => {
                 self.warn(UserFacingWarning::UnsupportedCommand {
                     command: UnsupportedCommand::VisualMode,
@@ -1073,26 +1038,30 @@ impl FieldSession {
         }
     }
 
-    fn request_caret_change(
+    fn request_selection_change(
         &mut self,
         purpose: FieldOperationPurpose,
-        position: Utf16Offset,
+        start: Utf16Offset,
+        length: u64,
         planning_text: &[u16],
     ) -> PlatformRequest {
         let operation_id = self.allocate_operation_id();
 
-        self.execution
-            .set_pending_request(PendingFieldRequest::CaretChange {
+        self.execution.set_pending_request(
+            PendingFieldRequest::SelectionChange {
                 operation_id,
                 purpose,
-                expected_position: position,
+                expected_start: start,
+                expected_length: length,
                 planning_text: planning_text.to_vec(),
-            });
+            },
+        );
 
-        PlatformRequest::SetCaret {
+        PlatformRequest::SetSelection {
             session_id: self.id,
             operation_id,
-            position,
+            start,
+            length,
         }
     }
 }
@@ -1249,10 +1218,11 @@ mod tests {
             });
             assert!(matches!(
                 update.requests.as_slice(),
-                [PlatformRequest::SetCaret {
+                [PlatformRequest::SetSelection {
                     session_id: FieldSessionId(1),
                     operation_id: OperationId(1),
-                    position: Utf16Offset(1),
+                    start: Utf16Offset(1),
+                    length: 0,
                 }]
             ));
             session
@@ -1467,15 +1437,16 @@ mod tests {
             let text: Vec<u16> = "abc".encode_utf16().collect();
             let mut session = awaiting_entry_caret(&text);
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::RefusedBeforeChange,
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                });
 
             assert_insert_update(
                 &update,
-                Some(FieldSessionFailure::CaretChangeRefused),
+                Some(FieldSessionFailure::SelectionChangeRefused),
             );
             assert!(!session.is_retired());
             assert!(matches!(session.execution, FieldExecutionState::Idle));
@@ -1489,13 +1460,14 @@ mod tests {
                 }]
             ));
 
-            let stale = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-                },
-            });
+            let stale =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                    },
+                });
 
             assert_insert_update(&stale, None);
             assert_eq!(session.execution.operation_id(), Some(OperationId(2)));
@@ -1509,46 +1481,48 @@ mod tests {
                 (
                     "wrong caret",
                     Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
-                    FieldSessionFailure::CaretReadbackMismatch,
+                    FieldSessionFailure::SelectionReadbackMismatch,
                 ),
                 (
                     "changed text",
                     Ok(FieldSnapshot::new(&changed_text, 1, 0).unwrap()),
-                    FieldSessionFailure::CaretReadbackMismatch,
+                    FieldSessionFailure::SelectionReadbackMismatch,
                 ),
                 (
                     "selection remains",
                     Ok(FieldSnapshot::new(&text, 1, 1).unwrap()),
-                    FieldSessionFailure::CaretReadbackMismatch,
+                    FieldSessionFailure::SelectionReadbackMismatch,
                 ),
                 (
                     "unavailable",
                     Err(FieldSnapshotFailure::AcquisitionFailed),
-                    FieldSessionFailure::CaretReadbackUnavailable,
+                    FieldSessionFailure::SelectionReadbackUnavailable,
                 ),
             ] {
                 let mut session = awaiting_entry_caret(&text);
 
-                let update =
-                    session.handle_caret_change_reply(CaretChangeReply {
+                let update = session.handle_selection_change_reply(
+                    SelectionChangeReply {
                         session_id: FieldSessionId(1),
                         operation_id: OperationId(1),
-                        outcome: CaretChangeOutcome::Finished { readback },
-                    });
+                        outcome: SelectionChangeOutcome::Finished { readback },
+                    },
+                );
 
                 assert_insert_update(&update, Some(expected));
                 assert!(session.is_retired(), "{name}");
 
-                let late_success =
-                    session.handle_caret_change_reply(CaretChangeReply {
+                let late_success = session.handle_selection_change_reply(
+                    SelectionChangeReply {
                         session_id: FieldSessionId(1),
                         operation_id: OperationId(1),
-                        outcome: CaretChangeOutcome::Finished {
+                        outcome: SelectionChangeOutcome::Finished {
                             readback: Ok(
                                 FieldSnapshot::new(&text, 1, 0).unwrap()
                             ),
                         },
-                    });
+                    },
+                );
 
                 assert_insert_update(&late_success, None);
             }
@@ -1566,12 +1540,13 @@ mod tests {
                 };
                 let operation_id = session.execution.operation_id();
                 if awaiting_caret {
-                    let update =
-                        session.handle_caret_change_reply(CaretChangeReply {
+                    let update = session.handle_selection_change_reply(
+                        SelectionChangeReply {
                             session_id: FieldSessionId(1),
                             operation_id: OperationId(1),
-                            outcome: CaretChangeOutcome::Unresolved,
-                        });
+                            outcome: SelectionChangeOutcome::Unresolved,
+                        },
+                    );
                     assert_insert_update(&update, None);
                 }
 
@@ -1600,24 +1575,26 @@ mod tests {
 
                     assert!(matches!(
                         planned.requests.as_slice(),
-                        [PlatformRequest::SetCaret {
+                        [PlatformRequest::SetSelection {
                             operation_id: OperationId(1),
-                            position: Utf16Offset(1),
+                            start: Utf16Offset(1),
+                            length: 0,
                             ..
                         }]
                     ));
                 }
 
-                let update =
-                    session.handle_caret_change_reply(CaretChangeReply {
+                let update = session.handle_selection_change_reply(
+                    SelectionChangeReply {
                         session_id: FieldSessionId(1),
                         operation_id: OperationId(1),
-                        outcome: CaretChangeOutcome::Finished {
+                        outcome: SelectionChangeOutcome::Finished {
                             readback: Ok(
                                 FieldSnapshot::new(&text, 1, 0).unwrap()
                             ),
                         },
-                    });
+                    },
+                );
 
                 assert_eq!(update.ui_state.mode, Mode::Normal);
                 assert_eq!(update.failure, None);
@@ -1684,16 +1661,17 @@ mod tests {
                 (FieldSessionId(99), OperationId(1)),
                 (FieldSessionId(1), OperationId(0)),
             ] {
-                let update =
-                    session.handle_caret_change_reply(CaretChangeReply {
+                let update = session.handle_selection_change_reply(
+                    SelectionChangeReply {
                         session_id,
                         operation_id,
-                        outcome: CaretChangeOutcome::Finished {
+                        outcome: SelectionChangeOutcome::Finished {
                             readback: Ok(
                                 FieldSnapshot::new(&text, 1, 0).unwrap()
                             ),
                         },
-                    });
+                    },
+                );
 
                 assert_insert_update(&update, None);
                 assert_eq!(
@@ -1702,13 +1680,14 @@ mod tests {
                 );
             }
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-                },
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                    },
+                });
 
             assert_eq!(update.ui_state.mode, Mode::Normal);
             assert_eq!(update.failure, None);
@@ -1943,7 +1922,7 @@ mod tests {
         }
 
         #[test]
-        fn escape_enters_normal_only_after_verified_caret_change() {
+        fn escape_enters_normal_only_after_verified_selection_change() {
             let mut session = FieldSession::new(FieldSessionId(1));
             let mut field = FakeField::from_marked_text("ab|c");
 
@@ -1981,10 +1960,11 @@ mod tests {
             assert_eq!(field.marked_text(), "ab|c");
             assert!(matches!(
                 update.requests.as_slice(),
-                [PlatformRequest::SetCaret {
+                [PlatformRequest::SetSelection {
                     session_id: FieldSessionId(1),
                     operation_id: OperationId(1),
-                    position: Utf16Offset(1),
+                    start: Utf16Offset(1),
+                    length: 0,
                 }]
             ));
 
@@ -2303,17 +2283,18 @@ mod tests {
         }
 
         #[test]
-        fn refused_caret_change_discards_queued_input() {
+        fn refused_selection_change_discards_queued_input() {
             let mut session = normal_session();
             let mut field = FakeField::from_marked_text("|one two");
             let first = press_char(&mut session, 1, 'w');
             let snapshot = first.update.requests.into_iter().next().unwrap();
             let planned = field.fulfill(&mut session, snapshot);
             let [
-                PlatformRequest::SetCaret {
+                PlatformRequest::SetSelection {
                     session_id,
                     operation_id,
-                    position,
+                    start,
+                    length: 0,
                 },
             ] = planned.requests.as_slice()
             else {
@@ -2322,32 +2303,34 @@ mod tests {
             let queued = press_char(&mut session, 2, 'w');
             assert_eq!(queued.decision, KeyHandlingDecision::Defer);
 
-            let refused = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: *session_id,
-                operation_id: *operation_id,
-                outcome: CaretChangeOutcome::RefusedBeforeChange,
-            });
+            let refused =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: *session_id,
+                    operation_id: *operation_id,
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                });
 
             assert_eq!(
                 refused.failure,
-                Some(FieldSessionFailure::CaretChangeRefused)
+                Some(FieldSessionFailure::SelectionChangeRefused)
             );
             assert_only_discard(&refused, InputId(2));
             assert!(session.queued_inputs.is_empty());
             assert_eq!(field.marked_text(), "|one two");
 
-            let late = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: *session_id,
-                operation_id: *operation_id,
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(
-                        &field.text,
-                        position.0,
-                        0,
-                    )
-                    .unwrap()),
-                },
-            });
+            let late =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: *session_id,
+                    operation_id: *operation_id,
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(
+                            &field.text,
+                            start.0,
+                            0,
+                        )
+                        .unwrap()),
+                    },
+                });
             assert_unchanged_update(&late);
         }
 
@@ -2634,7 +2617,7 @@ mod tests {
                 .requests
                 .try_into()
                 .expect("the original w should request one caret move");
-            assert!(matches!(caret, PlatformRequest::SetCaret { .. }));
+            assert!(matches!(caret, PlatformRequest::SetSelection { .. }));
             assert_input_suspended(&mut session, overflow_id + 2);
 
             let completed = field.fulfill(&mut session, caret);
@@ -2675,7 +2658,7 @@ mod tests {
         }
 
         #[test]
-        fn refused_caret_change_after_overflow_retires_session() {
+        fn refused_selection_change_after_overflow_retires_session() {
             let mut session = normal_session();
             let mut field = FakeField::from_marked_text("|one two");
             let first = press_char(&mut session, 1, 'w');
@@ -2687,7 +2670,7 @@ mod tests {
                 .expect("w should request a snapshot");
             let planned = field.fulfill(&mut session, snapshot);
             let [
-                PlatformRequest::SetCaret {
+                PlatformRequest::SetSelection {
                     session_id,
                     operation_id,
                     ..
@@ -2703,15 +2686,16 @@ mod tests {
                 Some(FieldSessionFailure::QueueOverflowFailure)
             );
 
-            let refused = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: *session_id,
-                operation_id: *operation_id,
-                outcome: CaretChangeOutcome::RefusedBeforeChange,
-            });
+            let refused =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: *session_id,
+                    operation_id: *operation_id,
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                });
 
             assert_eq!(
                 refused.failure,
-                Some(FieldSessionFailure::CaretChangeRefused)
+                Some(FieldSessionFailure::SelectionChangeRefused)
             );
             assert!(refused.requests.is_empty());
             assert!(
@@ -2739,8 +2723,9 @@ mod tests {
             let planned = field.fulfill(&mut session, snapshot);
             let Ok(
                 [
-                    caret_move @ PlatformRequest::SetCaret {
-                        operation_id, ..
+                    caret_move @ PlatformRequest::SetSelection {
+                        operation_id,
+                        ..
                     },
                 ],
             ) = <[PlatformRequest; 1]>::try_from(planned.requests)
@@ -2758,7 +2743,7 @@ mod tests {
             assert!(
                 matches!(
                     session.execution.pending_request(),
-                    Some(PendingFieldRequest::CaretChange {
+                    Some(PendingFieldRequest::SelectionChange {
                         operation_id: pending,
                         ..
                     }) if *pending == operation_id
@@ -2778,7 +2763,7 @@ mod tests {
             assert!(
                 !completion.requests.iter().any(|request| matches!(
                     request,
-                    PlatformRequest::SetCaret { .. }
+                    PlatformRequest::SetSelection { .. }
                 )),
                 "completion must not dispatch a second caret move"
             );
@@ -4117,16 +4102,17 @@ mod tests {
             assert!(
                 matches!(
                     planned.requests.as_slice(),
-                    [PlatformRequest::SetCaret {
-                        position: Utf16Offset(4),
+                    [PlatformRequest::SetSelection {
+                        start: Utf16Offset(4),
+                        length: 0,
                         ..
                     }]
                 ),
                 "expected cc to move past the indentation, got {:?}",
                 planned.requests
             );
-            let [set_caret] = planned.requests.try_into().unwrap();
-            let resumed = field.fulfill(&mut session, set_caret);
+            let [set_selection] = planned.requests.try_into().unwrap();
+            let resumed = field.fulfill(&mut session, set_selection);
 
             assert_eq!(field.marked_text(), "    |");
             assert_eq!(resumed.ui_state.mode, Mode::Insert);
@@ -4263,8 +4249,9 @@ mod tests {
             assert!(
                 matches!(
                     deleted.requests.as_slice(),
-                    [PlatformRequest::SetCaret {
-                        position: Utf16Offset(5),
+                    [PlatformRequest::SetSelection {
+                        start: Utf16Offset(5),
+                        length: 0,
                         ..
                     }]
                 ),
@@ -4272,8 +4259,8 @@ mod tests {
                 deleted.requests
             );
 
-            let [set_caret] = deleted.requests.try_into().unwrap();
-            let finished = field.fulfill(&mut session, set_caret);
+            let [set_selection] = deleted.requests.try_into().unwrap();
+            let finished = field.fulfill(&mut session, set_selection);
 
             assert_eq!(field.marked_text(), "one\nt|hree");
             assert_eq!(finished.failure, None);
@@ -4304,8 +4291,9 @@ mod tests {
             assert_eq!(field.marked_text(), "one|");
 
             let [
-                set_caret @ PlatformRequest::SetCaret {
-                    position: Utf16Offset(1),
+                set_selection @ PlatformRequest::SetSelection {
+                    start: Utf16Offset(1),
+                    length: 0,
                     ..
                 },
             ]: [_; 1] = deleted.requests.try_into().unwrap()
@@ -4314,7 +4302,7 @@ mod tests {
                     "expected dd to restore the column on the previous line"
                 );
             };
-            let finished = field.fulfill(&mut session, set_caret);
+            let finished = field.fulfill(&mut session, set_selection);
 
             assert_eq!(field.marked_text(), "o|ne");
             assert_eq!(finished.failure, None);
@@ -4729,8 +4717,9 @@ mod tests {
                 assert_eq!(field.marked_text(), "😀|one| two");
                 assert_eq!(update.failure, None);
                 let [
-                    caret @ PlatformRequest::SetCaret {
-                        position: Utf16Offset(2),
+                    caret @ PlatformRequest::SetSelection {
+                        start: Utf16Offset(2),
+                        length: 0,
                         ..
                     },
                 ]: [_; 1] = update.requests.try_into().unwrap()
@@ -4899,8 +4888,9 @@ mod tests {
                 assert!(
                     matches!(
                         update.requests.as_slice(),
-                        [PlatformRequest::SetCaret {
-                            position: Utf16Offset(position),
+                        [PlatformRequest::SetSelection {
+                            start: Utf16Offset(position),
+                            length: 0,
                             ..
                         }] if *position == expected_offset
                     ),
@@ -4908,8 +4898,8 @@ mod tests {
                     update.requests
                 );
 
-                let set_caret = update.requests.into_iter().next().unwrap();
-                let completion = field.fulfill(&mut session, set_caret);
+                let set_selection = update.requests.into_iter().next().unwrap();
+                let completion = field.fulfill(&mut session, set_selection);
 
                 assert_eq!(field.marked_text(), expected_text);
                 assert_unchanged_update(&completion);
@@ -4960,15 +4950,16 @@ mod tests {
                 // Independently expected position, not computed by the planner.
                 assert!(matches!(
                     update.requests.as_slice(),
-                    [PlatformRequest::SetCaret {
+                    [PlatformRequest::SetSelection {
                         session_id: FieldSessionId(1),
                         operation_id: OperationId(1),
-                        position: Utf16Offset(5),
+                        start: Utf16Offset(5),
+                        length: 0,
                     }]
                 ));
                 assert!(matches!(
                     session.execution.pending_request(),
-                    Some(PendingFieldRequest::CaretChange { .. })
+                    Some(PendingFieldRequest::SelectionChange { .. })
                 ));
                 let update = field.fulfill(
                     &mut session,
@@ -5031,18 +5022,20 @@ mod tests {
                     operation_id: OperationId(0),
                     result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
                 });
-                let update =
-                    session.handle_caret_change_reply(CaretChangeReply {
+                let update = session.handle_selection_change_reply(
+                    SelectionChangeReply {
                         session_id,
                         operation_id,
-                        outcome: CaretChangeOutcome::RefusedBeforeChange,
-                    });
+                        outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                    },
+                );
                 assert_unchanged_update(&update);
                 assert!(matches!(
                     session.execution.pending_request(),
-                    Some(PendingFieldRequest::CaretChange {
+                    Some(PendingFieldRequest::SelectionChange {
                         operation_id: OperationId(1),
-                        expected_position: Utf16Offset(1),
+                        expected_start: Utf16Offset(1),
+                        expected_length: 0,
                         planning_text,
                         purpose: FieldOperationPurpose::ExecuteCommand(_),
                     }) if planning_text == &text
@@ -5060,10 +5053,10 @@ mod tests {
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             };
-            let caret_reply = || CaretChangeReply {
+            let caret_reply = || SelectionChangeReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
+                outcome: SelectionChangeOutcome::Finished {
                     readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
                 },
             };
@@ -5073,14 +5066,14 @@ mod tests {
             );
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
                     ..
                 })
             ));
-            session.handle_caret_change_reply(caret_reply());
+            session.handle_selection_change_reply(caret_reply());
             assert_unchanged_update(
-                &session.handle_caret_change_reply(caret_reply()),
+                &session.handle_selection_change_reply(caret_reply()),
             );
             assert!(matches!(session.execution, FieldExecutionState::Idle));
 
@@ -5101,11 +5094,11 @@ mod tests {
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
             assert_unchanged_update(
-                &session.handle_caret_change_reply(caret_reply()),
+                &session.handle_selection_change_reply(caret_reply()),
             );
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(3),
                     ..
                 })
@@ -5158,8 +5151,9 @@ mod tests {
 
             assert!(matches!(
                 caret_request,
-                PlatformRequest::SetCaret {
-                    position: Utf16Offset(4),
+                PlatformRequest::SetSelection {
+                    start: Utf16Offset(4),
+                    length: 0,
                     ..
                 }
             ));
@@ -5366,13 +5360,81 @@ mod tests {
         }
     }
 
-    mod handle_caret_change_reply {
-        use super::super::test_support::press_char;
+    mod handle_selection_change_reply {
+        use super::super::test_support::{FakeField, press_char};
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
 
         #[test]
-        fn retires_when_caret_readback_is_unavailable() {
+        fn selects_a_nonempty_utf16_range_without_changing_text() {
+            let mut session = FieldSession::new(FieldSessionId(1));
+            session.mode = Mode::Normal;
+            let mut field = FakeField::from_marked_text("|a😀b");
+
+            let request = session.request_selection_change(
+                FieldOperationPurpose::ExecuteCommand(
+                    VimCommand::EnterVisualMode,
+                ),
+                Utf16Offset(1),
+                2,
+                &field.text,
+            );
+
+            assert_eq!(field.marked_text(), "|a😀b");
+            assert!(session.execution.pending_request().is_some());
+
+            let update = field.fulfill(&mut session, request);
+
+            assert_eq!(field.marked_text(), "a|😀|b");
+            assert_eq!(update.failure, None);
+            assert!(update.requests.is_empty());
+            assert!(matches!(session.execution, FieldExecutionState::Idle));
+        }
+
+        #[test]
+        fn rejects_a_different_range_even_when_text_is_unchanged() {
+            for (start, length) in [(1, 0), (1, 1), (0, 2)] {
+                let mut session = FieldSession::new(FieldSessionId(1));
+                session.mode = Mode::Normal;
+                let text: Vec<_> = "abcd".encode_utf16().collect();
+                let PlatformRequest::SetSelection {
+                    session_id,
+                    operation_id,
+                    ..
+                } = session.request_selection_change(
+                    FieldOperationPurpose::ExecuteCommand(
+                        VimCommand::EnterVisualMode,
+                    ),
+                    Utf16Offset(1),
+                    2,
+                    &text,
+                )
+                else {
+                    panic!("expected a selection request");
+                };
+
+                let observed =
+                    FieldSnapshot::new(&text, start, length).unwrap();
+                let update = session.handle_selection_change_reply(
+                    SelectionChangeReply {
+                        session_id,
+                        operation_id,
+                        outcome: SelectionChangeOutcome::Finished {
+                            readback: Ok(observed),
+                        },
+                    },
+                );
+
+                assert_eq!(
+                    update.failure,
+                    Some(FieldSessionFailure::SelectionReadbackMismatch)
+                );
+                assert!(session.is_retired());
+            }
+        }
+
+        #[test]
+        fn retires_when_selection_readback_is_unavailable() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -5400,17 +5462,18 @@ mod tests {
             );
             assert_eq!(queued.decision, KeyHandlingDecision::Defer);
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Err(FieldSnapshotFailure::AcquisitionFailed),
-                },
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Err(FieldSnapshotFailure::AcquisitionFailed),
+                    },
+                });
 
             assert_eq!(
                 update.failure,
-                Some(FieldSessionFailure::CaretReadbackUnavailable)
+                Some(FieldSessionFailure::SelectionReadbackUnavailable)
             );
             assert_eq!(update.ui_state.notice, None);
             assert_only_discard(&update, InputId(3));
@@ -5420,7 +5483,7 @@ mod tests {
         }
 
         #[test]
-        fn retires_on_caret_readback_mismatch() {
+        fn retires_on_selection_readback_mismatch() {
             let cases = [
                 ("changed text", "hallo", 1, 0),
                 ("wrong caret", "hello", 0, 0),
@@ -5460,11 +5523,11 @@ mod tests {
 
                 let readback_text: Vec<u16> =
                     observed_text.encode_utf16().collect();
-                let update =
-                    session.handle_caret_change_reply(CaretChangeReply {
+                let update = session.handle_selection_change_reply(
+                    SelectionChangeReply {
                         session_id: FieldSessionId(1),
                         operation_id: OperationId(1),
-                        outcome: CaretChangeOutcome::Finished {
+                        outcome: SelectionChangeOutcome::Finished {
                             readback: Ok(FieldSnapshot::new(
                                 &readback_text,
                                 start,
@@ -5472,17 +5535,18 @@ mod tests {
                             )
                             .unwrap()),
                         },
-                    });
+                    },
+                );
 
                 assert_eq!(
                     update.failure,
-                    Some(FieldSessionFailure::CaretReadbackMismatch),
+                    Some(FieldSessionFailure::SelectionReadbackMismatch),
                     "case: {name}",
                 );
                 assert_eq!(
                     update.ui_state.notice,
                     Some(UserFacingNotice::Error(
-                        UserFacingError::CaretReadbackMismatch
+                        UserFacingError::SelectionReadbackMismatch
                     ))
                 );
                 assert_eq!(session.ui_state(), update.ui_state);
@@ -5525,7 +5589,7 @@ mod tests {
             });
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
                     ..
                 })
@@ -5535,13 +5599,14 @@ mod tests {
 
             // Correct IDs and readback would complete an active session's
             // operation, so only retirement should prevent acceptance here.
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-                },
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                    },
+                });
 
             assert!(update.requests.is_empty());
             assert_eq!(update.failure, None);
@@ -5552,7 +5617,7 @@ mod tests {
         }
 
         #[test]
-        fn unresolved_preserves_caret_change_until_verified_completion() {
+        fn unresolved_preserves_selection_change_until_verified_completion() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -5573,32 +5638,35 @@ mod tests {
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Unresolved,
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Unresolved,
+                });
 
             assert!(update.requests.is_empty());
             assert_eq!(update.ui_state.mode, Mode::Normal);
             assert_eq!(update.ui_state.pending_input, "");
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
-                    expected_position: Utf16Offset(1),
+                    expected_start: Utf16Offset(1),
+                    expected_length: 0,
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
                 }) if planning_text == &text
             ));
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-                },
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                    },
+                });
 
             assert!(update.requests.is_empty());
             assert_eq!(update.ui_state.mode, Mode::Normal);
@@ -5607,7 +5675,7 @@ mod tests {
         }
 
         #[test]
-        fn accepts_verified_caret_change() {
+        fn accepts_verified_selection_change() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
@@ -5631,19 +5699,20 @@ mod tests {
 
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
                     ..
                 })
             ));
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-                },
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                    },
+                });
 
             assert!(update.requests.is_empty());
             assert_eq!(update.ui_state.mode, Mode::Normal);
@@ -5674,15 +5743,16 @@ mod tests {
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
             });
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::RefusedBeforeChange,
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                });
 
             assert_eq!(
                 update.failure,
-                Some(FieldSessionFailure::CaretChangeRefused)
+                Some(FieldSessionFailure::SelectionChangeRefused)
             );
             assert!(update.requests.is_empty());
             assert_eq!(update.ui_state.mode, Mode::Normal);
@@ -5690,10 +5760,10 @@ mod tests {
             assert!(matches!(session.execution, FieldExecutionState::Idle));
 
             let duplicate =
-                session.handle_caret_change_reply(CaretChangeReply {
+                session.handle_selection_change_reply(SelectionChangeReply {
                     session_id: FieldSessionId(1),
                     operation_id: OperationId(1),
-                    outcome: CaretChangeOutcome::RefusedBeforeChange,
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
                 });
 
             assert_eq!(duplicate.failure, None);
@@ -5902,11 +5972,12 @@ mod tests {
                 supported_field_facts(),
             );
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(0),
-                outcome: CaretChangeOutcome::RefusedBeforeChange,
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                });
             assert!(update.requests.is_empty());
             assert!(matches!(
                 session.execution.pending_request(),
@@ -5930,9 +6001,10 @@ mod tests {
             assert!(update.requests.is_empty());
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
-                    expected_position: Utf16Offset(1),
+                    expected_start: Utf16Offset(1),
+                    expected_length: 0,
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
                 }) if planning_text == &text
@@ -5940,7 +6012,7 @@ mod tests {
         }
 
         #[test]
-        fn requests_caret_change_for_matching_snapshot() {
+        fn requests_selection_change_for_matching_snapshot() {
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
@@ -5967,17 +6039,19 @@ mod tests {
             assert_eq!(update.ui_state.pending_input, "");
             assert!(matches!(
                 update.requests.as_slice(),
-                [PlatformRequest::SetCaret {
+                [PlatformRequest::SetSelection {
                     session_id: FieldSessionId(1),
                     operation_id: OperationId(1),
-                    position: Utf16Offset(1),
+                    start: Utf16Offset(1),
+                    length: 0,
                 }]
             ));
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
-                    expected_position: Utf16Offset(1),
+                    expected_start: Utf16Offset(1),
+                    expected_length: 0,
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
                 }) if planning_text == &text
@@ -6151,21 +6225,23 @@ mod tests {
             assert_eq!(response.update.ui_state.pending_input, "");
             assert!(matches!(
                 session.execution.pending_request(),
-                Some(PendingFieldRequest::CaretChange {
+                Some(PendingFieldRequest::SelectionChange {
                     operation_id: OperationId(1),
-                    expected_position: Utf16Offset(1),
+                    expected_start: Utf16Offset(1),
+                    expected_length: 0,
                     planning_text,
                     purpose: FieldOperationPurpose::ExecuteCommand(_),
                 }) if planning_text == &text
             ));
 
-            let update = session.handle_caret_change_reply(CaretChangeReply {
-                session_id: FieldSessionId(1),
-                operation_id: OperationId(1),
-                outcome: CaretChangeOutcome::Finished {
-                    readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-                },
-            });
+            let update =
+                session.handle_selection_change_reply(SelectionChangeReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(1),
+                    outcome: SelectionChangeOutcome::Finished {
+                        readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
+                    },
+                });
 
             assert_eq!(
                 update.failure,

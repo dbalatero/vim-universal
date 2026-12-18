@@ -25,10 +25,11 @@ pub(super) enum PendingFieldRequest {
         operation_id: OperationId,
         purpose: FieldOperationPurpose,
     },
-    CaretChange {
+    SelectionChange {
         operation_id: OperationId,
         purpose: FieldOperationPurpose,
-        expected_position: Utf16Offset,
+        expected_start: Utf16Offset,
+        expected_length: u64,
         planning_text: Vec<u16>,
     },
     InputDelivery {
@@ -78,7 +79,7 @@ impl FieldExecutionState {
     pub(super) fn operation_id(&self) -> Option<OperationId> {
         match self.pending_request()? {
             PendingFieldRequest::Snapshot { operation_id, .. }
-            | PendingFieldRequest::CaretChange { operation_id, .. }
+            | PendingFieldRequest::SelectionChange { operation_id, .. }
             | PendingFieldRequest::Deletion { operation_id, .. }
             | PendingFieldRequest::HistoryStep { operation_id }
             | PendingFieldRequest::InputDelivery { operation_id } => {

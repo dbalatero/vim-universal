@@ -159,7 +159,7 @@ inside Rust. The parser produces it; the planner uses field data to resolve it.
 Future operators need more than a destination: motion ranges have inclusive,
 exclusive and linewise semantics. Visual state needs anchor, active endpoint and
 selection shape; a sorted host range loses direction. Block selections may need
-layout and multiple ranges. Do not force these into today's zero-length caret.
+layout and multiple ranges. A single native range cannot describe these.
 [Motion semantics](https://neovim.io/doc/user/motion/#inclusive),
 [Visual shapes](https://neovim.io/doc/user/visual/#visual-block).
 
@@ -320,9 +320,10 @@ session must not make old references valid. A snapshot reply carries session ID,
 operation ID and the existing field-snapshot payload. Stale, duplicate or
 wrong-kind replies cannot advance the session.
 
-For the first-slice selection change, retain the planning text and expected
-caret. Accept only a finished attempt whose full readback has the same text and
-the expected selection, with valid target identity and observation coverage.
+`SetSelection` carries a UTF-16 start and length. A zero length places the
+caret at the start. Rust retains the planning text and requested range until
+the adapter replies. It accepts a finished change only when the session and
+operation IDs, full text, selection start and selection length all match.
 Selection outcomes distinguish `RefusedBeforeChange`, `Finished { readback }`
 and `Unresolved`. Readback may be a full snapshot or an acquisition failure.
 `Finished` describes completion, not semantic success; `Unresolved` cannot
@@ -356,10 +357,10 @@ sequenceDiagram
     H-->>A: Snapshot
     A->>R: handle_snapshot_reply(S, 10, snapshot)
     R->>R: Validate, find third e, retain text and expected caret
-    R-->>A: Normal; [SetSelection(S, 11, target)]
+    R-->>A: Normal; [SetSelection(S, 11, target, 0)]
     A->>H: Revalidate target, set selection, acquire full readback
     H-->>A: Attempt finished, with readback
-    A->>R: handle_effect_reply(S, 11, Finished(readback))
+    A->>R: handle_selection_change_reply(S, 11, Finished(readback))
     R->>R: Verify unchanged text and expected caret; accept
     R->>R: Drain i into Insert; x becomes deferred host input
     R-->>A: Insert; [DiscardInputs(S, [4]), DeliverInputs(S, 12, [5])]

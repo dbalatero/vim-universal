@@ -129,9 +129,27 @@ final class AXFieldAdapterTests: XCTestCase {
         return window.convertToScreen(view.convert(visible, to: nil))
     }
 
-    // MARK: - setCaret
+    // MARK: - setSelection
 
-    func testSetCaretCollapsesSelectionAfterEmoji() async throws {
+    func testSetSelectionSelectsAnEmojiInUTF16() async throws {
+        let field = try await testAXField(
+            "a😀b",
+            selection: NSRange(location: 0, length: 0)
+        )
+        let adapter = AXFieldAdapter(field.element)
+        let emoji = NSRange(location: 1, length: 2)
+
+        let outcome = adapter.setSelection(atUTF16Start: 1, withUTF16Length: 2)
+
+        guard case .finished(let readback) = outcome else {
+            return XCTFail("Expected a finished selection change")
+        }
+        assertSnapshot(readback, text: "a😀b", selection: emoji)
+        let actualSelection = await field.editor.selectedRange()
+        XCTAssertEqual(actualSelection, emoji)
+    }
+
+    func testSetSelectionCollapsesSelectionAfterEmoji() async throws {
         let field = try await testAXField(
             "a😀b",
             selection: NSRange(location: 0, length: 1)
@@ -139,29 +157,36 @@ final class AXFieldAdapterTests: XCTestCase {
         let adapter = AXFieldAdapter(field.element)
         let expectedCaret = NSRange(location: 3, length: 0)
 
-        let outcome = adapter.setCaret(atUTF16Offset: 3)
+        let outcome = adapter.setSelection(atUTF16Start: 3, withUTF16Length: 0)
 
         guard case .finished(let readback) = outcome else {
-            return XCTFail("Expected a finished caret change")
+            return XCTFail("Expected a finished selection change")
         }
         assertSnapshot(readback, text: "a😀b", selection: expectedCaret)
         let actualSelection = await field.editor.selectedRange()
         XCTAssertEqual(actualSelection, expectedCaret)
     }
 
-    func testSetCaretRefusesUnrepresentableOffsetAndPreservesSelection()
+    func testSetSelectionRefusesUnrepresentableRangesAndPreservesSelection()
         async throws
     {
         let selection = NSRange(location: 1, length: 2)
         let field = try await testAXField("word", selection: selection)
         let adapter = AXFieldAdapter(field.element)
 
-        let outcome = adapter.setCaret(atUTF16Offset: UInt64.max)
-
-        guard case .refusedBeforeChange = outcome else {
-            return XCTFail(
-                "Expected the offset to be refused before changing the field"
+        for (start, length) in [
+            (UInt64.max, 0), (0, UInt64.max), (UInt64(Int.max), 1),
+        ] {
+            let outcome = adapter.setSelection(
+                atUTF16Start: start,
+                withUTF16Length: length
             )
+
+            guard case .refusedBeforeChange = outcome else {
+                return XCTFail(
+                    "Expected the range to be refused before changing the field"
+                )
+            }
         }
         let actualSelection = await field.editor.selectedRange()
         XCTAssertEqual(actualSelection, selection)

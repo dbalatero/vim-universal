@@ -3,12 +3,12 @@ mod session_registry;
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
     field_session::protocol::{
-        CaretChangeOutcome, CaretChangeReply, CompositionState, DeletionReply,
-        FieldInputFacts, FieldSessionFailure, FieldSessionId,
-        FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
-        HistoryDirection, HistoryStepReply, InputDeliveryOutcome,
-        InputDeliveryReply, InputId, KeyHandlingDecision, KeyResponse,
-        OperationId, PlatformRequest,
+        CompositionState, DeletionReply, FieldInputFacts, FieldSessionFailure,
+        FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
+        FieldSnapshotReply, HistoryDirection, HistoryStepReply,
+        InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
+        KeyResponse, OperationId, PlatformRequest, SelectionChangeOutcome,
+        SelectionChangeReply,
     },
     field_snapshot::FieldSnapshot,
     user_facing_notice::{
@@ -26,7 +26,7 @@ const VU_STATUS_INTERNAL_ERROR: u32 = 4;
 const VU_STATUS_INVALID_KEY_INPUT: u32 = 6;
 const VU_STATUS_INVALID_FIELD_INPUT_FACTS: u32 = 7;
 const VU_STATUS_INVALID_SNAPSHOT_REPLY: u32 = 8;
-const VU_STATUS_INVALID_CARET_CHANGE_REPLY: u32 = 9;
+const VU_STATUS_INVALID_SELECTION_CHANGE_REPLY: u32 = 9;
 const VU_STATUS_INVALID_INPUT_DELIVERY_REPLY: u32 = 10;
 const VU_STATUS_INVALID_HISTORY_STEP_REPLY: u32 = 11;
 
@@ -204,56 +204,58 @@ impl VUInputDeliveryReply {
     }
 }
 
-const VU_CARET_CHANGE_OUTCOME_FINISHED: u32 = 0;
-const VU_CARET_CHANGE_OUTCOME_UNRESOLVED: u32 = 1;
-const VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE: u32 = 2;
+const VU_SELECTION_CHANGE_OUTCOME_FINISHED: u32 = 0;
+const VU_SELECTION_CHANGE_OUTCOME_UNRESOLVED: u32 = 1;
+const VU_SELECTION_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE: u32 = 2;
 
 #[repr(C)]
-pub struct VUCaretChangeReply {
+pub struct VUSelectionChangeReply {
     session_id: u64,
     operation_id: u64,
     outcome: u32,
 
-    /// Read this field only for VU_CARET_CHANGE_OUTCOME_FINISHED. One of VU_SNAPSHOT_OUTCOME_*
+    /// One of VU_SNAPSHOT_OUTCOME_* for a finished selection change.
     readback_outcome: u32,
 
-    /// Read only for VU_CARET_CHANGE_OUTCOME_FINISHED with an AVAILABLE
+    /// Read only for VU_SELECTION_CHANGE_OUTCOME_FINISHED with an AVAILABLE
     /// `readback_outcome`
     readback: VUFieldSnapshot,
 }
 
-impl VUCaretChangeReply {
+impl VUSelectionChangeReply {
     /// # Safety
     /// For FINISHED with AVAILABLE readback, the caller must uphold
     /// `VUFieldSnapshot::decode`'s buffer contract for the lifetime of the
     /// returned reply.
-    unsafe fn decode(&self) -> Result<CaretChangeReply<'_>, u32> {
+    unsafe fn decode(&self) -> Result<SelectionChangeReply<'_>, u32> {
         match self.outcome {
-            VU_CARET_CHANGE_OUTCOME_UNRESOLVED => Ok(CaretChangeReply {
-                session_id: FieldSessionId(self.session_id),
-                operation_id: OperationId(self.operation_id),
-                outcome: CaretChangeOutcome::Unresolved,
-            }),
-            VU_CARET_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE => {
-                Ok(CaretChangeReply {
+            VU_SELECTION_CHANGE_OUTCOME_UNRESOLVED => {
+                Ok(SelectionChangeReply {
                     session_id: FieldSessionId(self.session_id),
                     operation_id: OperationId(self.operation_id),
-                    outcome: CaretChangeOutcome::RefusedBeforeChange,
+                    outcome: SelectionChangeOutcome::Unresolved,
                 })
             }
-            VU_CARET_CHANGE_OUTCOME_FINISHED => {
+            VU_SELECTION_CHANGE_OUTCOME_REFUSED_BEFORE_CHANGE => {
+                Ok(SelectionChangeReply {
+                    session_id: FieldSessionId(self.session_id),
+                    operation_id: OperationId(self.operation_id),
+                    outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                })
+            }
+            VU_SELECTION_CHANGE_OUTCOME_FINISHED => {
                 // SAFETY: The caller guarantees the finished readback buffer contract.
                 let readback = unsafe {
                     self.readback.decode_outcome(self.readback_outcome)?
                 };
 
-                Ok(CaretChangeReply {
+                Ok(SelectionChangeReply {
                     session_id: FieldSessionId(self.session_id),
                     operation_id: OperationId(self.operation_id),
-                    outcome: CaretChangeOutcome::Finished { readback },
+                    outcome: SelectionChangeOutcome::Finished { readback },
                 })
             }
-            _ => Err(VU_STATUS_INVALID_CARET_CHANGE_REPLY),
+            _ => Err(VU_STATUS_INVALID_SELECTION_CHANGE_REPLY),
         }
     }
 }
@@ -393,7 +395,7 @@ impl VUUserFacingNotice {
                 severity: VU_USER_NOTICE_TYPE_ERROR,
                 code,
                 queue_limit: match error {
-                    UserFacingError::CaretReadbackMismatch => 0,
+                    UserFacingError::SelectionReadbackMismatch => 0,
                     UserFacingError::InputQueueOverflow { limit } => limit,
                 },
                 ..Self::NONE
@@ -679,7 +681,7 @@ pub unsafe extern "C" fn vu_session_reply_to_snapshot(
     }
 }
 
-/// Reports the outcome of a requested caret change. Release the returned
+/// Reports the outcome of a requested selection change. Release the returned
 /// update with `vu_owned_session_update_free` on both success and error.
 ///
 /// # Safety
@@ -690,9 +692,9 @@ pub unsafe extern "C" fn vu_session_reply_to_snapshot(
 /// units in one allocation. Keep it readable and unchanged until this call
 /// returns. All other outcomes skip the text buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vu_session_reply_to_caret_change(
+pub unsafe extern "C" fn vu_session_reply_to_selection_change(
     handle: VUSessionHandle,
-    reply: VUCaretChangeReply,
+    reply: VUSelectionChangeReply,
 ) -> VUSessionUpdateResult {
     let result = std::panic::catch_unwind(|| {
         // SAFETY: The caller guarantees the readback buffer remains valid
@@ -701,7 +703,7 @@ pub unsafe extern "C" fn vu_session_reply_to_caret_change(
 
         let update = session_registry()
             .with_session(handle, |session| {
-                session.handle_caret_change_reply(reply)
+                session.handle_selection_change_reply(reply)
             })
             .map_err(session_registry_error_status)?;
 
@@ -884,12 +886,12 @@ pub extern "C" fn vu_session_submit_key(
 }
 
 const VU_SESSION_FAILURE_NONE: u32 = 0;
-const VU_SESSION_FAILURE_CARET_CHANGE_REFUSED: u32 = 1;
+const VU_SESSION_FAILURE_SELECTION_CHANGE_REFUSED: u32 = 1;
 const VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED: u32 = 2;
 const VU_SESSION_FAILURE_FIELD_TARGET_UNAVAILABLE: u32 = 3;
 const VU_SESSION_FAILURE_INVALID_PLANNING_CONTEXT: u32 = 4;
-const VU_SESSION_FAILURE_CARET_READBACK_MISMATCH: u32 = 5;
-const VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE: u32 = 6;
+const VU_SESSION_FAILURE_SELECTION_READBACK_MISMATCH: u32 = 5;
+const VU_SESSION_FAILURE_SELECTION_READBACK_UNAVAILABLE: u32 = 6;
 const VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT: u32 = 7;
 // Code 8 is reserved for the former SessionBusy failure.
 const VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE: u32 = 9;
@@ -898,7 +900,9 @@ const VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH: u32 = 10;
 impl FieldSessionFailure {
     fn ffi_code(self) -> u32 {
         match self {
-            Self::CaretChangeRefused => VU_SESSION_FAILURE_CARET_CHANGE_REFUSED,
+            Self::SelectionChangeRefused => {
+                VU_SESSION_FAILURE_SELECTION_CHANGE_REFUSED
+            }
             Self::SnapshotAcquisitionFailed => {
                 VU_SESSION_FAILURE_SNAPSHOT_ACQUISITION_FAILED
             }
@@ -911,11 +915,11 @@ impl FieldSessionFailure {
             Self::DeletionReadbackMismatch => {
                 VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH
             }
-            Self::CaretReadbackMismatch => {
-                VU_SESSION_FAILURE_CARET_READBACK_MISMATCH
+            Self::SelectionReadbackMismatch => {
+                VU_SESSION_FAILURE_SELECTION_READBACK_MISMATCH
             }
-            Self::CaretReadbackUnavailable => {
-                VU_SESSION_FAILURE_CARET_READBACK_UNAVAILABLE
+            Self::SelectionReadbackUnavailable => {
+                VU_SESSION_FAILURE_SELECTION_READBACK_UNAVAILABLE
             }
             Self::UnsupportedModifiedInput => {
                 VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT
@@ -928,7 +932,7 @@ impl FieldSessionFailure {
 }
 
 const VU_REQUEST_READ_FIELD_SNAPSHOT: u32 = 0;
-const VU_REQUEST_SET_CARET: u32 = 1;
+const VU_REQUEST_SET_SELECTION: u32 = 1;
 const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
 const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
 const VU_REQUEST_DELETE_RANGE: u32 = 4;
@@ -948,14 +952,11 @@ pub struct VUPlatformRequest {
     // Not used for DISCARD_INPUTS
     pub operation_id: u64,
 
-    // Used for SET_CARET
-    pub caret_position: u64,
-
     // Used for DISCARD_INPUTS, DELIVER_INPUTS
     pub input_ids: *const u64,
     pub input_ids_len: usize,
 
-    // Used for DELETE_RANGE (UTF-16 code units)
+    // Used for SET_SELECTION and DELETE_RANGE (UTF-16 code units)
     pub range_start: u64,
     pub range_length: u64,
 }
@@ -989,15 +990,17 @@ impl VUPlatformRequest {
                 operation_id: operation_id.0,
                 ..Self::default()
             },
-            PlatformRequest::SetCaret {
+            PlatformRequest::SetSelection {
                 session_id,
                 operation_id,
-                position,
+                start,
+                length,
             } => VUPlatformRequest {
-                request_type: VU_REQUEST_SET_CARET,
+                request_type: VU_REQUEST_SET_SELECTION,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
-                caret_position: position.0,
+                range_start: start.0,
+                range_length: length,
                 ..Self::default()
             },
             PlatformRequest::DeleteRange {
@@ -1156,6 +1159,24 @@ pub unsafe extern "C" fn vu_owned_session_update_free(
 mod tests {
     use super::*;
 
+    #[test]
+    fn set_selection_exports_the_utf16_range_and_request_ids() {
+        let request = PlatformRequest::SetSelection {
+            session_id: FieldSessionId(7),
+            operation_id: OperationId(8),
+            start: crate::motion::Utf16Offset(3),
+            length: 5,
+        };
+
+        let raw = VUPlatformRequest::from_request(request);
+
+        assert_eq!(raw.request_type, VU_REQUEST_SET_SELECTION);
+        assert_eq!(raw.session_id, 7);
+        assert_eq!(raw.operation_id, 8);
+        assert_eq!(raw.range_start, 3);
+        assert_eq!(raw.range_length, 5);
+    }
+
     fn invalid_field_facts() -> Vec<VUFieldInputFacts> {
         let mut cases = Vec::new();
         for invalid in [2, u32::MAX] {
@@ -1308,9 +1329,10 @@ mod tests {
                 assert_eq!(result.update.requests_len, 1);
                 // SAFETY: the live update owns one request.
                 let request = unsafe { &*result.update.requests };
-                assert_eq!(request.request_type, VU_REQUEST_SET_CARET);
+                assert_eq!(request.request_type, VU_REQUEST_SET_SELECTION);
                 assert_eq!(request.session_id, created.handle);
-                assert_eq!(request.caret_position, 2);
+                assert_eq!(request.range_start, 2);
+                assert_eq!(request.range_length, 0);
             } else {
                 assert_eq!(result.update.requests_len, 0);
             }

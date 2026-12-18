@@ -235,26 +235,13 @@ public final class FieldSessionController {
         start: UInt64,
         length: UInt64,
     ) async -> FieldSnapshotOutcome {
-        guard focused?.session === field.session else {
-            return .targetUnavailable
-        }
-
-        let outcome = field.adapter.setSelection(
-            atUTF16Start: start,
-            withUTF16Length: length
-        )
-
-        guard case .finished(let initial) = outcome else {
-            return field.adapter.readSnapshot()
-        }
-
-        let readback = await pollForSnapshot(
+        let outcome = await setSelection(
             in: field,
-            startingWith: initial,
-            timeout: .milliseconds(50),
-            interval: .milliseconds(2)
-        ) { _, selection in
-            selection.location == start && selection.length == length
+            start: start,
+            length: length
+        )
+        guard case .finished(let readback) = outcome else {
+            return field.adapter.readSnapshot()
         }
 
         guard case .available(let originalText, let selection) = readback,
@@ -302,14 +289,19 @@ public final class FieldSessionController {
         statusline.update(nil)
     }
 
-    private func setCaret(in field: FocusedField, offset: UInt64) async
-        -> CaretChangeOutcome
-    {
+    private func setSelection(
+        in field: FocusedField,
+        start: UInt64,
+        length: UInt64
+    ) async -> SelectionChangeOutcome {
         guard focused?.session === field.session else {
             return .finished(readback: .targetUnavailable)
         }
 
-        let outcome = field.adapter.setCaret(atUTF16Offset: offset)
+        let outcome = field.adapter.setSelection(
+            atUTF16Start: start,
+            withUTF16Length: length
+        )
         guard case .finished(let readback) = outcome else { return outcome }
 
         // Slack can briefly report the old selection after a successful write.
@@ -319,7 +311,7 @@ public final class FieldSessionController {
             timeout: .milliseconds(50),
             interval: .milliseconds(2)
         ) { _, selection in
-            selection.location == offset && selection.length == 0
+            selection.location == start && selection.length == length
         }
 
         return .finished(readback: latest)
@@ -389,9 +381,18 @@ public final class FieldSessionController {
                             outcome: snapshot
                         )
                     )
-                case .setCaret(let sessionId, let operationId, let offset):
-                    let outcome = await setCaret(in: field, offset: offset)
-                    let update = try field.session.replyToCaretChange(
+                case .setSelection(
+                    let sessionId,
+                    let operationId,
+                    let start,
+                    let length
+                ):
+                    let outcome = await setSelection(
+                        in: field,
+                        start: start,
+                        length: length
+                    )
+                    let update = try field.session.replyToSelectionChange(
                         sessionId: sessionId,
                         operationId: operationId,
                         outcome: outcome

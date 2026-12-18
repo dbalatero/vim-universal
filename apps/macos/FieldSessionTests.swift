@@ -44,12 +44,13 @@ struct BridgeTestField {
         )
         XCTAssertEqual(planned.requests.count, 1)
         let move = try XCTUnwrap(planned.requests.first)
-        guard case .setCaret(let target, let operation, let offset) = move
+        guard
+            case .setSelection(let target, let operation, let offset, 0) = move
         else {
             throw MotionSetupError.expectedCaret
         }
         caret = Int(offset)
-        return try session.replyToCaretChange(
+        return try session.replyToSelectionChange(
             sessionId: target,
             operationId: operation,
             outcome: .finished(
@@ -63,6 +64,21 @@ struct BridgeTestField {
 }
 
 final class FieldSessionTests: XCTestCase {
+    func testSetSelectionDecodesBothRangeFieldsAndRequestIDs() throws {
+        var raw = VUPlatformRequest()
+        raw.request_type = VU_REQUEST_SET_SELECTION
+        raw.session_id = 7
+        raw.operation_id = 8
+        raw.range_start = 3
+        raw.range_length = 5
+
+        let request = try PlatformRequest(raw)
+
+        guard case .setSelection(7, 8, 3, 5) = request else {
+            return XCTFail("Unexpected selection request: \(request)")
+        }
+    }
+
     func testCreateAndReleaseSession() {
         let result = vu_session_create()
         defer { vu_owned_ui_state_free(result.ui_state) }
@@ -119,7 +135,7 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertEqual(session.uiState.pendingInput, "")
     }
 
-    func testEscapeEntersNormalAfterVerifiedCaretReadback() throws {
+    func testEscapeEntersNormalAfterVerifiedSelectionReadback() throws {
         let session = try FieldSession()
         let response = try session.submitKey(
             .escape,
@@ -146,14 +162,19 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertEqual(update.uiState.mode, .insert)
         XCTAssertEqual(update.requests.count, 1)
         guard
-            case .setCaret(let targetSession, let caretOperation, let offset)? =
+            case .setSelection(
+                let targetSession,
+                let caretOperation,
+                let offset,
+                0
+            )? =
                 update.requests.first
         else { return XCTFail("Expected a caret request") }
         XCTAssertEqual(targetSession, sessionId)
         XCTAssertEqual(offset, 1)
         XCTAssertEqual(session.uiState.mode, .insert)
 
-        let completed = try session.replyToCaretChange(
+        let completed = try session.replyToSelectionChange(
             sessionId: targetSession,
             operationId: caretOperation,
             outcome: .finished(
@@ -301,9 +322,15 @@ final class FieldSessionTests: XCTestCase {
                         selection: NSRange(location: caret, length: 0)
                     )
                 )
-            case .setCaret(let sessionId, let operationId, let offset):
+            case .setSelection(
+                let sessionId,
+                let operationId,
+                let offset,
+                let length
+            ):
+                XCTAssertEqual(length, 0)
                 caret = Int(offset)
-                return try session.replyToCaretChange(
+                return try session.replyToSelectionChange(
                     sessionId: sessionId,
                     operationId: operationId,
                     outcome: .finished(
@@ -529,7 +556,8 @@ final class FieldSessionTests: XCTestCase {
         }
     }
 
-    func testInvalidCaretReadbackReportsUnavailableAndStaysInInsert() throws {
+    func testInvalidSelectionReadbackReportsUnavailableAndStaysInInsert() throws
+    {
         for location in [-1, 4] {
             let session = try FieldSession()
             let escape = try session.submitKey(
@@ -549,11 +577,11 @@ final class FieldSessionTests: XCTestCase {
                 )
             )
             guard
-                case .setCaret(let caretSession, let caretOp, _)? = plan
+                case .setSelection(let caretSession, let caretOp, _, 0)? = plan
                     .requests.first
             else { return XCTFail("Expected a caret request") }
 
-            let update = try session.replyToCaretChange(
+            let update = try session.replyToSelectionChange(
                 sessionId: caretSession,
                 operationId: caretOp,
                 outcome: .finished(
@@ -564,7 +592,7 @@ final class FieldSessionTests: XCTestCase {
                 )
             )
 
-            XCTAssertEqual(update.failure, .caretReadbackUnavailable)
+            XCTAssertEqual(update.failure, .selectionReadbackUnavailable)
             XCTAssertEqual(session.uiState.mode, .insert)
             XCTAssertTrue(update.requests.isEmpty)
         }
@@ -573,11 +601,11 @@ final class FieldSessionTests: XCTestCase {
     func testDecodesErrorNoticesAndPreservesQueueLimit() throws {
         var raw = VUUserFacingNotice()
         raw.severity = VU_USER_NOTICE_TYPE_ERROR
-        raw.code = VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
+        raw.code = VU_USER_NOTICE_ERROR_SELECTION_READBACK_MISMATCH
 
         XCTAssertEqual(
             try decodeUserFacingNotice(raw),
-            .error(.caretReadbackMismatch)
+            .error(.selectionReadbackMismatch)
         )
 
         raw.code = VU_USER_NOTICE_ERROR_INPUT_QUEUE_OVERFLOW
@@ -623,7 +651,7 @@ final class FieldSessionTests: XCTestCase {
     func testRejectsUnknownNoticeSeverityAndCode() {
         var raw = VUUserFacingNotice()
         raw.severity = UInt32.max
-        raw.code = VU_USER_NOTICE_ERROR_CARET_READBACK_MISMATCH
+        raw.code = VU_USER_NOTICE_ERROR_SELECTION_READBACK_MISMATCH
         assertInvalidNotice(raw)
 
         raw.severity = VU_USER_NOTICE_TYPE_ERROR

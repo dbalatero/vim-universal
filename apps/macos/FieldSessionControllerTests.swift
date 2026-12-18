@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
-    func testEscapeEntersNormalAfterStaleCaretReadback() async throws {
+    func testEscapeEntersNormalAfterStaleSelectionReadback() async throws {
         let field = SnapshotProbeField()
         let original = FieldSnapshotOutcome.available(
             text: "one two",
@@ -26,7 +26,8 @@ final class FieldSessionControllerTests: XCTestCase {
             reread.fulfill()
             return moved
         }
-        field.onSetCaret = { offset in
+        field.onSetSelection = { offset, length in
+            XCTAssertEqual(length, 0)
             writes.append(offset)
             return .finished(readback: original)
         }
@@ -72,7 +73,8 @@ final class FieldSessionControllerTests: XCTestCase {
             reads += 1
             return selected
         }
-        field.onSetCaret = { offset in
+        field.onSetSelection = { offset, length in
+            XCTAssertEqual(length, 0)
             writes.append(offset)
             return .finished(readback: selected)
         }
@@ -117,7 +119,8 @@ final class FieldSessionControllerTests: XCTestCase {
         let staleRead = XCTestExpectation(description: "Read after blur")
         staleRead.isInverted = true
         field.onReadSnapshot = { original }
-        field.onSetCaret = { [unowned field] _ in
+        field.onSetSelection = { [unowned field] _, length in
+            XCTAssertEqual(length, 0)
             field.onReadSnapshot = {
                 firstPoll.fulfill()
                 return original
@@ -308,7 +311,8 @@ final class FieldSessionControllerTests: XCTestCase {
                 selection: NSRange(location: caret, length: 0)
             )
         }
-        a.onSetCaret = { offset in
+        a.onSetSelection = { offset, length in
+            XCTAssertEqual(length, 0)
             caret = Int(offset)
             if caret == 4 && switchFocus {
                 // Switch after w moves the caret, before Rust's delivery request is dispatched.
@@ -326,7 +330,7 @@ final class FieldSessionControllerTests: XCTestCase {
                 )
             )
         }
-        defer { a.onSetCaret = nil }
+        defer { a.onSetSelection = nil }
         try controller.focusChanged(to: a)
 
         func keyDown(_ keyCode: CGKeyCode) throws -> CGEvent {
@@ -655,7 +659,8 @@ final class FieldSessionControllerTests: XCTestCase {
         let text = "😀abc"
         var selection = NSRange(location: 0, length: 0)
         field.onReadSnapshot = { .available(text: text, selection: selection) }
-        field.onSetCaret = { offset in
+        field.onSetSelection = { offset, length in
+            XCTAssertEqual(length, 0)
             selection = NSRange(location: Int(offset), length: 0)
             return .finished(
                 readback: .available(text: text, selection: selection)
@@ -821,8 +826,8 @@ final class FieldSessionControllerTests: XCTestCase {
         var posts: [CGEventType] = []
         let deleted = XCTestExpectation(description: "Read back the deletion")
 
-        field.onSetCaret = { _ in .finished(readback: original) }
         field.onSetSelection = { start, length in
+            if length == 0 { return .finished(readback: original) }
             XCTAssertEqual(start, 0)
             XCTAssertEqual(length, 4)
             selectionWrites += 1
@@ -883,8 +888,8 @@ final class FieldSessionControllerTests: XCTestCase {
             if selectionAttempts > 0 { selectionReads += 1 }
             return snapshot
         }
-        field.onSetCaret = { _ in .finished(readback: snapshot) }
         field.onSetSelection = { start, length in
+            if length == 0 { return .finished(readback: snapshot) }
             selectionAttempts += 1
             XCTAssertEqual(start, 0)
             XCTAssertEqual(length, 4)
@@ -1021,8 +1026,7 @@ final class FieldSessionControllerTests: XCTestCase {
 
 private final class SnapshotProbeField: FieldAdapter {
     var onReadSnapshot: () -> FieldSnapshotOutcome = { .acquisitionFailed }
-    var onSetCaret: ((UInt64) -> CaretChangeOutcome)?
-    var onSetSelection: ((UInt64, UInt64) -> CaretChangeOutcome)?
+    var onSetSelection: ((UInt64, UInt64) -> SelectionChangeOutcome)?
 
     func readSnapshot() -> FieldSnapshotOutcome { onReadSnapshot() }
 
@@ -1035,16 +1039,10 @@ private final class SnapshotProbeField: FieldAdapter {
         )
     }
 
-    func setCaret(atUTF16Offset offset: UInt64) -> CaretChangeOutcome {
-        if let onSetCaret { return onSetCaret(offset) }
-        XCTFail("A failed snapshot should finish without moving the caret")
-        return .refusedBeforeChange
-    }
-
     func setSelection(
         atUTF16Start start: UInt64,
         withUTF16Length length: UInt64
-    ) -> CaretChangeOutcome {
+    ) -> SelectionChangeOutcome {
         if let onSetSelection { return onSetSelection(start, length) }
         XCTFail("Unexpected selection change")
         return .refusedBeforeChange
