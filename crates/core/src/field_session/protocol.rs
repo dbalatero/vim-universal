@@ -56,6 +56,8 @@ pub struct FieldSessionUpdate {
 pub enum Mode {
     Insert,
     Normal,
+    #[expect(dead_code, reason = "Visual entry awaits selection support")]
+    Visual(VisualSelection),
 }
 
 /// What the platform adapter should display after a session event.
@@ -76,6 +78,15 @@ pub struct UiState {
 pub(crate) enum HistoryDirection {
     Undo,
     Redo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisualSelection {
+    /// Where the selection starts from
+    anchor: Utf16Offset,
+
+    /// Where the active endpoint is
+    cursor: Utf16Offset,
 }
 
 /// Defines work that the platform adapter needs to do on behalf of a field session

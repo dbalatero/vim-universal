@@ -31,7 +31,7 @@ use crate::pending_command::{
     PendingCommand, VimCommand, VimMotion, VimOperator, VimParseResult,
 };
 use crate::user_facing_notice::{
-    UserFacingError, UserFacingNotice, UserFacingWarning,
+    UnsupportedCommand, UserFacingError, UserFacingNotice, UserFacingWarning,
 };
 
 struct QueuedInput {
@@ -218,6 +218,7 @@ impl FieldSession {
                 }
             }
             Mode::Normal => self.handle_normal_input(input),
+            Mode::Visual(_) => unreachable!("Visual entry is disabled"),
         }
     }
 
@@ -453,7 +454,8 @@ impl FieldSession {
                         }
                     }
                     VimCommand::HistoryStep(_)
-                    | VimCommand::EnterInsertMode => {
+                    | VimCommand::EnterInsertMode
+                    | VimCommand::EnterVisualMode => {
                         unreachable!(
                             "only motions and operators request a snapshot"
                         )
@@ -819,6 +821,7 @@ impl FieldSession {
                         input_ids,
                     });
                 }
+                Mode::Visual(_) => unreachable!("Visual entry is disabled"),
             }
         }
 
@@ -884,6 +887,7 @@ impl FieldSession {
         let parsed = self.pending_command.handle_key(key);
 
         if let VimParseResult::Complete(command) = &parsed
+            && !matches!(command, VimCommand::EnterVisualMode)
             && !command.tracks_preferred_column()
         {
             // Clear out the preferred_column if this command doesn't need to
@@ -907,6 +911,13 @@ impl FieldSession {
 
         let platform_requests = match parsed {
             VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
+            // Keep the existing warning until the adapter can set selections.
+            VimParseResult::Complete(VimCommand::EnterVisualMode) => {
+                self.warn(UserFacingWarning::UnsupportedCommand {
+                    command: UnsupportedCommand::VisualMode,
+                });
+                Vec::new()
+            }
             VimParseResult::Complete(
                 command @ (VimCommand::Move(_) | VimCommand::Operate { .. }),
             ) => {
@@ -1121,7 +1132,9 @@ fn resolve_command_range(
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
         VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
-        VimCommand::HistoryStep(_) | VimCommand::EnterInsertMode => {
+        VimCommand::HistoryStep(_)
+        | VimCommand::EnterInsertMode
+        | VimCommand::EnterVisualMode => {
             unreachable!("only motions and operators have a command range")
         }
     };
@@ -1727,7 +1740,6 @@ mod tests {
         };
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
-        use crate::user_facing_notice::UnsupportedCommand;
 
         #[test]
         fn typing_replaces_the_marked_selection_in_utf16() {
@@ -1781,6 +1793,7 @@ mod tests {
                 ("", 'p', UnsupportedCommand::Put),
                 ("3", 'p', UnsupportedCommand::Put),
                 ("", 'v', UnsupportedCommand::VisualMode),
+                ("3", 'v', UnsupportedCommand::VisualMode),
                 ("", 'G', UnsupportedCommand::LastLine),
                 ("g", 'g', UnsupportedCommand::FirstLine),
                 ("y", 'w', UnsupportedCommand::Yank),
@@ -4001,6 +4014,16 @@ mod tests {
             fn two_j_presses_remember_the_column_across_a_short_line() {
                 check_keys(
                     "jj",
+                    "abcd|ef\nxy\nABCDEF",
+                    "abcdef\nxy\nABCD|EF",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn unsupported_visual_entry_preserves_the_preferred_column() {
+                check_keys(
+                    "jvj",
                     "abcd|ef\nxy\nABCDEF",
                     "abcdef\nxy\nABCD|EF",
                     Mode::Normal,
