@@ -135,8 +135,20 @@ impl PendingCommand {
                 let count = self.effective_count();
                 match key {
                     // Works in normal or visual
+                    VimKey(Char('0'), Plain) => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Start,
+                        })
+                    }
                     VimKey(Char('b'), Plain) => {
                         self.complete_motion(VimMotion::WordBackward { count })
+                    }
+                    VimKey(Char('h'), Plain) => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Left,
+                        })
                     }
                     VimKey(Char('w'), Plain) => {
                         self.complete_motion(VimMotion::WordForward { count })
@@ -153,12 +165,6 @@ impl PendingCommand {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::End,
-                        })
-                    }
-                    VimKey(Char('0'), Plain) => {
-                        self.complete_motion(VimMotion::Line {
-                            count,
-                            motion: LineMotion::Start,
                         })
                     }
                     VimKey(Char('c'), Plain) => self.handle_operator(
@@ -191,12 +197,6 @@ impl PendingCommand {
                         VimParseResult::Unimplemented(
                             UnsupportedCommand::LastLine,
                         )
-                    }
-                    VimKey(Char('h'), Plain) => {
-                        self.complete_motion(VimMotion::Line {
-                            count,
-                            motion: LineMotion::Left,
-                        })
                     }
                     VimKey(Char('i'), Plain) => match self.pending_operator {
                         None => {

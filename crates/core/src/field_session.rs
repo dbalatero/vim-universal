@@ -2095,6 +2095,58 @@ mod tests {
             }
 
             #[test]
+            fn visual_h_and_zero_extend_left_within_the_current_line() {
+                for (before, key, selected, after) in [
+                    ("a😀|bc", 'h', "a|😀b|c", "a|😀bc"),
+                    ("one\n  a|bc", '0', "one\n|  ab|c", "one\n|  abc"),
+                    ("one\n|abc", 'h', "one\n|a|bc", "one\n|abc"),
+                    ("one\n|abc", '0', "one\n|a|bc", "one\n|abc"),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+
+                    let motion = field.type_char(&mut session, 2, key);
+                    assert_eq!(motion.decision, KeyHandlingDecision::Consume);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert!(matches!(moved.ui_state.mode, Mode::Visual(_)));
+                    assert_eq!(field.marked_text(), selected);
+
+                    let exit = escape(&mut session, 3);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, exit.update);
+                    let exited = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_unchanged_update(&exited);
+                    assert_eq!(field.marked_text(), after);
+                }
+            }
+
+            #[test]
+            fn visual_zero_extends_a_pending_count_for_h() {
+                let mut field = FakeField::from_marked_text("0123456789a|bc");
+                let mut session = enter_visual(&mut field);
+
+                for (id, key, pending) in [(2, '1', "1"), (3, '0', "10")] {
+                    let prefix = field.type_char(&mut session, id, key);
+
+                    assert_eq!(prefix.update.ui_state.pending_input, pending);
+                    assert!(prefix.update.requests.is_empty());
+                }
+
+                let motion = field.type_char(&mut session, 4, 'h');
+                let plan = fulfill_one(&mut session, &mut field, motion.update);
+                let moved = fulfill_one(&mut session, &mut field, plan);
+
+                assert_eq!(moved.failure, None);
+                assert!(moved.ui_state.pending_input.is_empty());
+                assert_eq!(field.marked_text(), "0|123456789ab|c");
+            }
+
+            #[test]
             fn counted_visual_motions_cross_lines_and_keep_graphemes_intact() {
                 for (before, key, selected, after) in [
                     (
