@@ -135,6 +135,12 @@ impl PendingCommand {
                 let count = self.effective_count();
                 match key {
                     // Works in normal or visual
+                    VimKey(Char('$'), Plain) => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::End,
+                        })
+                    }
                     VimKey(Char('0'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -144,10 +150,19 @@ impl PendingCommand {
                     VimKey(Char('b'), Plain) => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
+                    VimKey(Char('e'), Plain) => {
+                        self.complete_motion(VimMotion::WordEnd { count })
+                    }
                     VimKey(Char('h'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Left,
+                        })
+                    }
+                    VimKey(Char('l'), Plain) => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Right,
                         })
                     }
                     VimKey(Char('w'), Plain) => {
@@ -161,12 +176,6 @@ impl PendingCommand {
                     }
 
                     // NORMAL mode commands only:
-                    VimKey(Char('$'), Plain) => {
-                        self.complete_motion(VimMotion::Line {
-                            count,
-                            motion: LineMotion::End,
-                        })
-                    }
                     VimKey(Char('c'), Plain) => self.handle_operator(
                         PendingOperatorKind::Edit(VimOperator::Change),
                         count,
@@ -175,9 +184,6 @@ impl PendingCommand {
                         PendingOperatorKind::Edit(VimOperator::Delete),
                         count,
                     ),
-                    VimKey(Char('e'), Plain) => {
-                        self.complete_motion(VimMotion::WordEnd { count })
-                    }
                     VimKey(Char('f'), Plain) => self.await_find_target(
                         FindDirection::Forward,
                         FindLanding::OnTarget,
@@ -217,12 +223,6 @@ impl PendingCommand {
                         self.complete_motion(VimMotion::Line {
                             count,
                             motion: LineMotion::Up,
-                        })
-                    }
-                    VimKey(Char('l'), Plain) => {
-                        self.complete_motion(VimMotion::Line {
-                            count,
-                            motion: LineMotion::Right,
                         })
                     }
                     VimKey(Char('p'), Plain)

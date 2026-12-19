@@ -21,12 +21,12 @@ use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
-    MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
+    CursorPolicy, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
     caret_grapheme_column, characterwise_range, chars_under_cursor_range,
     current_lines_range, find_char_position, inner_pair_range,
-    inner_word_range, line_motion_range, logical_line_range, plan_line_change,
-    plan_line_deletion, word_backward_position, word_end_position,
-    word_forward_position,
+    inner_word_range, line_motion_range, logical_line_range,
+    normal_cursor_position, plan_line_change, plan_line_deletion,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -373,11 +373,12 @@ impl FieldSession {
                     };
                 }
 
+                let text = snapshot.text();
                 let request = self.request_selection_change(
                     Mode::Normal,
-                    selection.cursor(),
+                    normal_cursor_position(text, selection.cursor()),
                     0,
-                    snapshot.text(),
+                    text,
                 );
 
                 FieldSessionUpdate {
@@ -1136,6 +1137,11 @@ fn resolve_command_range(
 ) -> Result<Option<MotionRange>, FieldSessionFailure> {
     let text = snapshot.text();
 
+    let cursor_policy = match command {
+        VimCommand::ExtendSelection(_) => CursorPolicy::AllowPastEnd,
+        _ => CursorPolicy::OnCharacter,
+    };
+
     let motion = match command {
         VimCommand::Operate {
             operator: VimOperator::Change,
@@ -1147,6 +1153,7 @@ fn resolve_command_range(
                 origin,
                 WordEndSearch::AtOrAfterOrigin,
                 *count as usize,
+                cursor_policy,
             )
             .map(Some)
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
@@ -1177,6 +1184,7 @@ fn resolve_command_range(
             origin,
             WordEndSearch::AfterOrigin,
             *count as usize,
+            cursor_policy,
         )
         .map(Some)
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
@@ -1205,6 +1213,7 @@ fn resolve_command_range(
             *motion,
             *count as usize,
             preferred_column,
+            cursor_policy,
         )
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
         VimMotion::InnerPair { count, object } => {
@@ -2095,6 +2104,100 @@ mod tests {
             }
 
             #[test]
+            fn visual_e_advances_to_each_word_end_inclusively() {
+                let mut field =
+                    FakeField::from_marked_text("|one... cafe\u{301}");
+                let mut session = enter_visual(&mut field);
+
+                for (id, selected) in [
+                    (2, "|one|... cafe\u{301}"),
+                    (3, "|one...| cafe\u{301}"),
+                    (4, "|one... cafe\u{301}|"),
+                ] {
+                    let motion = field.type_char(&mut session, id, 'e');
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert!(matches!(moved.ui_state.mode, Mode::Visual(_)));
+                    assert_eq!(field.marked_text(), selected);
+                }
+            }
+
+            #[test]
+            fn visual_cursor_distinguishes_the_last_grapheme_from_eof() {
+                // All five motions highlight "one". Only the cursor differs.
+                for (count, key, cursor, after_h) in [
+                    (None, 'e', 2, "|on|e"),
+                    (Some('2'), 'e', 3, "|one|"),
+                    (None, '$', 3, "|one|"),
+                    (Some('2'), 'l', 2, "|on|e"),
+                    (Some('3'), 'l', 3, "|one|"),
+                ] {
+                    let mut field = FakeField::from_marked_text("|one");
+                    let mut session = enter_visual(&mut field);
+                    if let Some(digit) = count {
+                        let prefix = field.type_char(&mut session, 2, digit);
+                        assert!(prefix.update.requests.is_empty());
+                    }
+
+                    let motion = field.type_char(&mut session, 3, key);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert_eq!(field.marked_text(), "|one|");
+                    assert_eq!(
+                        moved.ui_state.mode,
+                        Mode::Visual(
+                            VisualSelection::at(Utf16Offset(0))
+                                .with_cursor(Utf16Offset(cursor))
+                        ),
+                        "count {count:?}, motion {key}"
+                    );
+
+                    let left = field.type_char(&mut session, 4, 'h');
+                    let plan =
+                        fulfill_one(&mut session, &mut field, left.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert_eq!(field.marked_text(), after_h);
+                }
+            }
+
+            #[test]
+            fn visual_escape_returns_to_the_last_grapheme_on_the_line() {
+                for (before, key, selected, after) in [
+                    ("|a😀", '$', "|a😀|", "a|😀"),
+                    ("on|e\ntwo", 'l', "on|e\n|two", "on|e\ntwo"),
+                    ("|one\r\ntwo", '$', "|one\r\n|two", "on|e\r\ntwo"),
+                    ("on|e", 'e', "on|e|", "on|e"),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+
+                    let motion = field.type_char(&mut session, 2, key);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert_eq!(field.marked_text(), selected);
+
+                    let exit = escape(&mut session, 3);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, exit.update);
+                    let exited = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_unchanged_update(&exited);
+                    assert_eq!(field.marked_text(), after);
+                }
+            }
+
+            #[test]
             fn visual_h_and_zero_extend_left_within_the_current_line() {
                 for (before, key, selected, after) in [
                     ("a😀|bc", 'h', "a|😀b|c", "a|😀bc"),
@@ -2147,8 +2250,23 @@ mod tests {
             }
 
             #[test]
-            fn counted_visual_motions_cross_lines_and_keep_graphemes_intact() {
+            fn counted_visual_motions_respect_line_and_grapheme_boundaries() {
                 for (before, key, selected, after) in [
+                    ("|one", '$', "|o|ne", "|one"),
+                    ("|one\n\ntwo", '$', "|one\n\n|two", "one\n|\ntwo"),
+                    ("on|e\ntwo", 'l', "on|e\n|two", "on|e\ntwo"),
+                    (
+                        "|one\nae\u{301}\nb",
+                        '$',
+                        "|one\nae\u{301}\n|b",
+                        "one\na|e\u{301}\nb",
+                    ),
+                    (
+                        "|one\n\ntwo three",
+                        'e',
+                        "|one\n\ntwo| three",
+                        "one\n\ntw|o three",
+                    ),
                     (
                         "|one two\ne\u{301}lan four",
                         'w',
