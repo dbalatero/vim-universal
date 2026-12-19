@@ -219,10 +219,7 @@ impl FieldSession {
                     update: self.empty_update(),
                 }
             }
-            Mode::Normal => self.handle_normal_input(input),
-            Mode::Visual(selection) => {
-                self.handle_visual_input(input, selection)
-            }
+            Mode::Normal | Mode::Visual(_) => self.handle_command_input(input),
         }
     }
 
@@ -263,7 +260,7 @@ impl FieldSession {
             && facts.permits_normal_entry()
     }
 
-    fn handle_normal_input(&mut self, input: KeyInput) -> KeyResponse {
+    fn handle_command_input(&mut self, input: KeyInput) -> KeyResponse {
         let Ok(key) = VimKey::try_from(input) else {
             // TODO(VIM-41): Apply interrupt and host-shortcut policies
             self.pending_command = PendingCommand::new();
@@ -280,30 +277,7 @@ impl FieldSession {
             };
         };
 
-        self.handle_idle_normal_key(key)
-    }
-
-    pub fn handle_visual_input(
-        &mut self,
-        input: KeyInput,
-        selection: VisualSelection,
-    ) -> KeyResponse {
-        let requests = match VimKey::try_from(input) {
-            Ok(VimKey(Key::Escape, VimModifiers::Plain)) => {
-                vec![self.request_field_snapshot(
-                    FieldOperationPurpose::ExitVisualMode(selection),
-                )]
-            }
-            _ => Vec::new(),
-        };
-
-        KeyResponse {
-            decision: KeyHandlingDecision::Consume,
-            update: FieldSessionUpdate {
-                requests,
-                ..self.empty_update()
-            },
-        }
+        self.handle_idle_key(key)
     }
 
     pub fn handle_snapshot_reply(
@@ -390,15 +364,7 @@ impl FieldSession {
                     return self.finish_operation();
                 }
 
-                let observed = snapshot.selection();
-                let matches = selection
-                    .native_range(snapshot.text())
-                    .is_some_and(|range| {
-                        observed.start() == range.start as u64
-                            && observed.length() == range.len() as u64
-                    });
-
-                if !matches {
+                if !selection.matches_snapshot(&snapshot) {
                     return FieldSessionUpdate {
                         failure: Some(
                             FieldSessionFailure::InvalidPlanningContext,
@@ -447,51 +413,37 @@ impl FieldSession {
     ) -> FieldSessionUpdate {
         match reply.result {
             Ok(snapshot) => {
-                if snapshot.selection().length() != 0 {
-                    // This Normal-mode find requires a collapsed caret.
-                    //
-                    // TODO(VIM-40): Reconcile invalid context when safe instead of retiring.
-                    return FieldSessionUpdate {
-                        failure: Some(
-                            FieldSessionFailure::InvalidPlanningContext,
-                        ),
-                        ..self.retire()
-                    };
-                }
-
                 let text = snapshot.text();
-
-                if matches!(command, VimCommand::EnterVisualMode) {
-                    let origin = Utf16Offset(snapshot.selection().start());
-                    let selection = VisualSelection::at(origin);
-
-                    let Some(range) = selection.native_range(text) else {
+                let origin = match self.mode {
+                    Mode::Normal if snapshot.selection().length() == 0 => {
+                        Utf16Offset(snapshot.selection().start())
+                    }
+                    Mode::Visual(selection)
+                        if selection.matches_snapshot(&snapshot) =>
+                    {
+                        selection.cursor()
+                    }
+                    _ => {
+                        // TODO(VIM-40): Reconcile invalid context when safe instead of retiring.
                         return FieldSessionUpdate {
                             failure: Some(
                                 FieldSessionFailure::InvalidPlanningContext,
                             ),
                             ..self.retire()
                         };
-                    };
+                    }
+                };
 
-                    let request = self.request_selection_change(
-                        Mode::Visual(selection),
-                        Utf16Offset(range.start as u64),
-                        range.len() as u64,
+                if matches!(command, VimCommand::EnterVisualMode) {
+                    return self.request_visual_selection(
+                        VisualSelection::at(origin),
                         text,
                     );
-
-                    return FieldSessionUpdate {
-                        requests: vec![request],
-                        ..self.empty_update()
-                    };
                 }
 
                 if command.tracks_preferred_column()
                     && self.preferred_column.is_none()
                 {
-                    let origin = Utf16Offset(snapshot.selection().start());
-
                     // Track the preferred column at this point.
                     match caret_grapheme_column(text, origin) {
                         Ok(column) => self.preferred_column = Some(column),
@@ -509,6 +461,7 @@ impl FieldSession {
                 let range = match resolve_command_range(
                     &command,
                     &snapshot,
+                    origin,
                     self.preferred_column,
                 ) {
                     Ok(Some(range)) => range,
@@ -528,6 +481,16 @@ impl FieldSession {
                         0,
                         text,
                     ),
+                    VimCommand::ExtendSelection(_) => {
+                        let Mode::Visual(selection) = self.mode else {
+                            unreachable!("can only extend a Visual selection")
+                        };
+
+                        return self.request_visual_selection(
+                            selection.with_cursor(range.destination),
+                            text,
+                        );
+                    }
                     VimCommand::Operate { operator, .. } => {
                         let mode = match operator {
                             VimOperator::Change => Mode::Insert,
@@ -555,7 +518,8 @@ impl FieldSession {
                     }
                     VimCommand::HistoryStep(_)
                     | VimCommand::EnterInsertMode
-                    | VimCommand::EnterVisualMode => {
+                    | VimCommand::EnterVisualMode
+                    | VimCommand::ExitVisualMode => {
                         unreachable!(
                             "only motions and operators request a snapshot"
                         )
@@ -817,11 +781,9 @@ impl FieldSession {
         let mut failure = None;
         let mut requests = Vec::new();
 
-        let session_id = self.id;
-
-        // Keep processing keys while idle and in normal mode. This allows
-        // something like '2w' in the queue to drain properly: since the `2`
-        // doesn't request anything from the host adapter, we need to keep
+        // Keep processing keys while idle and in normal or visual mode. This
+        // allows something like '2w' in the queue to drain properly: since the
+        // `2` doesn't request anything from the host adapter, we need to keep
         // processing keys until we hit the `w` which will ask for a field
         // snapshot back.
         while matches!(self.execution, FieldExecutionState::Idle) {
@@ -830,24 +792,17 @@ impl FieldSession {
                 break;
             };
 
-            let mut record_consumed = |response: KeyResponse| {
-                requests.push(PlatformRequest::DiscardInputs {
-                    session_id,
-                    input_ids: vec![queued.id],
-                });
-
-                requests.extend(response.update.requests);
-                failure = failure.or(response.update.failure);
-            };
-
             match self.mode {
-                Mode::Normal => {
-                    record_consumed(self.handle_normal_input(queued.input))
-                }
+                Mode::Normal | Mode::Visual(_) => {
+                    let response = self.handle_command_input(queued.input);
+                    requests.push(PlatformRequest::DiscardInputs {
+                        session_id: self.id,
+                        input_ids: vec![queued.id],
+                    });
 
-                Mode::Visual(selection) => record_consumed(
-                    self.handle_visual_input(queued.input, selection),
-                ),
+                    requests.extend(response.update.requests);
+                    failure = failure.or(response.update.failure);
+                }
 
                 // We hit an ESC key in the queue for example
                 Mode::Insert
@@ -943,8 +898,8 @@ impl FieldSession {
             )
     }
 
-    fn handle_idle_normal_key(&mut self, key: VimKey) -> KeyResponse {
-        let parsed = self.pending_command.handle_key(key);
+    fn handle_idle_key(&mut self, key: VimKey) -> KeyResponse {
+        let parsed = self.pending_command.handle_key(key, self.mode);
 
         if let VimParseResult::Complete(command) = &parsed
             && !command.tracks_preferred_column()
@@ -972,11 +927,21 @@ impl FieldSession {
             VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
             VimParseResult::Complete(
                 command @ (VimCommand::Move(_)
+                | VimCommand::ExtendSelection(_)
                 | VimCommand::Operate { .. }
                 | VimCommand::EnterVisualMode),
             ) => {
                 vec![self.request_field_snapshot(
                     FieldOperationPurpose::ExecuteCommand(command),
+                )]
+            }
+            VimParseResult::Complete(VimCommand::ExitVisualMode) => {
+                let Mode::Visual(selection) = self.mode else {
+                    unreachable!("can only exit Visual mode from Visual mode")
+                };
+
+                vec![self.request_field_snapshot(
+                    FieldOperationPurpose::ExitVisualMode(selection),
                 )]
             }
             VimParseResult::Complete(VimCommand::HistoryStep(direction)) => {
@@ -1125,6 +1090,31 @@ impl FieldSession {
             length,
         }
     }
+
+    fn request_visual_selection(
+        &mut self,
+        selection: VisualSelection,
+        text: &[u16],
+    ) -> FieldSessionUpdate {
+        let Some(range) = selection.native_range(text) else {
+            return FieldSessionUpdate {
+                failure: Some(FieldSessionFailure::InvalidPlanningContext),
+                ..self.retire()
+            };
+        };
+
+        let request = self.request_selection_change(
+            Mode::Visual(selection),
+            Utf16Offset(range.start as u64),
+            range.len() as u64,
+            text,
+        );
+
+        FieldSessionUpdate {
+            requests: vec![request],
+            ..self.empty_update()
+        }
+    }
 }
 
 fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
@@ -1141,10 +1131,10 @@ fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
 fn resolve_command_range(
     command: &VimCommand,
     snapshot: &FieldSnapshot<'_>,
+    origin: Utf16Offset,
     preferred_column: Option<usize>,
 ) -> Result<Option<MotionRange>, FieldSessionFailure> {
     let text = snapshot.text();
-    let origin = Utf16Offset(snapshot.selection().start());
 
     let motion = match command {
         VimCommand::Operate {
@@ -1161,10 +1151,13 @@ fn resolve_command_range(
             .map(Some)
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
         }
-        VimCommand::Move(motion) | VimCommand::Operate { motion, .. } => motion,
+        VimCommand::Move(motion)
+        | VimCommand::ExtendSelection(motion)
+        | VimCommand::Operate { motion, .. } => motion,
         VimCommand::HistoryStep(_)
         | VimCommand::EnterInsertMode
-        | VimCommand::EnterVisualMode => {
+        | VimCommand::EnterVisualMode
+        | VimCommand::ExitVisualMode => {
             unreachable!("only motions and operators have a command range")
         }
     };
@@ -2072,12 +2065,152 @@ mod tests {
             }
 
             #[test]
+            fn word_motions_shrink_and_reverse_around_the_visual_anchor() {
+                let mut field = FakeField::from_marked_text("one |two three");
+                let mut session = enter_visual(&mut field);
+                let anchor = VisualSelection::at(Utf16Offset(4));
+
+                for (id, key, cursor, selected) in [
+                    (2, 'w', 8, "one |two t|hree"),
+                    (3, 'b', 4, "one |t|wo three"),
+                    (4, 'b', 0, "|one t|wo three"),
+                ] {
+                    let before = session.ui_state().mode;
+                    let motion = field.type_char(&mut session, id, key);
+                    assert_eq!(motion.decision, KeyHandlingDecision::Consume);
+
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    assert_eq!(plan.ui_state.mode, before);
+
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+                    assert_eq!(moved.failure, None);
+                    assert!(moved.requests.is_empty());
+                    assert_eq!(
+                        moved.ui_state.mode,
+                        Mode::Visual(anchor.with_cursor(Utf16Offset(cursor)))
+                    );
+                    assert_eq!(field.marked_text(), selected);
+                }
+            }
+
+            #[test]
+            fn counted_visual_motions_cross_lines_and_keep_graphemes_intact() {
+                for (before, key, selected, after) in [
+                    (
+                        "|one two\ne\u{301}lan four",
+                        'w',
+                        "|one two\ne\u{301}|lan four",
+                        "one two\n|e\u{301}lan four",
+                    ),
+                    (
+                        "one two\ne\u{301}lan |four",
+                        'b',
+                        "one |two\ne\u{301}lan f|our",
+                        "one |two\ne\u{301}lan four",
+                    ),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+
+                    let count = field.type_char(&mut session, 2, '2');
+                    assert_eq!(count.decision, KeyHandlingDecision::Consume);
+                    assert!(count.update.requests.is_empty());
+                    assert_eq!(count.update.ui_state.pending_input, "2");
+
+                    let motion = field.type_char(&mut session, 3, key);
+                    assert!(motion.update.ui_state.pending_input.is_empty());
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert!(matches!(moved.ui_state.mode, Mode::Visual(_)));
+                    assert_eq!(field.marked_text(), selected);
+
+                    let exit = escape(&mut session, 4);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, exit.update);
+                    let exited = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_unchanged_update(&exited);
+                    assert_eq!(field.marked_text(), after);
+                }
+            }
+
+            #[test]
+            fn escape_clears_the_visual_count_before_the_next_motion() {
+                let mut field = FakeField::from_marked_text("|one two three");
+                let mut session = enter_visual(&mut field);
+                let count = field.type_char(&mut session, 2, '2');
+                assert_eq!(count.update.ui_state.pending_input, "2");
+
+                let exit = escape(&mut session, 3);
+                let plan = fulfill_one(&mut session, &mut field, exit.update);
+                let exited = fulfill_one(&mut session, &mut field, plan);
+                assert_unchanged_update(&exited);
+
+                let motion = field.type_char(&mut session, 4, 'w');
+                let plan = fulfill_one(&mut session, &mut field, motion.update);
+                let moved = fulfill_one(&mut session, &mut field, plan);
+
+                assert_unchanged_update(&moved);
+                assert_eq!(field.marked_text(), "one |two three");
+            }
+
+            #[test]
+            fn queued_word_motion_starts_at_the_verified_visual_cursor() {
+                let mut field = FakeField::from_marked_text("|one two three");
+                let mut session = enter_visual(&mut field);
+                let first = field.type_char(&mut session, 2, 'w');
+                let plan = fulfill_one(&mut session, &mut field, first.update);
+
+                let second = field.type_char(&mut session, 3, 'w');
+                assert_eq!(second.decision, KeyHandlingDecision::Defer);
+                assert!(second.update.requests.is_empty());
+
+                let moved = fulfill_one(&mut session, &mut field, plan);
+                assert_eq!(moved.failure, None);
+                assert_eq!(field.marked_text(), "|one t|wo three");
+
+                let [discard, snapshot] = moved.requests.try_into().unwrap();
+                assert!(field.execute(&mut session, discard).is_none());
+                assert!(field.retained.is_empty());
+
+                let plan = field.fulfill(&mut session, snapshot);
+                let moved = fulfill_one(&mut session, &mut field, plan);
+
+                assert_eq!(moved.failure, None);
+                assert!(moved.requests.is_empty());
+                assert_eq!(field.marked_text(), "|one two t|hree");
+            }
+
+            #[test]
+            fn visual_motion_rejects_a_changed_native_selection() {
+                let mut field = FakeField::from_marked_text("|one two");
+                let mut session = enter_visual(&mut field);
+                let motion = field.type_char(&mut session, 2, 'w');
+
+                field = FakeField::from_marked_text("one |t|wo");
+                let update =
+                    fulfill_one(&mut session, &mut field, motion.update);
+
+                assert_eq!(
+                    update.failure,
+                    Some(FieldSessionFailure::InvalidPlanningContext)
+                );
+                assert!(session.is_retired());
+                assert!(update.requests.is_empty());
+                assert_eq!(field.marked_text(), "one |t|wo");
+            }
+
+            #[test]
             fn visual_keys_cannot_replace_selected_text() {
                 let mut field = FakeField::from_marked_text("a|bc");
                 let mut session = enter_visual(&mut field);
                 let visual = session.ui_state();
 
-                for (id, key) in [(2, 'w'), (3, 'x'), (4, 'v')] {
+                for (id, key) in [(2, 'd'), (3, 'x'), (4, 'v')] {
                     let response = field.type_char(&mut session, id, key);
 
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);

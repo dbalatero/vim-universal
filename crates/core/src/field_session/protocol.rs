@@ -105,6 +105,10 @@ impl VisualSelection {
         self.cursor
     }
 
+    pub(super) fn with_cursor(self, cursor: Utf16Offset) -> Self {
+        Self { cursor, ..self }
+    }
+
     pub(super) fn native_range(&self, text: &[u16]) -> Option<Range<usize>> {
         caret_grapheme_column(text, self.anchor).ok()?;
 
@@ -118,6 +122,18 @@ impl VisualSelection {
             self.cursor,
             MotionEndpoint::Inclusive,
         ))
+    }
+
+    pub(super) fn matches_snapshot(
+        &self,
+        snapshot: &FieldSnapshot<'_>,
+    ) -> bool {
+        let observed = snapshot.selection();
+
+        self.native_range(snapshot.text()).is_some_and(|range| {
+            observed.start() == range.start as u64
+                && observed.length() == range.len() as u64
+        })
     }
 }
 
