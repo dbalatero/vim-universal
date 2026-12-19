@@ -391,7 +391,37 @@ final class FieldSessionControllerTests: XCTestCase {
         try await waitForCaret(at: 3, in: editor)
     }
 
-    func testUnsupportedVShowsNoticeBelowNormalUntilNextKey() async throws {
+    func testVisualEntrySelectsAnEmojiAndEscapeRestoresTheCaret()
+        async throws
+    {
+        let field = try await testAXField(
+            "a😀b",
+            selection: NSRange(location: 3, length: 0)
+        )
+        let controller = FieldSessionController()
+        try controller.focusChanged(to: AXFieldAdapter(field.element))
+        defer { try? controller.focusChanged(to: nil) }
+        let event = try XCTUnwrap(CGEvent(source: nil))
+
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        try await waitForCaret(at: 1, in: field.editor)
+
+        XCTAssertEqual(press(.character("v")), .consume)
+        try await waitForSelection(
+            NSRange(location: 1, length: 2),
+            in: field.editor
+        )
+
+        XCTAssertEqual(press(.escape), .consume)
+        try await waitForCaret(at: 1, in: field.editor)
+        XCTAssertEqual(field.editor.string, "a😀b")
+    }
+
+    func testUnsupportedPutShowsNoticeBelowNormalUntilNextKey() async throws {
         let field = try await testAXField(
             "one two",
             multiline: true,
@@ -421,7 +451,7 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         let normalFrame = panel.frame
 
-        await press(.character("v"))
+        await press(.character("p"))
 
         XCTAssertTrue(panel.isVisible)
         XCTAssertGreaterThan(panel.frame.height, normalFrame.height)
@@ -1071,7 +1101,21 @@ private func waitForCaret(
     file: StaticString = #filePath,
     line: UInt = #line
 ) async throws {
-    let expected = NSRange(location: offset, length: 0)
+    try await waitForSelection(
+        NSRange(location: offset, length: 0),
+        in: editor,
+        file: file,
+        line: line
+    )
+}
+
+@MainActor
+private func waitForSelection(
+    _ expected: NSRange,
+    in editor: NSTextView,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async throws {
     let deadline = ContinuousClock.now + .seconds(2)
     while editor.selectedRange() != expected && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(10))
