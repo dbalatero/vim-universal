@@ -1203,7 +1203,7 @@ fn resolve_command_range(
         )
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
         VimMotion::WordForward { count } => {
-            word_forward_position(text, origin, *count as usize)
+            word_forward_position(text, origin, *count as usize, cursor_policy)
                 .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
@@ -2127,10 +2127,12 @@ mod tests {
 
             #[test]
             fn visual_cursor_distinguishes_the_last_grapheme_from_eof() {
-                // All five motions highlight "one". Only the cursor differs.
+                // Each motion highlights "one". Only the cursor differs.
                 for (count, key, cursor, after_h) in [
                     (None, 'e', 2, "|on|e"),
                     (Some('2'), 'e', 3, "|one|"),
+                    (None, 'w', 3, "|one|"),
+                    (Some('4'), 'w', 3, "|one|"),
                     (None, '$', 3, "|one|"),
                     (Some('2'), 'l', 2, "|on|e"),
                     (Some('3'), 'l', 3, "|one|"),
