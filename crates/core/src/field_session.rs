@@ -2250,8 +2250,69 @@ mod tests {
             }
 
             #[test]
+            fn visual_j_and_k_restore_the_column_across_a_short_line() {
+                let mut field = FakeField::from_marked_text("abc|de\nx\nABCDE");
+                let mut session = enter_visual(&mut field);
+
+                for (id, key, selected) in [
+                    (2, 'j', "abc|de\nx\n|ABCDE"),
+                    (3, 'j', "abc|de\nx\nABCD|E"),
+                    (4, 'k', "abc|de\nx\n|ABCDE"),
+                    (5, 'k', "abc|d|e\nx\nABCDE"),
+                ] {
+                    let motion = field.type_char(&mut session, id, key);
+                    assert_eq!(motion.decision, KeyHandlingDecision::Consume);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert!(moved.requests.is_empty());
+                    assert!(matches!(moved.ui_state.mode, Mode::Visual(_)));
+                    assert_eq!(field.marked_text(), selected);
+                }
+            }
+
+            #[test]
+            fn visual_k_preserves_the_column_across_an_empty_line() {
+                let mut field = FakeField::from_marked_text("abcde\n\nABC|DE");
+                let mut session = enter_visual(&mut field);
+
+                for (id, selected) in
+                    [(2, "abcde\n|\nABCD|E"), (3, "abc|de\n\nABCD|E")]
+                {
+                    let motion = field.type_char(&mut session, id, 'k');
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert_eq!(field.marked_text(), selected);
+                }
+
+                let exit = escape(&mut session, 4);
+                let plan = fulfill_one(&mut session, &mut field, exit.update);
+                let exited = fulfill_one(&mut session, &mut field, plan);
+
+                assert_unchanged_update(&exited);
+                assert_eq!(field.marked_text(), "abc|de\n\nABCDE");
+            }
+
+            #[test]
             fn counted_visual_motions_respect_line_and_grapheme_boundaries() {
                 for (before, key, selected, after) in [
+                    (
+                        "abc|de\r\nx\r\nABCDE",
+                        'j',
+                        "abc|de\r\nx\r\nABCD|E",
+                        "abcde\r\nx\r\nABC|DE",
+                    ),
+                    (
+                        "x\nabcde\nABC|DE",
+                        'k',
+                        "x|\nabcde\nABCD|E",
+                        "|x\nabcde\nABCDE",
+                    ),
                     ("|one", '$', "|o|ne", "|one"),
                     ("|one\n\ntwo", '$', "|one\n\n|two", "one\n|\ntwo"),
                     ("on|e\ntwo", 'l', "on|e\n|two", "on|e\ntwo"),

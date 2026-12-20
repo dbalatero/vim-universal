@@ -159,6 +159,18 @@ impl PendingCommand {
                             motion: LineMotion::Left,
                         })
                     }
+                    VimKey(Char('j'), Plain) => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Down,
+                        })
+                    }
+                    VimKey(Char('k'), Plain) => {
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::Up,
+                        })
+                    }
                     VimKey(Char('l'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -213,18 +225,6 @@ impl PendingCommand {
                         }
                         Some(_) => self.await_inner_text_object(),
                     },
-                    VimKey(Char('j'), Plain) => {
-                        self.complete_motion(VimMotion::Line {
-                            count,
-                            motion: LineMotion::Down,
-                        })
-                    }
-                    VimKey(Char('k'), Plain) => {
-                        self.complete_motion(VimMotion::Line {
-                            count,
-                            motion: LineMotion::Up,
-                        })
-                    }
                     VimKey(Char('p'), Plain)
                         if self.pending_operator.is_none() =>
                     {
@@ -501,13 +501,20 @@ impl VimCommand {
     /// Returns true if this command needs to keep track of the preferred
     /// column when executing in field session.
     pub(crate) fn tracks_preferred_column(&self) -> bool {
+        let motion = match self {
+            VimCommand::Move(motion) | VimCommand::ExtendSelection(motion) => {
+                motion
+            }
+            _ => return false,
+        };
+
         // Only when we move with j or k
         matches!(
-            self,
-            VimCommand::Move(VimMotion::Line {
+            motion,
+            VimMotion::Line {
                 motion: LineMotion::Up | LineMotion::Down,
                 ..
-            })
+            }
         )
     }
 }

@@ -885,8 +885,12 @@ pub(crate) fn plan_line_deletion(
         let next_start = next_line_start(text, last_end);
         let next_line = logical_line_range(text, next_start);
         // The next surviving line slides up to the start of the deletion.
-        let caret =
-            line.start + offset_at_grapheme_column(&text[next_line], column);
+        let caret = line.start
+            + offset_at_grapheme_column(
+                &text[next_line],
+                column,
+                CursorPolicy::OnCharacter,
+            );
         return LineDeletion {
             range: line.start..next_start,
             caret_after_deletion: Utf16Offset(caret as u64),
@@ -905,7 +909,11 @@ pub(crate) fn plan_line_deletion(
 
         let previous_line = logical_line_range(text, previous_end);
         let caret = previous_line.start
-            + offset_at_grapheme_column(&text[previous_line], column);
+            + offset_at_grapheme_column(
+                &text[previous_line],
+                column,
+                CursorPolicy::OnCharacter,
+            );
 
         return LineDeletion {
             range: previous_end..text.len(),
@@ -920,20 +928,31 @@ pub(crate) fn plan_line_deletion(
     }
 }
 
-/// Find the requested grapheme's UTF-16 offset, clamping to the last
-/// grapheme on a short line or to zero on an empty line.
+/// Find the UTF-16 offset for a zero-based grapheme column.
 ///
-/// - In `"😀ab"`, column 1 points to `a` at offset 2 because the emoji uses two UTF-16 units.
-/// - In that same line, column 9 clamps to `b` at offset 3.
-/// - In `""`, every column maps to offset 0.
-fn offset_at_grapheme_column(line: &[u16], column: usize) -> usize {
+/// On short lines, `cursor_policy` determines whether the cursor
+/// clamps to the last grapheme or the boundary immediately after it.
+///
+/// | Line     | Column | `OnCharacter` | `AllowPastEnd` |
+/// |----------|--------|---------------|----------------|
+/// | `"abc"`  | 1      | 1             | 1              |
+/// | `"abc"`  | 3      | 2             | 3              |
+/// | `"abc"`  | 9      | 2             | 3              |
+/// | `"😀ab"` | 1      | 2             | 2              |
+/// | `"😀ab"` | 9      | 3             | 4              |
+/// | `""`     | 9      | 0             | 0              |
+fn offset_at_grapheme_column(
+    line: &[u16],
+    column: usize,
+    cursor_policy: CursorPolicy,
+) -> usize {
     let mut last_start = 0;
 
     for (index, start) in GraphemeClusterSegmenter::new()
         .segment_utf16(line)
         .enumerate()
     {
-        if start == line.len() {
+        if start == line.len() && cursor_policy == CursorPolicy::OnCharacter {
             // The segmenter also yields the boundary past the last grapheme
             break;
         }
@@ -1164,7 +1183,11 @@ pub(crate) fn line_motion_range(
             };
 
             let caret = current.start
-                + offset_at_grapheme_column(&text[current], column);
+                + offset_at_grapheme_column(
+                    &text[current],
+                    column,
+                    cursor_policy,
+                );
 
             Ok(Some(MotionRange {
                 origin,
@@ -1201,7 +1224,11 @@ pub(crate) fn line_motion_range(
             };
 
             let caret = current.start
-                + offset_at_grapheme_column(&text[current], column);
+                + offset_at_grapheme_column(
+                    &text[current],
+                    column,
+                    cursor_policy,
+                );
 
             Ok(Some(MotionRange {
                 origin,
