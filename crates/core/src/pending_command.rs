@@ -115,10 +115,15 @@ impl PendingCommand {
 
     fn parse_key(&mut self, key: VimKey, mode: Mode) -> VimParseResult {
         if key == VimKey(Escape, Plain) {
+            let awaiting_find_target = matches!(
+                self.state,
+                PendingCommandState::AwaitFindTarget { .. }
+            );
+
             *self = Self::new();
 
             return match mode {
-                Mode::Visual(_) => {
+                Mode::Visual(_) if !awaiting_find_target => {
                     VimParseResult::Complete(VimCommand::ExitVisualMode)
                 }
                 _ => VimParseResult::Canceled,
@@ -155,6 +160,14 @@ impl PendingCommand {
                     VimKey(Char('e'), Plain) => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
+                    VimKey(Char('f'), Plain) => self.await_find_target(
+                        FindDirection::Forward,
+                        FindLanding::OnTarget,
+                    ),
+                    VimKey(Char('F'), Plain) => self.await_find_target(
+                        FindDirection::Backward,
+                        FindLanding::OnTarget,
+                    ),
                     VimKey(Char('h'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -179,6 +192,14 @@ impl PendingCommand {
                             motion: LineMotion::Right,
                         })
                     }
+                    VimKey(Char('t'), Plain) => self.await_find_target(
+                        FindDirection::Forward,
+                        FindLanding::BeforeTarget,
+                    ),
+                    VimKey(Char('T'), Plain) => self.await_find_target(
+                        FindDirection::Backward,
+                        FindLanding::BeforeTarget,
+                    ),
                     VimKey(Char('w'), Plain) => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
@@ -197,14 +218,6 @@ impl PendingCommand {
                     VimKey(Char('d'), Plain) => self.handle_operator(
                         PendingOperatorKind::Edit(VimOperator::Delete),
                         count,
-                    ),
-                    VimKey(Char('f'), Plain) => self.await_find_target(
-                        FindDirection::Forward,
-                        FindLanding::OnTarget,
-                    ),
-                    VimKey(Char('F'), Plain) => self.await_find_target(
-                        FindDirection::Backward,
-                        FindLanding::OnTarget,
                     ),
                     VimKey(Char('g'), Plain) => {
                         self.state = PendingCommandState::AwaitGCommand;
@@ -238,14 +251,6 @@ impl PendingCommand {
                     {
                         self.complete_history_step(HistoryDirection::Redo)
                     }
-                    VimKey(Char('t'), Plain) => self.await_find_target(
-                        FindDirection::Forward,
-                        FindLanding::BeforeTarget,
-                    ),
-                    VimKey(Char('T'), Plain) => self.await_find_target(
-                        FindDirection::Backward,
-                        FindLanding::BeforeTarget,
-                    ),
                     VimKey(Char('u'), Plain)
                         if self.pending_operator.is_none() =>
                     {
