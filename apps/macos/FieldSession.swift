@@ -53,6 +53,7 @@ extension FieldInputFacts {
 public enum SessionMode: Equatable {
     case insert
     case normal
+    case visual
 }
 
 public enum UserFacingNotice: Equatable {
@@ -734,6 +735,8 @@ func decodeSessionUiState(_ raw: VUOwnedUiState) throws -> SessionUiState {
         mode = .insert
     case VU_MODE_NORMAL:
         mode = .normal
+    case VU_MODE_VISUAL:
+        mode = .visual
     default:
         throw SessionError.invalidMode(raw.mode)
     }

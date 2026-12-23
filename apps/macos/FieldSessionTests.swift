@@ -678,6 +678,16 @@ final class FieldSessionTests: XCTestCase {
         }
     }
 
+    func testDecodesVisualMode() throws {
+        var raw = VUOwnedUiState()
+        raw.status = VU_STATUS_OK
+        raw.mode = VU_MODE_VISUAL
+
+        let state = try decodeSessionUiState(raw)
+
+        XCTAssertEqual(state.mode, .visual)
+    }
+
     func testDecodesNonemptyUTF8IntoIndependentSwiftText() throws {
         // Include multibyte UTF-8 and an embedded NUL to verify byte-length
         // decoding rather than UTF-16 or NUL-terminated decoding.
