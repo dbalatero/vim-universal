@@ -21,10 +21,11 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
     MotionEndpoint, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
-    caret_grapheme_column, chars_under_cursor_range, current_lines_range,
-    find_char_position, inner_pair_range, inner_word_range, line_motion_range,
-    logical_line_range, plan_line_change, plan_line_deletion,
-    word_backward_position, word_end_position, word_forward_position,
+    caret_grapheme_column, characterwise_range, chars_under_cursor_range,
+    current_lines_range, find_char_position, inner_pair_range,
+    inner_word_range, line_motion_range, logical_line_range, plan_line_change,
+    plan_line_deletion, word_backward_position, word_end_position,
+    word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -930,7 +931,7 @@ impl FieldSession {
     ) -> (Range<usize>, Option<Utf16Offset>) {
         match range.kind {
             MotionRangeKind::Characterwise(endpoint) => {
-                let deletion = Self::characterwise_deletion_range(
+                let deletion = characterwise_range(
                     text,
                     range.origin,
                     range.destination,
@@ -981,34 +982,6 @@ impl FieldSession {
                 (plan.range, Some(plan.caret_after_deletion))
             }
         }
-    }
-
-    fn characterwise_deletion_range(
-        text: &[u16],
-        origin: Utf16Offset,
-        destination: Utf16Offset,
-        endpoint: MotionEndpoint,
-    ) -> Range<usize> {
-        // origin and destination can be either something like (0, 4) or (4, 0)
-        // depending on direction, so we have to figure out which is the lower
-        // or upper value
-        let lower = origin.0.min(destination.0);
-        let upper = origin.0.max(destination.0);
-
-        let end = match endpoint {
-            MotionEndpoint::Exclusive => upper,
-            MotionEndpoint::Inclusive => {
-                let tail = &text[upper as usize..];
-                let width = GraphemeClusterSegmenter::new()
-                    .segment_utf16(tail)
-                    .nth(1) // grab the next boundary after `upper` position
-                    .unwrap_or(0); // 0 if we're at EOF
-
-                upper + width as u64
-            }
-        };
-
-        (lower as usize)..(end as usize)
     }
 
     fn request_delete_range(
