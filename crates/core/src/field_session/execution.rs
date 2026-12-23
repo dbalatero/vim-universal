@@ -1,4 +1,5 @@
 use super::protocol::{Mode, OperationId};
+use crate::field_session::protocol::VisualSelection;
 use crate::motion::Utf16Offset;
 use crate::pending_command::VimCommand;
 
@@ -6,7 +7,7 @@ use crate::pending_command::VimCommand;
 pub(super) enum FieldOperationPurpose {
     ExecuteCommand(VimCommand),
     EnterNormalMode,
-    RestoreCaretAfterEdit,
+    ExitVisualMode(VisualSelection),
 }
 
 pub(super) struct InFlightOperation {
@@ -27,7 +28,7 @@ pub(super) enum PendingFieldRequest {
     },
     SelectionChange {
         operation_id: OperationId,
-        purpose: FieldOperationPurpose,
+        mode_after_selection: Mode,
         expected_start: Utf16Offset,
         expected_length: u64,
         planning_text: Vec<u16>,

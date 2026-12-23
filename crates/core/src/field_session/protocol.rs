@@ -1,7 +1,12 @@
 //! Platform-neutral inputs, outputs, and identities for field sessions.
 
+use std::ops::Range;
+
 use crate::{
-    field_snapshot::FieldSnapshot, motion::Utf16Offset,
+    field_snapshot::FieldSnapshot,
+    motion::{
+        MotionEndpoint, Utf16Offset, caret_grapheme_column, characterwise_range,
+    },
     user_facing_notice::UserFacingNotice,
 };
 
@@ -56,7 +61,6 @@ pub struct FieldSessionUpdate {
 pub enum Mode {
     Insert,
     Normal,
-    #[expect(dead_code, reason = "Visual entry awaits selection support")]
     Visual(VisualSelection),
 }
 
@@ -87,6 +91,34 @@ pub(crate) struct VisualSelection {
 
     /// Where the active endpoint is
     cursor: Utf16Offset,
+}
+
+impl VisualSelection {
+    pub(super) fn at(position: Utf16Offset) -> Self {
+        Self {
+            anchor: position,
+            cursor: position,
+        }
+    }
+
+    pub(super) fn cursor(&self) -> Utf16Offset {
+        self.cursor
+    }
+
+    pub(super) fn native_range(&self, text: &[u16]) -> Option<Range<usize>> {
+        caret_grapheme_column(text, self.anchor).ok()?;
+
+        if self.cursor != self.anchor {
+            caret_grapheme_column(text, self.cursor).ok()?;
+        }
+
+        Some(characterwise_range(
+            text,
+            self.anchor,
+            self.cursor,
+            MotionEndpoint::Inclusive,
+        ))
+    }
 }
 
 /// Defines work that the platform adapter needs to do on behalf of a field session
@@ -281,6 +313,35 @@ impl FieldInputFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod visual_selection {
+        use super::*;
+
+        #[test]
+        fn native_range_at_entry_includes_the_whole_grapheme() {
+            let text: Vec<_> = "a👩‍💻b".encode_utf16().collect();
+            let selection = VisualSelection::at(Utf16Offset(1));
+
+            let range = selection.native_range(&text);
+
+            assert_eq!(range, Some(1..6));
+        }
+
+        #[test]
+        fn native_range_includes_both_endpoints_in_either_direction() {
+            let text: Vec<_> = "ab😀cd".encode_utf16().collect();
+            for (anchor, cursor) in [(1, 2), (2, 1)] {
+                let selection = VisualSelection {
+                    anchor: Utf16Offset(anchor),
+                    cursor: Utf16Offset(cursor),
+                };
+
+                let range = selection.native_range(&text);
+
+                assert_eq!(range, Some(1..4));
+            }
+        }
+    }
 
     mod field_input_facts {
         use super::*;
