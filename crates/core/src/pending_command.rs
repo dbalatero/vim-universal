@@ -5,7 +5,9 @@ use crate::{
         VimKey,
         VimModifiers::{Ctrl, Plain},
     },
-    motion::{FindDirection, FindLanding, LineMotion, PairTextObject},
+    motion::{
+        FindDirection, FindLanding, LineMotion, PairTextObject, PreferredColumn,
+    },
     user_facing_notice::UnsupportedCommand,
 };
 
@@ -498,9 +500,8 @@ pub(crate) enum VimCommand {
 }
 
 impl VimCommand {
-    /// Returns true if this command needs to keep track of the preferred
-    /// column when executing in field session.
-    pub(crate) fn tracks_preferred_column(&self) -> bool {
+    /// Returns true if this command is a vertical linewise motion.
+    pub(crate) fn is_vertical_motion(&self) -> bool {
         let motion = match self {
             VimCommand::Move(motion) | VimCommand::ExtendSelection(motion) => {
                 motion
@@ -516,6 +517,31 @@ impl VimCommand {
                 ..
             }
         )
+    }
+
+    pub(crate) fn preferred_column(
+        &self,
+        current_preference: Option<PreferredColumn>,
+    ) -> Option<PreferredColumn> {
+        if self.is_vertical_motion() {
+            return current_preference;
+        }
+
+        match self {
+            Self::Move(motion) | Self::ExtendSelection(motion)
+                if matches!(
+                    motion,
+                    VimMotion::Line {
+                        motion: LineMotion::End,
+                        ..
+                    }
+                ) =>
+            {
+                Some(PreferredColumn::EndOfLine)
+            }
+            Self::EnterVisualMode => current_preference,
+            _ => None,
+        }
     }
 }
 

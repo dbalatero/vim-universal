@@ -21,10 +21,10 @@ use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
-    CursorPolicy, MotionRange, MotionRangeKind, Utf16Offset, WordEndSearch,
-    caret_grapheme_column, characterwise_range, chars_under_cursor_range,
-    current_lines_range, find_char_position, inner_pair_range,
-    inner_word_range, line_motion_range, logical_line_range,
+    CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn, Utf16Offset,
+    WordEndSearch, caret_grapheme_column, characterwise_range,
+    chars_under_cursor_range, current_lines_range, find_char_position,
+    inner_pair_range, inner_word_range, line_motion_range, logical_line_range,
     normal_cursor_position, plan_line_change, plan_line_deletion,
     word_backward_position, word_end_position, word_forward_position,
 };
@@ -55,7 +55,7 @@ pub struct FieldSession {
 
     /// When we move with j/k, we want to remember what column the user started
     /// from so we can target that column if it exists on each line.
-    preferred_column: Option<usize>,
+    preferred_column: Option<PreferredColumn>,
 }
 
 enum FieldSessionLifecycle {
@@ -442,12 +442,15 @@ impl FieldSession {
                     );
                 }
 
-                if command.tracks_preferred_column()
+                if command.is_vertical_motion()
                     && self.preferred_column.is_none()
                 {
                     // Track the preferred column at this point.
                     match caret_grapheme_column(text, origin) {
-                        Ok(column) => self.preferred_column = Some(column),
+                        Ok(column) => {
+                            self.preferred_column =
+                                Some(PreferredColumn::Column(column))
+                        }
                         Err(_) => {
                             return FieldSessionUpdate {
                                 failure: Some(
@@ -902,12 +905,9 @@ impl FieldSession {
     fn handle_idle_key(&mut self, key: VimKey) -> KeyResponse {
         let parsed = self.pending_command.handle_key(key, self.mode);
 
-        if let VimParseResult::Complete(command) = &parsed
-            && !command.tracks_preferred_column()
-        {
-            // Clear out the preferred_column if this command doesn't need to
-            // track it.
-            self.preferred_column = None;
+        if let VimParseResult::Complete(command) = &parsed {
+            self.preferred_column =
+                command.preferred_column(self.preferred_column);
         }
 
         if matches!(
@@ -1133,7 +1133,7 @@ fn resolve_command_range(
     command: &VimCommand,
     snapshot: &FieldSnapshot<'_>,
     origin: Utf16Offset,
-    preferred_column: Option<usize>,
+    preferred_column: Option<PreferredColumn>,
 ) -> Result<Option<MotionRange>, FieldSessionFailure> {
     let text = snapshot.text();
 
@@ -1983,19 +1983,19 @@ mod tests {
             }
         }
 
+        fn escape(session: &mut FieldSession, id: u64) -> KeyResponse {
+            session.handle_input_key(
+                InputId(id),
+                KeyInput {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+                supported_field_facts(),
+            )
+        }
+
         mod visual_mode {
             use super::*;
-
-            fn escape(session: &mut FieldSession, id: u64) -> KeyResponse {
-                session.handle_input_key(
-                    InputId(id),
-                    KeyInput {
-                        key: Key::Escape,
-                        modifiers: Modifiers::default(),
-                    },
-                    supported_field_facts(),
-                )
-            }
 
             fn fulfill_one(
                 session: &mut FieldSession,
@@ -4579,7 +4579,10 @@ mod tests {
                 let mut field = FakeField::from_marked_text(initial);
 
                 for (id, key) in (1..).zip(keys.chars()) {
-                    let response = field.type_char(&mut session, id, key);
+                    let response = match key {
+                        '\x1b' => escape(&mut session, id),
+                        _ => field.type_char(&mut session, id, key),
+                    };
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
                     let mut update = response.update;
                     if matches!(key, 'j' | 'k') {
@@ -4640,6 +4643,72 @@ mod tests {
                     "jj",
                     "abcd|ef\nxy\nABCDEF",
                     "abcdef\nxy\nABCD|EF",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn dollar_keeps_j_at_line_end_across_a_short_line() {
+                check_keys(
+                    "$jj",
+                    "|abc\nx\nabcdef",
+                    "abc\nx\nabcde|f",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn dollar_keeps_counted_k_at_line_end() {
+                check_keys(
+                    "$2k",
+                    "abcdef\nx\n|abc",
+                    "abcde|f\nx\nabc",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn h_after_dollar_restores_a_numeric_column() {
+                check_keys(
+                    "$hjj",
+                    "|abc\nx\nabcdef",
+                    "abc\nx\na|bcdef",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn visual_dollar_keeps_j_past_the_last_grapheme() {
+                let selection = VisualSelection::at(Utf16Offset(0))
+                    .with_cursor(Utf16Offset(12));
+
+                check_keys(
+                    "v$jj",
+                    "|abc\nx\nabcdef\ntail",
+                    "|abc\nx\nabcdef\n|tail",
+                    Mode::Visual(selection),
+                );
+            }
+
+            #[test]
+            fn entering_visual_after_dollar_preserves_end_of_line() {
+                let selection = VisualSelection::at(Utf16Offset(2))
+                    .with_cursor(Utf16Offset(12));
+
+                check_keys(
+                    "$vjj",
+                    "|abc\nx\nabcdef\ntail",
+                    "ab|c\nx\nabcdef\n|tail",
+                    Mode::Visual(selection),
+                );
+            }
+
+            #[test]
+            fn exiting_visual_after_dollar_resets_end_of_line() {
+                check_keys(
+                    "v$\x1bjj",
+                    "|abc\nx\nabcdef",
+                    "abc\nx\nab|cdef",
                     Mode::Normal,
                 );
             }
