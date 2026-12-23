@@ -2057,6 +2057,60 @@ mod tests {
             }
 
             #[test]
+            fn v_exits_visual_at_the_active_cursor_after_verified_collapse() {
+                for (motion, after) in [
+                    (None, "one |two three"),
+                    (Some('w'), "one two |three"),
+                    (Some('b'), "|one two three"),
+                ] {
+                    let mut field =
+                        FakeField::from_marked_text("one |two three");
+                    let mut session = enter_visual(&mut field);
+                    if let Some(key) = motion {
+                        let response = field.type_char(&mut session, 2, key);
+                        let plan = fulfill_one(
+                            &mut session,
+                            &mut field,
+                            response.update,
+                        );
+                        let moved = fulfill_one(&mut session, &mut field, plan);
+                        assert_eq!(moved.failure, None);
+                    }
+
+                    let visual = session.ui_state().mode;
+                    assert!(matches!(visual, Mode::Visual(_)));
+                    let exit = field.type_char(&mut session, 3, 'v');
+                    assert_eq!(exit.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(exit.update.ui_state.mode, visual);
+
+                    let plan =
+                        fulfill_one(&mut session, &mut field, exit.update);
+                    assert_eq!(plan.ui_state.mode, visual);
+
+                    let exited = fulfill_one(&mut session, &mut field, plan);
+                    assert_unchanged_update(&exited);
+                    assert_eq!(field.marked_text(), after);
+                }
+            }
+
+            #[test]
+            fn v_as_a_find_target_keeps_visual_mode_active() {
+                let mut field =
+                    FakeField::from_marked_text("one |two three velvet");
+                let mut session = enter_visual(&mut field);
+                type_find_prefix(&mut session, &mut field, 2, "f");
+
+                let target = field.type_char(&mut session, 3, 'v');
+                let plan = fulfill_one(&mut session, &mut field, target.update);
+                let moved = fulfill_one(&mut session, &mut field, plan);
+
+                assert_eq!(moved.failure, None);
+                assert!(moved.ui_state.pending_input.is_empty());
+                assert!(matches!(moved.ui_state.mode, Mode::Visual(_)));
+                assert_eq!(field.marked_text(), "one |two three v|elvet");
+            }
+
+            #[test]
             fn visual_entry_rejects_a_caret_inside_a_grapheme() {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text("e|\u{301}x");
@@ -2483,23 +2537,35 @@ mod tests {
             }
 
             #[test]
-            fn escape_clears_the_visual_count_before_the_next_motion() {
-                let mut field = FakeField::from_marked_text("|one two three");
-                let mut session = enter_visual(&mut field);
-                let count = field.type_char(&mut session, 2, '2');
-                assert_eq!(count.update.ui_state.pending_input, "2");
+            fn exiting_visual_clears_the_count_before_the_next_motion() {
+                for key in [Key::Escape, Key::Character('v')] {
+                    let mut field =
+                        FakeField::from_marked_text("|one two three");
+                    let mut session = enter_visual(&mut field);
+                    let count = field.type_char(&mut session, 2, '2');
+                    assert_eq!(count.update.ui_state.pending_input, "2");
 
-                let exit = escape(&mut session, 3);
-                let plan = fulfill_one(&mut session, &mut field, exit.update);
-                let exited = fulfill_one(&mut session, &mut field, plan);
-                assert_unchanged_update(&exited);
+                    let exit = session.handle_input_key(
+                        InputId(3),
+                        KeyInput {
+                            key,
+                            modifiers: Modifiers::default(),
+                        },
+                        supported_field_facts(),
+                    );
+                    let plan =
+                        fulfill_one(&mut session, &mut field, exit.update);
+                    let exited = fulfill_one(&mut session, &mut field, plan);
+                    assert_unchanged_update(&exited);
 
-                let motion = field.type_char(&mut session, 4, 'w');
-                let plan = fulfill_one(&mut session, &mut field, motion.update);
-                let moved = fulfill_one(&mut session, &mut field, plan);
+                    let motion = field.type_char(&mut session, 4, 'w');
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
 
-                assert_unchanged_update(&moved);
-                assert_eq!(field.marked_text(), "one |two three");
+                    assert_unchanged_update(&moved);
+                    assert_eq!(field.marked_text(), "one |two three");
+                }
             }
 
             #[test]
@@ -2554,7 +2620,7 @@ mod tests {
                 let mut session = enter_visual(&mut field);
                 let visual = session.ui_state();
 
-                for (id, key) in [(2, 'd'), (3, 'x'), (4, 'v')] {
+                for (id, key) in [(2, 'd'), (3, 'x')] {
                     let response = field.type_char(&mut session, id, key);
 
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
@@ -2564,13 +2630,19 @@ mod tests {
                 }
             }
 
-            #[test]
-            fn escape_queued_during_entry_runs_in_visual_mode() {
+            fn check_queued_visual_exit(key: Key) {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text("a|bc");
                 let entry = field.type_char(&mut session, 1, 'v');
 
-                let exit = escape(&mut session, 2);
+                let exit = session.handle_input_key(
+                    InputId(2),
+                    KeyInput {
+                        key,
+                        modifiers: Modifiers::default(),
+                    },
+                    supported_field_facts(),
+                );
                 assert_eq!(exit.decision, KeyHandlingDecision::Defer);
                 assert!(exit.update.requests.is_empty());
 
@@ -2591,6 +2663,16 @@ mod tests {
 
                 assert_unchanged_update(&exited);
                 assert_eq!(field.marked_text(), "a|bc");
+            }
+
+            #[test]
+            fn escape_queued_during_entry_runs_in_visual_mode() {
+                check_queued_visual_exit(Key::Escape);
+            }
+
+            #[test]
+            fn second_v_queued_during_entry_exits_visual_mode() {
+                check_queued_visual_exit(Key::Character('v'));
             }
 
             #[test]
