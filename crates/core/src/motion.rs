@@ -980,6 +980,29 @@ pub(crate) enum CursorPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreferredColumn {
+    /// A specific column offset
+    Column(usize),
+
+    /// Whatever the EOL column is, computed for the line in question
+    EndOfLine,
+}
+
+impl PreferredColumn {
+    fn offset(&self, line: &[u16], policy: CursorPolicy) -> usize {
+        match self {
+            Self::Column(column) => {
+                offset_at_grapheme_column(line, *column, policy)
+            }
+            Self::EndOfLine => match policy {
+                CursorPolicy::OnCharacter => last_grapheme_start(line),
+                CursorPolicy::AllowPastEnd => line.len(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LineMotion {
     Left,  // h
     Right, // l
@@ -1046,7 +1069,7 @@ pub(crate) fn line_motion_range(
     origin: Utf16Offset,
     motion: LineMotion,
     count: usize,
-    preferred_column: Option<usize>,
+    preferred_column: Option<PreferredColumn>,
     cursor_policy: CursorPolicy,
 ) -> Result<Option<MotionRange>, LineMotionError> {
     if count == 0 {
@@ -1143,12 +1166,8 @@ pub(crate) fn line_motion_range(
                     logical_line_range(text, next_line_start(text, line.end));
             }
 
-            let destination = match cursor_policy {
-                CursorPolicy::OnCharacter => {
-                    line.start + last_grapheme_start(&text[line])
-                }
-                CursorPolicy::AllowPastEnd => line.end,
-            };
+            let destination = line.start
+                + PreferredColumn::EndOfLine.offset(&text[line], cursor_policy);
 
             Ok(Some(MotionRange {
                 origin,
@@ -1182,15 +1201,13 @@ pub(crate) fn line_motion_range(
 
             let column = match preferred_column {
                 Some(column) => column,
-                None => caret_grapheme_column(text, origin)?,
+                None => PreferredColumn::Column(caret_grapheme_column(
+                    text, origin,
+                )?),
             };
 
-            let caret = current.start
-                + offset_at_grapheme_column(
-                    &text[current],
-                    column,
-                    cursor_policy,
-                );
+            let caret =
+                current.start + column.offset(&text[current], cursor_policy);
 
             Ok(Some(MotionRange {
                 origin,
@@ -1223,15 +1240,13 @@ pub(crate) fn line_motion_range(
 
             let column = match preferred_column {
                 Some(column) => column,
-                None => caret_grapheme_column(text, origin)?,
+                None => PreferredColumn::Column(caret_grapheme_column(
+                    text, origin,
+                )?),
             };
 
-            let caret = current.start
-                + offset_at_grapheme_column(
-                    &text[current],
-                    column,
-                    cursor_policy,
-                );
+            let caret =
+                current.start + column.offset(&text[current], cursor_policy);
 
             Ok(Some(MotionRange {
                 origin,
