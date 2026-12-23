@@ -442,6 +442,7 @@ pub(crate) fn word_end_position(
     origin: Utf16Offset,
     search: WordEndSearch,
     count: usize,
+    cursor_policy: CursorPolicy,
 ) -> Result<MotionRange, WordMotionError> {
     if count == 0 {
         return Err(WordMotionError::InvalidCount);
@@ -472,6 +473,13 @@ pub(crate) fn word_end_position(
     let mut remaining = count;
     let mut previous: Option<(WordClass, usize)> = None;
 
+    let is_eligible_word_end = |class: WordClass, offset: usize| {
+        let word_end_in_range =
+            offset > origin_index || search == WordEndSearch::AtOrAfterOrigin;
+
+        class.is_word() && word_end_in_range
+    };
+
     for position in positions {
         let mut chars = char::decode_utf16(text[position..].iter().copied());
         let Some(decoded) = chars.next() else { break };
@@ -479,30 +487,37 @@ pub(crate) fn word_end_position(
 
         let class = WordClass::of(ch);
 
-        if let Some((previous_class, previous_offset)) = previous {
-            let previous_grapheme_ended_word =
-                previous_class.is_word() && previous_class != class;
+        if let Some((previous_class, previous_offset)) = previous
+            && previous_class != class
+            && is_eligible_word_end(previous_class, previous_offset)
+        {
+            remaining -= 1;
 
-            let word_end_in_range = previous_offset > origin_index
-                || search == WordEndSearch::AtOrAfterOrigin;
-
-            if previous_grapheme_ended_word && word_end_in_range {
-                remaining -= 1;
-                if remaining == 0 {
-                    return Ok(MotionRange {
-                        origin,
-                        destination: Utf16Offset(previous_offset as u64),
-                        kind: MotionRangeKind::char_inclusive(),
-                    });
-                }
+            if remaining == 0 {
+                return Ok(MotionRange {
+                    origin,
+                    destination: Utf16Offset(previous_offset as u64),
+                    kind: MotionRangeKind::char_inclusive(),
+                });
             }
         }
 
         previous = Some((class, position));
     }
 
+    // EOF can terminate a word without a change in character class.
+    if let Some((class, offset)) = previous
+        && is_eligible_word_end(class, offset)
+    {
+        remaining -= 1;
+    }
+
     let destination =
-        previous.map_or(origin, |(_, offset)| Utf16Offset(offset as u64));
+        if remaining > 0 && cursor_policy == CursorPolicy::AllowPastEnd {
+            Utf16Offset(text.len() as u64)
+        } else {
+            previous.map_or(origin, |(_, offset)| Utf16Offset(offset as u64))
+        };
 
     Ok(MotionRange {
         origin,
@@ -934,6 +949,15 @@ fn offset_at_grapheme_column(line: &[u16], column: usize) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorPolicy {
+    /// Clamp to the last grapheme of a nonempty line.
+    OnCharacter,
+
+    /// Allow the cursor at the boundary after the last grapheme.
+    AllowPastEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LineMotion {
     Left,  // h
     Right, // l
@@ -972,12 +996,36 @@ pub(crate) fn caret_grapheme_column(
     Ok(column)
 }
 
+fn last_grapheme_start(text: &[u16]) -> usize {
+    GraphemeClusterSegmenter::new()
+        .segment_utf16(text)
+        .take_while(|&offset| offset < text.len())
+        .last()
+        .unwrap_or(0)
+}
+
+pub(crate) fn normal_cursor_position(
+    text: &[u16],
+    cursor: Utf16Offset,
+) -> Utf16Offset {
+    let index = cursor.0 as usize;
+    let line = logical_line_range(text, index);
+
+    if index == line.end {
+        let position = line.start + last_grapheme_start(&text[line]);
+        Utf16Offset(position as u64)
+    } else {
+        cursor
+    }
+}
+
 pub(crate) fn line_motion_range(
     text: &[u16],
     origin: Utf16Offset,
     motion: LineMotion,
     count: usize,
     preferred_column: Option<usize>,
+    cursor_policy: CursorPolicy,
 ) -> Result<Option<MotionRange>, LineMotionError> {
     if count == 0 {
         return Err(LineMotionError::InvalidCount);
@@ -1026,7 +1074,10 @@ pub(crate) fn line_motion_range(
             let line = logical_line_range(text, origin_index);
             let destination = positions
                 .skip(1)
-                .take_while(|&offset| offset < line.end)
+                .take_while(|&offset| match cursor_policy {
+                    CursorPolicy::OnCharacter => offset < line.end,
+                    CursorPolicy::AllowPastEnd => offset <= line.end,
+                })
                 .take(count)
                 .last()
                 .unwrap_or(origin_index);
@@ -1070,13 +1121,12 @@ pub(crate) fn line_motion_range(
                     logical_line_range(text, next_line_start(text, line.end));
             }
 
-            let last_start = segmenter
-                .segment_utf16(&text[line.clone()])
-                .take_while(|&offset| offset < line.len())
-                .last()
-                .unwrap_or(0);
-
-            let destination = line.start + last_start;
+            let destination = match cursor_policy {
+                CursorPolicy::OnCharacter => {
+                    line.start + last_grapheme_start(&text[line])
+                }
+                CursorPolicy::AllowPastEnd => line.end,
+            };
 
             Ok(Some(MotionRange {
                 origin,
@@ -2276,6 +2326,7 @@ mod tests {
                 LineMotion::End,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(0, 1, Inclusive))));
@@ -2291,6 +2342,7 @@ mod tests {
                 LineMotion::End,
                 2,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(1, 7, Inclusive))));
@@ -2306,6 +2358,7 @@ mod tests {
                 LineMotion::End,
                 9,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(1, 6, Inclusive))));
@@ -2316,8 +2369,14 @@ mod tests {
             let text: Vec<u16> = "one\ntwo".encode_utf16().collect();
             let origin = Utf16Offset(5);
 
-            let result =
-                line_motion_range(&text, origin, LineMotion::End, 2, None);
+            let result = line_motion_range(
+                &text,
+                origin,
+                LineMotion::End,
+                2,
+                None,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(Some(motion_range(5, 5, Exclusive))));
         }
@@ -2332,6 +2391,7 @@ mod tests {
                 LineMotion::Start,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(7, 4, Exclusive))));
@@ -2347,6 +2407,7 @@ mod tests {
                 LineMotion::Left,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(6, 1, Exclusive))));
@@ -2362,6 +2423,7 @@ mod tests {
                 LineMotion::Right,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(1, 6, Exclusive))));
@@ -2377,6 +2439,7 @@ mod tests {
                 LineMotion::Right,
                 9,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(1, 2, Exclusive))));
@@ -2392,6 +2455,7 @@ mod tests {
                 LineMotion::Left,
                 9,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(motion_range(5, 4, Exclusive))));
@@ -2407,6 +2471,7 @@ mod tests {
                 LineMotion::Left,
                 0,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Err(LineMotionError::InvalidCount));
@@ -2422,6 +2487,7 @@ mod tests {
                 LineMotion::Left,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Err(LineMotionError::InvalidUtf16));
@@ -2437,6 +2503,7 @@ mod tests {
                 LineMotion::Left,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Err(LineMotionError::InvalidOrigin));
@@ -2453,6 +2520,7 @@ mod tests {
                     LineMotion::Left,
                     1,
                     None,
+                    CursorPolicy::OnCharacter,
                 );
 
                 assert_eq!(
@@ -2473,6 +2541,7 @@ mod tests {
                 LineMotion::Up,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(None));
@@ -2483,8 +2552,14 @@ mod tests {
             let text: Vec<u16> = "abc\ndef".encode_utf16().collect();
             let origin = Utf16Offset(5);
 
-            let result =
-                line_motion_range(&text, origin, LineMotion::Up, 1, None);
+            let result = line_motion_range(
+                &text,
+                origin,
+                LineMotion::Up,
+                1,
+                None,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(5, 1))));
         }
@@ -2494,8 +2569,14 @@ mod tests {
             let text: Vec<u16> = "top\nABCD\nx\nabcd".encode_utf16().collect();
             let origin = Utf16Offset(14);
 
-            let result =
-                line_motion_range(&text, origin, LineMotion::Up, 2, None);
+            let result = line_motion_range(
+                &text,
+                origin,
+                LineMotion::Up,
+                2,
+                None,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(14, 7))));
         }
@@ -2505,8 +2586,14 @@ mod tests {
             let text: Vec<u16> = "abc\nd\ne\nf\nxyz".encode_utf16().collect();
             let origin = Utf16Offset(12);
 
-            let result =
-                line_motion_range(&text, origin, LineMotion::Up, 10, None);
+            let result = line_motion_range(
+                &text,
+                origin,
+                LineMotion::Up,
+                10,
+                None,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(12, 2))));
         }
@@ -2521,6 +2608,7 @@ mod tests {
                 LineMotion::Down,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(1, 5))));
@@ -2536,6 +2624,7 @@ mod tests {
                 LineMotion::Down,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(1, 6))));
@@ -2551,6 +2640,7 @@ mod tests {
                 LineMotion::Down,
                 2,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(3, 12))));
@@ -2566,6 +2656,7 @@ mod tests {
                 LineMotion::Down,
                 10,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(3, 6))));
@@ -2581,6 +2672,7 @@ mod tests {
                 LineMotion::Down,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(Some(build_line_motion_range(1, 4))));
@@ -2596,6 +2688,7 @@ mod tests {
                 LineMotion::Down,
                 1,
                 None,
+                CursorPolicy::OnCharacter,
             );
 
             assert_eq!(result, Ok(None));
@@ -2610,8 +2703,13 @@ mod tests {
         fn lands_on_the_last_grapheme_of_the_current_word() {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result =
-                word_end_position(&text, Utf16Offset(0), AfterOrigin, 1);
+            let result = word_end_position(
+                &text,
+                Utf16Offset(0),
+                AfterOrigin,
+                1,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
         }
@@ -2620,8 +2718,13 @@ mod tests {
         fn skips_the_word_end_under_the_cursor() {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result =
-                word_end_position(&text, Utf16Offset(2), AfterOrigin, 1);
+            let result = word_end_position(
+                &text,
+                Utf16Offset(2),
+                AfterOrigin,
+                1,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(motion_range(2, 6, Inclusive)));
         }
@@ -2630,8 +2733,13 @@ mod tests {
         fn count_two_stops_at_the_second_word_end_before_eof() {
             let text: Vec<u16> = "one two three".encode_utf16().collect();
 
-            let result =
-                word_end_position(&text, Utf16Offset(0), AfterOrigin, 2);
+            let result = word_end_position(
+                &text,
+                Utf16Offset(0),
+                AfterOrigin,
+                2,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(motion_range(0, 6, Inclusive)));
         }
@@ -2641,8 +2749,13 @@ mod tests {
         {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result =
-                word_end_position(&text, Utf16Offset(4), AfterOrigin, 2);
+            let result = word_end_position(
+                &text,
+                Utf16Offset(4),
+                AfterOrigin,
+                2,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Ok(motion_range(4, 6, Inclusive)));
         }
@@ -2651,15 +2764,26 @@ mod tests {
         fn rejects_origin_inside_combining_sequence() {
             let text: Vec<u16> = "e\u{301}nd".encode_utf16().collect();
 
-            let result =
-                word_end_position(&text, Utf16Offset(1), AfterOrigin, 1);
+            let result = word_end_position(
+                &text,
+                Utf16Offset(1),
+                AfterOrigin,
+                1,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Err(WordMotionError::InvalidOrigin));
         }
 
         #[test]
         fn rejects_zero_count() {
-            let result = word_end_position(&[], Utf16Offset(0), AfterOrigin, 0);
+            let result = word_end_position(
+                &[],
+                Utf16Offset(0),
+                AfterOrigin,
+                0,
+                CursorPolicy::OnCharacter,
+            );
 
             assert_eq!(result, Err(WordMotionError::InvalidCount));
         }
@@ -2674,8 +2798,13 @@ mod tests {
                     surrogate,
                 ];
 
-                let result =
-                    word_end_position(&text, Utf16Offset(0), AfterOrigin, 1);
+                let result = word_end_position(
+                    &text,
+                    Utf16Offset(0),
+                    AfterOrigin,
+                    1,
+                    CursorPolicy::OnCharacter,
+                );
 
                 assert_eq!(
                     result,
