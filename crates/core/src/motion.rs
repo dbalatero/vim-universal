@@ -530,6 +530,7 @@ pub(crate) fn word_forward_position(
     text: &[u16],
     origin: Utf16Offset,
     count: usize,
+    cursor_policy: CursorPolicy,
 ) -> Result<MotionRange, WordMotionError> {
     if count == 0 {
         return Err(WordMotionError::InvalidCount);
@@ -591,8 +592,10 @@ pub(crate) fn word_forward_position(
         last_seen_position = position as u64;
     }
 
-    // If we ended on a line break, we need to advance the cursor by 1
-    if let Some(WordClass::LineBreak) = previous_class {
+    // Visual motions and trailing line breaks can land at EOF.
+    if cursor_policy == CursorPolicy::AllowPastEnd
+        || matches!(previous_class, Some(WordClass::LineBreak))
+    {
         return Ok(MotionRange {
             origin,
             destination: Utf16Offset(text.len() as u64),
@@ -2844,13 +2847,16 @@ mod tests {
 
     mod word_forward_position {
         use super::*;
+        use CursorPolicy::{AllowPastEnd, OnCharacter};
 
         #[test]
         fn adjacent_emoji_form_one_run_in_utf16_coordinates() {
             let text: Vec<u16> = "a😀😀b".encode_utf16().collect();
 
-            let first = word_forward_position(&text, Utf16Offset(0), 1);
-            let second = word_forward_position(&text, Utf16Offset(0), 2);
+            let first =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+            let second =
+                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
 
             assert_eq!(first, Ok(motion_range(0, 1, Exclusive)));
             assert_eq!(second, Ok(motion_range(0, 5, Exclusive)));
@@ -2860,7 +2866,8 @@ mod tests {
         fn punctuation_and_emoji_are_separate_runs() {
             let text: Vec<u16> = "a.😀😀b".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 2);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
@@ -2869,7 +2876,8 @@ mod tests {
         fn forward_word_stops_at_han_after_punctuation() {
             let text: Vec<u16> = ".界字b".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 1, Exclusive)));
         }
@@ -2878,8 +2886,10 @@ mod tests {
         fn han_and_emoji_are_separate_runs() {
             let text: Vec<u16> = "a界字😀b".encode_utf16().collect();
 
-            let first = word_forward_position(&text, Utf16Offset(0), 1);
-            let second = word_forward_position(&text, Utf16Offset(0), 2);
+            let first =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+            let second =
+                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
 
             assert_eq!(first, Ok(motion_range(0, 1, Exclusive)));
             assert_eq!(second, Ok(motion_range(0, 3, Exclusive)));
@@ -2889,7 +2899,8 @@ mod tests {
         fn precomposed_accent_stays_in_latin_word() {
             let text: Vec<u16> = "café.x".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 4, Exclusive)));
         }
@@ -2898,7 +2909,8 @@ mod tests {
         fn combining_accent_stays_with_its_base_character() {
             let text: Vec<u16> = "e\u{0301}.x".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
@@ -2907,7 +2919,8 @@ mod tests {
         fn zero_width_space_separates_words() {
             let text: Vec<u16> = "a\u{200b}b".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
@@ -2916,7 +2929,8 @@ mod tests {
         fn counted_w_treats_a_punctuation_run_as_one_word() {
             let text: Vec<u16> = "foo...bar_baz 42".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 2);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 6, Exclusive)));
         }
@@ -2925,16 +2939,31 @@ mod tests {
         fn forward_word_stops_on_the_last_character_at_eof() {
             let text: Vec<u16> = "abc".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
+        }
+
+        #[test]
+        fn counted_w_can_land_at_eof_after_the_last_word_start() {
+            let text: Vec<u16> = "one\ncafe\u{301}".encode_utf16().collect();
+
+            let first =
+                word_forward_position(&text, Utf16Offset(0), 1, AllowPastEnd);
+            let second =
+                word_forward_position(&text, Utf16Offset(0), 2, AllowPastEnd);
+
+            assert_eq!(first, Ok(motion_range(0, 4, Exclusive)));
+            assert_eq!(second, Ok(motion_range(0, 9, Exclusive)));
         }
 
         #[test]
         fn forward_word_finding_a_final_word_start_is_exclusive() {
             let text: Vec<u16> = "one x".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(1), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(1), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(1, 4, Exclusive)));
         }
@@ -2943,7 +2972,8 @@ mod tests {
         fn forward_word_crosses_a_line_and_skips_indentation() {
             let text: Vec<u16> = "foo\n  bar".encode_utf16().collect();
 
-            let result = word_forward_position(&text, Utf16Offset(0), 1);
+            let result =
+                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 6, Exclusive)));
         }
@@ -2957,8 +2987,18 @@ mod tests {
             ] {
                 let text: Vec<u16> = input.encode_utf16().collect();
 
-                let first = word_forward_position(&text, Utf16Offset(0), 1);
-                let second = word_forward_position(&text, Utf16Offset(0), 2);
+                let first = word_forward_position(
+                    &text,
+                    Utf16Offset(0),
+                    1,
+                    OnCharacter,
+                );
+                let second = word_forward_position(
+                    &text,
+                    Utf16Offset(0),
+                    2,
+                    OnCharacter,
+                );
 
                 assert_eq!(
                     first,
@@ -2980,7 +3020,12 @@ mod tests {
             {
                 let text: Vec<u16> = input.encode_utf16().collect();
 
-                let result = word_forward_position(&text, Utf16Offset(0), 1);
+                let result = word_forward_position(
+                    &text,
+                    Utf16Offset(0),
+                    1,
+                    OnCharacter,
+                );
 
                 assert_eq!(
                     result,
