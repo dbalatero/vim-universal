@@ -1164,7 +1164,7 @@ mod tests {
         let request = PlatformRequest::SetSelection {
             session_id: FieldSessionId(7),
             operation_id: OperationId(8),
-            start: crate::motion::Utf16Offset(3),
+            start: crate::grapheme::Utf16Offset(3),
             length: 5,
         };
 

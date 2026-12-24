@@ -2,17 +2,12 @@
 #[macro_use(assert_eq)]
 extern crate pretty_assertions;
 
-// Include the FFI interface as a module in this build
 mod ffi;
-
 mod field_session;
-
 mod field_snapshot;
-
+mod grapheme;
 mod key;
-mod normal_entry;
-
-mod pending_command;
-
 mod motion;
+mod normal_entry;
+mod pending_command;
 mod user_facing_notice;
