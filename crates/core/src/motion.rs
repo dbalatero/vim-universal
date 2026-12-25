@@ -134,6 +134,39 @@ impl GraphemeCursor<'_> {
         class.is_word()
             && self.current().is_none_or(|g| g.word_class() != class)
     }
+
+    fn move_to_run_start(&mut self) {
+        let Some(current) = self.current() else {
+            return;
+        };
+
+        let class = current.word_class();
+
+        if class == WordClass::LineBreak {
+            return;
+        }
+
+        while self.previous().is_some_and(|g| g.word_class() == class) {
+            self.retreat();
+        }
+    }
+
+    fn move_past_run_end(&mut self) {
+        let Some(current) = self.current() else {
+            return;
+        };
+
+        let class = current.word_class();
+
+        if class == WordClass::LineBreak {
+            self.advance();
+            return;
+        }
+
+        while self.current().is_some_and(|g| g.word_class() == class) {
+            self.advance();
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -352,23 +385,9 @@ pub(crate) fn inner_word_range(
         return Err(WordMotionError::InvalidCount);
     }
 
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-    }
+    let mut cursor = GraphemeCursor::at(text, origin)?;
 
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| WordMotionError::InvalidOrigin)?;
-    if !GraphemeClusterSegmenter::new()
-        .segment_utf16(text)
-        .any(|offset| offset == origin_index)
-    {
-        return Err(WordMotionError::InvalidOrigin);
-    }
-
-    let start_line_range = logical_line_range(text, origin_index);
-
-    // Handle single count on an empty line
-    if count == 1 && start_line_range.is_empty() {
+    if count == 1 && cursor.is_on_empty_line() {
         return Ok(Some(MotionRange {
             origin,
             destination: origin,
@@ -376,57 +395,33 @@ pub(crate) fn inner_word_range(
         }));
     }
 
-    let mut remaining = count;
-    let mut previous_class: Option<WordClass> = None;
-    let mut run_start = start_line_range.start;
-    let mut range_start: Option<usize> = None;
-
-    let offsets = GraphemeClusterSegmenter::new()
-        .segment_utf16(&text[start_line_range.start..]);
-
-    for offset in offsets {
-        let position = start_line_range.start + offset;
-
-        let mut chars = char::decode_utf16(text[position..].iter().copied());
-        let Some(decoded) = chars.next() else { break };
-        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-
-        let class = WordClass::of(ch);
-
-        if previous_class != Some(class) {
-            if let Some(start) = range_start
-                // When 2diw crosses a \n boundary, we don't want to count the
-                // line break as one of the 2 `iw` values - we just want to
-                // keep going, to match Vim behavior
-                && previous_class != Some(WordClass::LineBreak)
-            {
-                remaining -= 1;
-
-                if remaining == 0 {
-                    return Ok(Some(MotionRange {
-                        origin: Utf16Offset(start as u64),
-                        destination: Utf16Offset(position as u64),
-                        kind: MotionRangeKind::char_exclusive(),
-                    }));
-                }
-            }
-
-            run_start = position;
-            previous_class = Some(class);
-        }
-
-        if position == origin_index {
-            range_start = Some(run_start);
-        }
-    }
-
-    if remaining > 1 {
+    if cursor.is_at_eof() {
         return Ok(None);
     }
 
-    Ok(range_start.map(|start| MotionRange {
-        origin: Utf16Offset(start as u64),
-        destination: Utf16Offset(text.len() as u64),
+    cursor.move_to_run_start();
+    let start = cursor.position();
+    let mut remaining = count;
+
+    while let Some(current) = cursor.current() {
+        cursor.move_past_run_end();
+
+        if current.word_class() != WordClass::LineBreak || cursor.is_at_eof() {
+            remaining -= 1;
+
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+
+    if remaining > 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(MotionRange {
+        origin: start,
+        destination: cursor.position(),
         kind: MotionRangeKind::char_exclusive(),
     }))
 }
@@ -1373,8 +1368,99 @@ mod tests {
         }
     }
 
+    mod run_traversal {
+        use super::*;
+
+        #[test]
+        fn finds_both_edges_from_inside_a_run() {
+            for (input, origin, start, end) in [
+                ("cafe\u{301}!", 2, 0, 5),
+                ("foo::bar", 4, 3, 5),
+                ("a \t b", 2, 1, 4),
+                ("a😀😀", 3, 1, 5),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let mut left =
+                    GraphemeCursor::at(&text, Utf16Offset(origin)).unwrap();
+                let mut right =
+                    GraphemeCursor::at(&text, Utf16Offset(origin)).unwrap();
+
+                left.move_to_run_start();
+                right.move_past_run_end();
+
+                assert_eq!(left.position(), Utf16Offset(start), "{input:?}");
+                assert_eq!(right.position(), Utf16Offset(end), "{input:?}");
+            }
+        }
+
+        #[test]
+        fn each_line_break_is_a_separate_run() {
+            let text: Vec<u16> = "a\r\n\r\nb".encode_utf16().collect();
+            let mut cursor = GraphemeCursor::at(&text, Utf16Offset(1)).unwrap();
+
+            cursor.move_past_run_end();
+            assert_eq!(cursor.position(), Utf16Offset(3));
+
+            cursor.move_to_run_start();
+            assert_eq!(cursor.position(), Utf16Offset(3));
+
+            cursor.move_past_run_end();
+            assert_eq!(cursor.position(), Utf16Offset(5));
+        }
+
+        #[test]
+        fn neither_direction_moves_at_eof() {
+            let text: Vec<u16> = "one".encode_utf16().collect();
+            let mut cursor = GraphemeCursor::at(&text, Utf16Offset(3)).unwrap();
+
+            cursor.move_to_run_start();
+            assert!(cursor.is_at_eof());
+
+            cursor.move_past_run_end();
+            assert!(cursor.is_at_eof());
+        }
+    }
+
     mod inner_word_range {
         use super::*;
+
+        #[test]
+        fn at_eof_only_an_empty_final_line_has_an_inner_word() {
+            for input in ["", "one\n", "one\r\n"] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let eof = text.len() as u64;
+
+                let result = inner_word_range(&text, Utf16Offset(eof), 1);
+
+                assert_eq!(result, Ok(Some(motion_range(eof, eof, Exclusive))));
+            }
+
+            let text: Vec<u16> = "one".encode_utf16().collect();
+
+            let result = inner_word_range(&text, Utf16Offset(3), 1);
+
+            assert_eq!(result, Ok(None));
+        }
+
+        #[test]
+        fn counts_the_last_run_once_and_rejects_oversized_counts() {
+            for (input, count) in
+                [("one two", 3), ("one\r\ntwo", 2), ("one\r\n", 2)]
+            {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let eof = text.len() as u64;
+
+                let exact = inner_word_range(&text, Utf16Offset(1), count);
+                let excess = inner_word_range(&text, Utf16Offset(1), count + 1);
+
+                assert_eq!(
+                    exact,
+                    Ok(Some(motion_range(0, eof, Exclusive))),
+                    "{input:?}"
+                );
+                assert_eq!(excess, Ok(None), "{input:?}");
+            }
+        }
 
         #[test]
         fn validates_count_text_and_origin() {
