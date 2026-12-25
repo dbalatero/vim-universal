@@ -4,9 +4,8 @@ use std::ops::Range;
 
 use crate::{
     field_snapshot::FieldSnapshot,
-    motion::{
-        MotionEndpoint, Utf16Offset, caret_grapheme_column, characterwise_range,
-    },
+    grapheme::Utf16Offset,
+    motion::{MotionEndpoint, caret_grapheme_column, characterwise_range},
     user_facing_notice::UserFacingNotice,
 };
 

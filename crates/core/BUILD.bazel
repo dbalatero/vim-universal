@@ -17,6 +17,7 @@ rust_library(
         "src/field_session/protocol.rs",
         "src/field_session/test_support.rs",
         "src/field_snapshot.rs",
+        "src/grapheme.rs",
         "src/key.rs",
         "src/lib.rs",
         "src/motion.rs",

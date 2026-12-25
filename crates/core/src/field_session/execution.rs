@@ -1,6 +1,6 @@
 use super::protocol::{Mode, OperationId};
 use crate::field_session::protocol::VisualSelection;
-use crate::motion::Utf16Offset;
+use crate::grapheme::Utf16Offset;
 use crate::pending_command::VimCommand;
 
 #[derive(Clone, Copy)]
