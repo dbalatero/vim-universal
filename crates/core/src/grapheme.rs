@@ -32,6 +32,16 @@ pub(crate) struct Grapheme<'text> {
 }
 
 impl<'text> Grapheme<'text> {
+    fn for_range(
+        text: ValidatedUtf16<'text>,
+        range: std::ops::Range<usize>,
+    ) -> Self {
+        Grapheme {
+            text: ValidatedUtf16(&text.0[range.clone()]),
+            offset: Utf16Offset(range.start as u64),
+        }
+    }
+
     pub(crate) fn offset(&self) -> Utf16Offset {
         self.offset
     }
@@ -244,10 +254,14 @@ impl<'text> GraphemeCursor<'text> {
         let start = self.line_grapheme_boundaries[self.column];
         let end = self.next_boundary()?;
 
-        Some(Grapheme {
-            text: ValidatedUtf16(&self.text.0[start..end]),
-            offset: Utf16Offset(start as u64),
-        })
+        Some(Grapheme::for_range(self.text, start..end))
+    }
+
+    pub(crate) fn previous(&self) -> Option<Grapheme<'text>> {
+        let start = self.prev_boundary()?;
+        let end = self.line_grapheme_boundaries[self.column];
+
+        Some(Grapheme::for_range(self.text, start..end))
     }
 
     pub(crate) fn advance(&mut self) -> bool {
@@ -530,6 +544,46 @@ mod tests {
             assert_cursor(&cursor, 6, 2, Some("b"));
             assert_eq!(cursor.prev_boundary(), Some(4));
             assert_eq!(cursor.next_boundary(), Some(7));
+        }
+
+        mod previous {
+            use super::*;
+
+            #[test]
+            fn returns_the_whole_grapheme_without_moving() {
+                let text: Vec<u16> = "e\u{301}😀\r\nx".encode_utf16().collect();
+
+                for (origin, start, expected) in [
+                    (2, 0, "e\u{301}"),
+                    (4, 2, "😀"),
+                    (6, 4, "\r\n"),
+                    (7, 6, "x"),
+                ] {
+                    let cursor =
+                        GraphemeCursor::at(&text, Utf16Offset(origin)).unwrap();
+
+                    let previous = cursor.previous().unwrap();
+
+                    assert_eq!(previous.offset(), Utf16Offset(start));
+                    assert_eq!(
+                        String::from_utf16(previous.text()).unwrap(),
+                        expected
+                    );
+                    assert_eq!(cursor.position(), Utf16Offset(origin));
+                }
+            }
+
+            #[test]
+            fn respects_document_and_current_line_boundaries() {
+                let text: Vec<u16> = "a\r\nb".encode_utf16().collect();
+                let first = GraphemeCursor::at(&text, Utf16Offset(0)).unwrap();
+                let second = GraphemeCursor::at(&text, Utf16Offset(3))
+                    .unwrap()
+                    .current_line_only();
+
+                assert!(first.previous().is_none());
+                assert!(second.previous().is_none());
+            }
         }
 
         mod line_navigation {
