@@ -10,7 +10,7 @@ use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::{Range, RangeInclusive};
 
 use crate::field_snapshot::FieldSnapshot;
-use crate::grapheme::Utf16Offset;
+use crate::grapheme::{Utf16Offset, logical_line_range};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WordMotionError {
@@ -745,29 +745,6 @@ pub(crate) fn find_char_position(
             FindDirection::Backward => MotionRangeKind::char_exclusive(),
         },
     }))
-}
-
-/// Returns the logical line containing an already-validated origin.
-/// Excludes CR/LF line endings.
-pub(crate) fn logical_line_range(
-    text: &[u16],
-    origin: usize,
-) -> std::ops::Range<usize> {
-    // Match function for line break
-    let is_line_break =
-        |unit: &u16| *unit == u16::from(b'\n') || *unit == u16::from(b'\r');
-
-    let line_start = text[..origin]
-        .iter()
-        .rposition(is_line_break)
-        .map_or(0, |index| index + 1);
-
-    let line_end = text[origin..]
-        .iter()
-        .position(is_line_break)
-        .map_or(text.len(), |index| origin + index);
-
-    line_start..line_end
 }
 
 pub(crate) struct LineDeletion {
