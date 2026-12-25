@@ -128,6 +128,14 @@ impl<'text> GraphemeCursor<'text> {
         self.position().0 == self.text.0.len() as u64
     }
 
+    pub(crate) fn is_at_beginning_of_line(&self) -> bool {
+        self.column == 0
+    }
+
+    pub(crate) fn is_at_end_of_line(&self) -> bool {
+        self.column == self.line_grapheme_boundaries.len() - 1
+    }
+
     pub(crate) fn is_on_empty_line(&self) -> bool {
         self.line_grapheme_boundaries.len() == 1
     }
@@ -326,17 +334,7 @@ impl<'text> GraphemeCursor<'text> {
     }
 
     fn previous_line_end_before(&self, start: usize) -> Option<usize> {
-        if start == 0 {
-            return None;
-        }
-
-        let width = if self.text.0[..start].ends_with(&CRLF) {
-            2
-        } else {
-            1
-        };
-
-        Some(start - width)
+        previous_line_end_before(self.text.0, start)
     }
 
     fn collect_line_boundaries(
@@ -377,6 +375,19 @@ pub(crate) fn logical_line_range(
         .map_or(text.len(), |index| origin + index);
 
     line_start..line_end
+}
+
+pub(crate) fn previous_line_end_before(
+    text: &[u16],
+    start: usize,
+) -> Option<usize> {
+    if start == 0 {
+        return None;
+    }
+
+    let width = if text[..start].ends_with(&CRLF) { 2 } else { 1 };
+
+    Some(start - width)
 }
 
 #[cfg(test)]
