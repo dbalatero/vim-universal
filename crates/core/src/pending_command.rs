@@ -278,7 +278,9 @@ impl PendingCommand {
 
                         VimParseResult::Complete(VimCommand::Operate {
                             operator: VimOperator::Delete,
-                            motion: VimMotion::CharsUnderCursor { count },
+                            target: OperatorTarget::Motion(
+                                VimMotion::CharsUnderCursor { count },
+                            ),
                         })
                     }
                     VimKey(Char('y'), Plain) => {
@@ -408,7 +410,7 @@ impl PendingCommand {
             Some(PendingOperatorKind::Edit(operator)) => {
                 VimParseResult::Complete(VimCommand::Operate {
                     operator,
-                    motion,
+                    target: OperatorTarget::Motion(motion),
                 })
             }
             Some(PendingOperatorKind::Yank) => {
@@ -492,6 +494,12 @@ pub(crate) enum VimMotion {
     },
 }
 
+/// How to determine the range an operator acts on.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum OperatorTarget {
+    Motion(VimMotion),
+}
+
 /// A complete Vim editing intent.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum VimCommand {
@@ -507,7 +515,7 @@ pub(crate) enum VimCommand {
 
     Operate {
         operator: VimOperator,
-        motion: VimMotion,
+        target: OperatorTarget,
     },
 
     HistoryStep(HistoryDirection),
@@ -677,7 +685,11 @@ mod tests {
 
                 let VimParseResult::Complete(VimCommand::Operate {
                     operator,
-                    motion: VimMotion::InnerPair { object, count },
+                    target:
+                        OperatorTarget::Motion(VimMotion::InnerPair {
+                            object,
+                            count,
+                        }),
                 }) = result
                 else {
                     panic!(
@@ -708,10 +720,10 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    motion: VimMotion::InnerPair {
+                    target: OperatorTarget::Motion(VimMotion::InnerPair {
                         object: PairTextObject::SingleQuote,
                         count: 1,
-                    },
+                    }),
                 })
             ));
             assert!(pending.display_text().is_empty());
@@ -730,7 +742,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    motion: VimMotion::WordForward { count: 1 },
+                    target: OperatorTarget::Motion(VimMotion::WordForward {
+                        count: 1
+                    }),
                 })
             ));
         }
@@ -769,7 +783,9 @@ mod tests {
                         result,
                         VimParseResult::Complete(VimCommand::Operate {
                             operator: VimOperator::Delete,
-                            motion: VimMotion::WordForward { count },
+                            target: OperatorTarget::Motion(
+                                VimMotion::WordForward { count }
+                            ),
                         }) if count == expected_count
                     ),
                     "expected {prefix}w to delete with count {expected_count}, but got {result:?}"
@@ -815,7 +831,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    motion: VimMotion::CurrentLines { count: 1 },
+                    target: OperatorTarget::Motion(VimMotion::CurrentLines {
+                        count: 1
+                    }),
                 })
             ));
 
@@ -839,7 +857,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Change,
-                    motion: VimMotion::CurrentLines { count: 9 },
+                    target: OperatorTarget::Motion(VimMotion::CurrentLines {
+                        count: 9
+                    }),
                 })
             ));
 
@@ -859,7 +879,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    motion: VimMotion::CurrentLines { count: 1 },
+                    target: OperatorTarget::Motion(VimMotion::CurrentLines {
+                        count: 1
+                    }),
                 })
             ));
 
@@ -884,7 +906,9 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    motion: VimMotion::CurrentLines { count: 6 },
+                    target: OperatorTarget::Motion(VimMotion::CurrentLines {
+                        count: 6
+                    }),
                 })
             ));
 
@@ -1168,12 +1192,14 @@ mod tests {
                     result,
                     VimParseResult::Complete(VimCommand::Operate {
                         operator,
-                        motion: VimMotion::FindCharacter {
-                            count: 6,
-                            direction,
-                            landing: FindLanding::BeforeTarget,
-                            target: ',',
-                        },
+                        target: OperatorTarget::Motion(
+                            VimMotion::FindCharacter {
+                                count: 6,
+                                direction,
+                                landing: FindLanding::BeforeTarget,
+                                target: ',',
+                            }
+                        ),
                     }) if operator == expected_operator && direction == expected_direction
                 ));
                 assert!(pending.display_text().is_empty());
@@ -1259,10 +1285,10 @@ mod tests {
                         result,
                         VimParseResult::Complete(VimCommand::Operate {
                             operator: VimOperator::Delete,
-                            motion: VimMotion::Line {
+                            target: OperatorTarget::Motion(VimMotion::Line {
                                 motion,
                                 count: 1,
-                            },
+                            }),
                         }) if motion == expected
                     ),
                     "expected d{key} to delete with {expected:?}, but got {result:?}"
@@ -1283,10 +1309,10 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    motion: VimMotion::Line {
+                    target: OperatorTarget::Motion(VimMotion::Line {
                         motion: LineMotion::Start,
                         count: 1,
-                    },
+                    }),
                 })
             ));
             assert_eq!(pending.display_text(), "");
