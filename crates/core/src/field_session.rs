@@ -19,15 +19,15 @@ use icu_segmenter::GraphemeClusterSegmenter;
 
 use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
-use crate::grapheme::Utf16Offset;
+use crate::grapheme::{Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
     CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn, WordEndSearch,
     caret_grapheme_column, characterwise_range, chars_under_cursor_range,
     current_lines_range, find_char_position, inner_pair_range,
-    inner_word_range, line_motion_range, logical_line_range,
-    normal_cursor_position, plan_line_change, plan_line_deletion,
-    word_backward_position, word_end_position, word_forward_position,
+    inner_word_range, line_motion_range, normal_cursor_position,
+    plan_line_change, plan_line_deletion, word_backward_position,
+    word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
