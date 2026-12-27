@@ -333,12 +333,12 @@ pub(crate) fn chars_under_cursor_range(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PairTextObject {
+pub(crate) enum QuoteTextObject {
     DoubleQuote,
     SingleQuote,
 }
 
-impl PairTextObject {
+impl QuoteTextObject {
     fn closing_delimiter(self, opening: char) -> Option<char> {
         match (self, opening) {
             (Self::DoubleQuote, '"') => Some('"'),
@@ -380,10 +380,10 @@ pub(super) fn characterwise_range(
 
 /// Returns the characterwise, end-exclusive object range in UTF-16 units.
 /// An empty pair can yield a zero-length range. No matching pair yields None.
-pub(crate) fn inner_pair_range(
+pub(crate) fn inner_quote_range(
     text: &[u16],
     origin: Utf16Offset,
-    text_object: PairTextObject,
+    text_object: QuoteTextObject,
     count: usize,
 ) -> Result<Option<MotionRange>, WordMotionError> {
     if count == 0 {
@@ -1393,7 +1393,7 @@ mod tests {
         }
     }
 
-    mod inner_pair_range {
+    mod inner_quote_range {
         use super::*;
 
         // Stock Neovim, default 'quoteescape'. | marks the caret.
@@ -1413,10 +1413,10 @@ mod tests {
                         .chain(after.encode_utf16())
                         .collect();
 
-                    let result = inner_pair_range(
+                    let result = inner_quote_range(
                         &text,
                         origin,
-                        PairTextObject::$pair,
+                        QuoteTextObject::$pair,
                         $count,
                     );
 
@@ -1536,10 +1536,10 @@ mod tests {
                 (vec![0x65, 0x301], 1, 1, InvalidOrigin),
                 (vec![13, 10], 1, 1, InvalidOrigin),
             ] {
-                let result = inner_pair_range(
+                let result = inner_quote_range(
                     &text,
                     Utf16Offset(origin),
-                    PairTextObject::DoubleQuote,
+                    QuoteTextObject::DoubleQuote,
                     count,
                 );
 

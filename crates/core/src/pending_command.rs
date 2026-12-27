@@ -6,7 +6,8 @@ use crate::{
         VimModifiers::{Ctrl, Plain},
     },
     motion::{
-        FindDirection, FindLanding, LineMotion, PairTextObject, PreferredColumn,
+        FindDirection, FindLanding, LineMotion, PreferredColumn,
+        QuoteTextObject,
     },
     user_facing_notice::UnsupportedCommand,
 };
@@ -339,16 +340,16 @@ impl PendingCommand {
             PendingCommandState::AwaitInnerTextObject => match key {
                 VimKey(Char('\''), Plain) if mode == Mode::Normal => {
                     let count = self.effective_count();
-                    self.complete_motion(VimMotion::InnerPair {
+                    self.complete_motion(VimMotion::InnerQuote {
                         count,
-                        object: PairTextObject::SingleQuote,
+                        object: QuoteTextObject::SingleQuote,
                     })
                 }
                 VimKey(Char('"'), Plain) if mode == Mode::Normal => {
                     let count = self.effective_count();
-                    self.complete_motion(VimMotion::InnerPair {
+                    self.complete_motion(VimMotion::InnerQuote {
                         count,
-                        object: PairTextObject::DoubleQuote,
+                        object: QuoteTextObject::DoubleQuote,
                     })
                 }
                 VimKey(Char('w'), Plain) => {
@@ -507,8 +508,8 @@ pub(crate) enum VimMotion {
         count: u32,
         motion: LineMotion,
     },
-    InnerPair {
-        object: PairTextObject,
+    InnerQuote {
+        object: QuoteTextObject,
         count: u32,
     },
     InnerWord {
@@ -691,7 +692,7 @@ mod tests {
         }
 
         #[test]
-        fn double_quote_completes_the_pending_inner_pair_operator() {
+        fn double_quote_completes_the_pending_inner_quote_operator() {
             for (prefix, expected_operator, expected_count) in [
                 ("di", VimOperator::Delete, 1),
                 ("ci", VimOperator::Change, 1),
@@ -712,21 +713,21 @@ mod tests {
                 let VimParseResult::Complete(VimCommand::Operate {
                     operator,
                     target:
-                        OperatorTarget::Motion(VimMotion::InnerPair {
+                        OperatorTarget::Motion(VimMotion::InnerQuote {
                             object,
                             count,
                         }),
                 }) = result
                 else {
                     panic!(
-                        "expected an inner pair operator for {prefix}\", got {result:?}"
+                        "expected an inner quote operator for {prefix}\", got {result:?}"
                     );
                 };
                 assert_eq!(
                     (operator, object, count),
                     (
                         expected_operator,
-                        PairTextObject::DoubleQuote,
+                        QuoteTextObject::DoubleQuote,
                         expected_count
                     )
                 );
@@ -735,7 +736,7 @@ mod tests {
         }
 
         #[test]
-        fn single_quote_completes_delete_with_inner_pair_motion() {
+        fn single_quote_completes_delete_with_inner_quote_motion() {
             let mut pending = PendingCommand::new();
             pending.handle_key(plain_char('d'), Mode::Normal);
             pending.handle_key(plain_char('i'), Mode::Normal);
@@ -746,8 +747,8 @@ mod tests {
                 result,
                 VimParseResult::Complete(VimCommand::Operate {
                     operator: VimOperator::Delete,
-                    target: OperatorTarget::Motion(VimMotion::InnerPair {
-                        object: PairTextObject::SingleQuote,
+                    target: OperatorTarget::Motion(VimMotion::InnerQuote {
+                        object: QuoteTextObject::SingleQuote,
                         count: 1,
                     }),
                 })
