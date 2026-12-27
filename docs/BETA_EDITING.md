@@ -21,7 +21,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [x] `dd` deletes a whole line.
 - [x] `cc` replaces its contents and leaves you typing on that line.
 - [x] `x` removes under cursor, characterwise
-- [ ] `r` replaces under cursor
+- [x] `r` replaces under cursor
 
 ## 2. Position the caret and edit a line
 
