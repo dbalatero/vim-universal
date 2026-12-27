@@ -2073,6 +2073,117 @@ mod tests {
                 assert!(session.is_retired());
             }
 
+            fn type_find_prefix(
+                session: &mut FieldSession,
+                field: &mut FakeField,
+                first_id: u64,
+                prefix: &str,
+            ) {
+                let visual = session.ui_state().mode;
+                let mut pending = String::new();
+
+                for (id, key) in (first_id..).zip(prefix.chars()) {
+                    let response = field.type_char(session, id, key);
+                    pending.push(key);
+
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(response.update.failure, None);
+                    assert!(response.update.requests.is_empty());
+                    assert_eq!(response.update.ui_state.mode, visual);
+                    assert_eq!(response.update.ui_state.pending_input, pending);
+                }
+            }
+
+            #[test]
+            fn visual_find_and_till_move_only_the_active_endpoint() {
+                for (before, prefix, selected, cursor) in [
+                    ("|a,b,c,d,e", "f", "|a,|b,c,d,e", 1),
+                    ("|a,b,c,d,e", "2f", "|a,b,|c,d,e", 3),
+                    ("|a,b,c,d,e", "2t", "|a,b|,c,d,e", 2),
+                    ("a,b,c,d,|e", "2F", "a,b,c|,d,e|", 5),
+                    ("a,b,c,d,|e", "2T", "a,b,c,|d,e|", 6),
+                    ("|a😀,z", "t", "|a😀|,z", 1),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+                    let visual = session.ui_state().mode;
+                    let Mode::Visual(selection) = visual else {
+                        unreachable!()
+                    };
+                    type_find_prefix(&mut session, &mut field, 2, prefix);
+
+                    let target = field.type_char(&mut session, 4, ',');
+                    assert_eq!(target.decision, KeyHandlingDecision::Consume);
+                    assert!(target.update.ui_state.pending_input.is_empty());
+                    let plan =
+                        fulfill_one(&mut session, &mut field, target.update);
+                    assert_eq!(plan.ui_state.mode, visual);
+
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(moved.failure, None);
+                    assert!(moved.requests.is_empty());
+                    assert_eq!(field.marked_text(), selected, "{prefix},");
+                    assert_eq!(
+                        moved.ui_state.mode,
+                        Mode::Visual(
+                            selection.with_cursor(Utf16Offset(cursor))
+                        ),
+                        "{prefix},"
+                    );
+                }
+            }
+
+            #[test]
+            fn escape_cancels_a_pending_find_before_exiting_visual() {
+                for prefix in ["f", "2f", "F", "t", "T"] {
+                    let mut field = FakeField::from_marked_text("|a,b");
+                    let mut session = enter_visual(&mut field);
+                    let visual = session.ui_state();
+                    type_find_prefix(&mut session, &mut field, 2, prefix);
+
+                    let canceled = escape(&mut session, 4);
+
+                    assert_eq!(canceled.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(canceled.update.failure, None);
+                    assert!(canceled.update.requests.is_empty());
+                    assert_eq!(canceled.update.ui_state, visual);
+                    assert_eq!(field.marked_text(), "|a|,b");
+
+                    let exit = escape(&mut session, 5);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, exit.update);
+                    let exited = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_unchanged_update(&exited);
+                    assert_eq!(field.marked_text(), "|a,b");
+                }
+            }
+
+            #[test]
+            fn failed_visual_find_preserves_the_selection_without_wrapping() {
+                for (prefix, target) in [("f", 'z'), ("4f", ','), ("t", 'z')] {
+                    let mut field =
+                        FakeField::from_marked_text("|a,b,c,d,e\nz,");
+                    let mut session = enter_visual(&mut field);
+                    let right = field.type_char(&mut session, 2, 'l');
+                    let plan =
+                        fulfill_one(&mut session, &mut field, right.update);
+                    let moved = fulfill_one(&mut session, &mut field, plan);
+                    assert_eq!(field.marked_text(), "|a,|b,c,d,e\nz,");
+                    type_find_prefix(&mut session, &mut field, 3, prefix);
+
+                    let target = field.type_char(&mut session, 5, target);
+                    let missed =
+                        fulfill_one(&mut session, &mut field, target.update);
+
+                    assert_eq!(missed.failure, None);
+                    assert!(missed.requests.is_empty());
+                    assert_eq!(missed.ui_state, moved.ui_state);
+                    assert_eq!(field.marked_text(), "|a,|b,c,d,e\nz,");
+                }
+            }
+
             #[test]
             fn word_motions_shrink_and_reverse_around_the_visual_anchor() {
                 let mut field = FakeField::from_marked_text("one |two three");
