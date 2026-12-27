@@ -21,6 +21,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [x] `dd` deletes a whole line.
 - [x] `cc` replaces its contents and leaves you typing on that line.
 - [x] `x` removes under cursor, characterwise
+- [ ] `r` replaces under cursor
 
 ## 2. Position the caret and edit a line
 
@@ -28,19 +29,28 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [x] `0` and `$` move to the start and end of a line. Try `d$` and `c$` once both motions and operators work.
 - [x] `j` and `k` move between lines, preserving the desired column across a shorter line.
 - [x] `t{char}` stops just before the target. Try `dt,` to delete up to a comma and keep the comma.
+- [x] `T{char}` searches backward on the current line and stops just after the target.
 
 ## 3. Reuse text and edit delimited content
 
 - [ ] `y{motion}` yanks a range, and `yy` yanks a whole line.
 - [ ] `p` puts the yanked text back. Pair this with yank so a tester can actually duplicate a line with `yyp`.
 - [x] `i"` targets the contents of double quotes. Try `di"` to empty a quoted string and `ci"` to replace its contents while keeping both quotes.
+- [x] `i'` targets the contents of single quotes.
+- [x] `` i` `` targets the contents of backticks.
+- [ ] `i(`, `i[`, and `i{` target the contents of the innermost enclosing pair. From `bar(fo|o(baz))`, `di(` should leave `bar(|)`.
+- [ ] Around text objects include surrounding text. Try `aw` for a word with adjacent whitespace, `a"` for a string with its quotes, and `a(` for a pair with its parentheses.
 - [x] `u` fires undo (should it just fire cmd z?)
 - [x] `ctrl r` fires redo
 
 ## 4. See the range before editing
 
-- [ ] `v` enters characterwise Visual mode. Motions such as `w` extend the selection, and `Esc` returns to Normal.
-- [ ] `d`, `c`, and `y` act on the visible selection.
+- [x] `v` enters characterwise Visual mode. Motions such as `w` extend the selection, and `Esc` returns to Normal.
+- [x] Pressing `v` again returns to Normal at the active end of the selection.
+- [x] `d` and `x` delete the selection and return to Normal.
+- [x] `c` deletes the selection and enters Insert.
+- [x] `iw`, `i"`, `i'`, and `` i` `` expand the selection. Inside `"hello"`, try `vi"` to select `hello`, then `i"` again to include both quotes.
+- [ ] `y` yanks the selection.
 - [ ] A host word selection, such as a double-clicked word, can become a Visual selection that `w` extends. Revisit mouse behavior with this slice.
 
 ## 5. Navigate longer fields
