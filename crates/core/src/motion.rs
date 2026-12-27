@@ -10,7 +10,9 @@ use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::{Range, RangeInclusive};
 
 use crate::field_snapshot::FieldSnapshot;
-use crate::grapheme::{Utf16Offset, logical_line_range};
+use crate::grapheme::{
+    GraphemeCursor, GraphemeError, Utf16Offset, logical_line_range,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WordMotionError {
@@ -24,6 +26,15 @@ pub(crate) enum LineMotionError {
     InvalidUtf16,
     InvalidOrigin,
     InvalidCount,
+}
+
+impl From<GraphemeError> for LineMotionError {
+    fn from(error: GraphemeError) -> Self {
+        match error {
+            GraphemeError::InvalidUtf16 => Self::InvalidUtf16,
+            GraphemeError::InvalidOrigin => Self::InvalidOrigin,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1050,60 +1061,40 @@ pub(crate) fn line_motion_range(
         return Err(LineMotionError::InvalidCount);
     }
 
-    // Validate UTF-16 without allocating a copy.
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| LineMotionError::InvalidUtf16)?;
-    }
-
-    // Ensure the origin is on a grapheme boundary
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| LineMotionError::InvalidOrigin)?;
-
-    let segmenter = GraphemeClusterSegmenter::new();
-
-    // start the segmenter from the passed in `origin` and ignore the chars
-    // prior to it
-    let mut positions = segmenter
-        .segment_utf16(text)
-        .skip_while(|&position| position < origin_index)
-        .peekable();
-
-    if positions.peek() != Some(&origin_index) {
-        return Err(LineMotionError::InvalidOrigin);
-    }
+    let mut cursor = GraphemeCursor::at(text, origin)?.current_line_only();
+    let origin_index = origin.0 as usize;
 
     match motion {
         LineMotion::Left => {
-            let line = logical_line_range(text, origin_index);
-            let positions: Vec<_> = segmenter
-                .segment_utf16(&text[line.start..origin_index])
-                .collect();
-
-            let caret_index = positions.len() - 1;
-            let target_index = caret_index.saturating_sub(count);
-            let destination = line.start + positions[target_index];
+            for _ in 0..count {
+                if !cursor.retreat() {
+                    break;
+                }
+            }
 
             Ok(Some(MotionRange {
                 origin,
-                destination: Utf16Offset(destination as u64),
+                destination: cursor.position(),
                 kind: MotionRangeKind::char_exclusive(),
             }))
         }
         LineMotion::Right => {
-            let line = logical_line_range(text, origin_index);
-            let destination = positions
-                .skip(1)
-                .take_while(|&offset| match cursor_policy {
-                    CursorPolicy::OnCharacter => offset < line.end,
-                    CursorPolicy::AllowPastEnd => offset <= line.end,
-                })
-                .take(count)
-                .last()
-                .unwrap_or(origin_index);
+            for _ in 0..count {
+                if !cursor.advance() {
+                    break;
+                }
+
+                if cursor_policy == CursorPolicy::OnCharacter
+                    && cursor.current().is_none()
+                {
+                    cursor.retreat();
+                    break;
+                }
+            }
 
             Ok(Some(MotionRange {
                 origin,
-                destination: Utf16Offset(destination as u64),
+                destination: cursor.position(),
                 kind: MotionRangeKind::char_exclusive(),
             }))
         }
