@@ -1145,6 +1145,20 @@ fn resolve_command_range(
 
     let motion = match command {
         VimCommand::Operate {
+            target: OperatorTarget::Selection,
+            ..
+        } => {
+            let selection = snapshot.selection();
+            let start = selection.start();
+            let end = start + selection.length();
+
+            return Ok(Some(MotionRange {
+                origin: Utf16Offset(start),
+                destination: Utf16Offset(end),
+                kind: MotionRangeKind::char_exclusive(),
+            }));
+        }
+        VimCommand::Operate {
             operator: VimOperator::Change,
             target: OperatorTarget::Motion(VimMotion::WordForward { count }),
         } if is_nonblank_at(text, origin) => {
@@ -2600,31 +2614,109 @@ mod tests {
             }
 
             #[test]
-            fn visual_motion_rejects_a_changed_native_selection() {
-                let mut field = FakeField::from_marked_text("|one two");
-                let mut session = enter_visual(&mut field);
-                let motion = field.type_char(&mut session, 2, 'w');
+            fn visual_operators_delete_the_selection_in_either_direction() {
+                for (keys, before, after, mode) in [
+                    ("vwd", "one |two three", "one |hree", Mode::Normal),
+                    ("vwx", "one |two three", "one |hree", Mode::Normal),
+                    ("vwc", "one |two three", "one |hree", Mode::Insert),
+                    ("vbd", "one |two three", "|wo three", Mode::Normal),
+                    ("vbc", "one |two three", "|wo three", Mode::Insert),
+                    ("v$d", "one |two\nthree", "one |three", Mode::Normal),
+                    ("vd", "ab|c", "a|b", Mode::Normal),
+                    ("vc", "ab|c", "ab|", Mode::Insert),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = normal_session();
 
-                field = FakeField::from_marked_text("one |t|wo");
-                let update =
-                    fulfill_one(&mut session, &mut field, motion.update);
+                    for (id, key) in (1..).zip(keys.chars()) {
+                        let response = field.type_char(&mut session, id, key);
+                        assert_eq!(
+                            response.decision,
+                            KeyHandlingDecision::Consume
+                        );
 
-                assert_eq!(
-                    update.failure,
-                    Some(FieldSessionFailure::InvalidPlanningContext)
-                );
-                assert!(session.is_retired());
-                assert!(update.requests.is_empty());
-                assert_eq!(field.marked_text(), "one |t|wo");
+                        let mut update = response.update;
+                        while !update.requests.is_empty() {
+                            update =
+                                fulfill_one(&mut session, &mut field, update);
+                        }
+                        assert_eq!(update.failure, None, "{keys}");
+                    }
+
+                    assert_eq!(field.marked_text(), after, "{keys}");
+                    assert_eq!(session.ui_state().mode, mode, "{keys}");
+                }
             }
 
             #[test]
-            fn visual_keys_cannot_replace_selected_text() {
+            fn counted_visual_operators_wait_for_verified_deletion() {
+                for (key, mode) in [
+                    ('d', Mode::Normal),
+                    ('x', Mode::Normal),
+                    ('c', Mode::Insert),
+                ] {
+                    let mut field = FakeField::from_marked_text("a|👩‍💻bc");
+                    let mut session = enter_visual(&mut field);
+                    let visual = session.ui_state().mode;
+
+                    let count = field.type_char(&mut session, 2, '2');
+                    assert!(count.update.requests.is_empty());
+                    assert_eq!(count.update.ui_state.pending_input, "2");
+
+                    let command = field.type_char(&mut session, 3, key);
+                    assert!(command.update.ui_state.pending_input.is_empty());
+                    assert_eq!(command.update.ui_state.mode, visual);
+
+                    let plan =
+                        fulfill_one(&mut session, &mut field, command.update);
+                    assert_eq!(plan.ui_state.mode, visual);
+                    assert_eq!(field.marked_text(), "a|👩‍💻|bc");
+                    assert!(matches!(
+                        plan.requests.as_slice(),
+                        [PlatformRequest::DeleteRange {
+                            start: Utf16Offset(1),
+                            length: 5,
+                            ..
+                        }]
+                    ));
+
+                    let finished = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(finished.failure, None);
+                    assert!(finished.requests.is_empty());
+                    assert_eq!(finished.ui_state.mode, mode);
+                    assert_eq!(field.marked_text(), "a|bc");
+                }
+            }
+
+            #[test]
+            fn visual_commands_reject_a_changed_native_selection() {
+                for key in ['w', 'd', 'x', 'c'] {
+                    let mut field = FakeField::from_marked_text("|one two");
+                    let mut session = enter_visual(&mut field);
+                    let command = field.type_char(&mut session, 2, key);
+
+                    field = FakeField::from_marked_text("one |t|wo");
+                    let update =
+                        fulfill_one(&mut session, &mut field, command.update);
+
+                    assert_eq!(
+                        update.failure,
+                        Some(FieldSessionFailure::InvalidPlanningContext)
+                    );
+                    assert!(session.is_retired());
+                    assert!(update.requests.is_empty());
+                    assert_eq!(field.marked_text(), "one |t|wo");
+                }
+            }
+
+            #[test]
+            fn unsupported_visual_keys_cannot_replace_selected_text() {
                 let mut field = FakeField::from_marked_text("a|bc");
                 let mut session = enter_visual(&mut field);
                 let visual = session.ui_state();
 
-                for (id, key) in [(2, 'd'), (3, 'x')] {
+                for (id, key) in [(2, 'p'), (3, 'u')] {
                     let response = field.type_char(&mut session, id, key);
 
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);

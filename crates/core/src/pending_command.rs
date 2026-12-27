@@ -157,6 +157,16 @@ impl PendingCommand {
                     VimKey(Char('b'), Plain) => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
+                    VimKey(Char('c'), Plain) => self.handle_operator(
+                        PendingOperatorKind::Edit(VimOperator::Change),
+                        mode,
+                        count,
+                    ),
+                    VimKey(Char('d'), Plain) => self.handle_operator(
+                        PendingOperatorKind::Edit(VimOperator::Delete),
+                        mode,
+                        count,
+                    ),
                     VimKey(Char('e'), Plain) => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
@@ -218,6 +228,22 @@ impl PendingCommand {
                     VimKey(Char('w'), Plain) => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
+                    VimKey(Char('x'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        let result = self.handle_operator(
+                            PendingOperatorKind::Edit(VimOperator::Delete),
+                            mode,
+                            count,
+                        );
+
+                        match result {
+                            VimParseResult::Pending => self.complete_motion(
+                                VimMotion::CharsUnderCursor { count },
+                            ),
+                            result => result,
+                        }
+                    }
 
                     // guard against unimplemented visual mode commands
                     _ if matches!(mode, Mode::Visual(_)) => {
@@ -226,14 +252,6 @@ impl PendingCommand {
                     }
 
                     // NORMAL mode commands only:
-                    VimKey(Char('c'), Plain) => self.handle_operator(
-                        PendingOperatorKind::Edit(VimOperator::Change),
-                        count,
-                    ),
-                    VimKey(Char('d'), Plain) => self.handle_operator(
-                        PendingOperatorKind::Edit(VimOperator::Delete),
-                        count,
-                    ),
                     VimKey(Char('g'), Plain) => {
                         self.state = PendingCommandState::AwaitGCommand;
                         VimParseResult::Pending
@@ -271,21 +289,11 @@ impl PendingCommand {
                     {
                         self.complete_history_step(HistoryDirection::Undo)
                     }
-                    VimKey(Char('x'), Plain)
-                        if self.pending_operator.is_none() =>
-                    {
-                        *self = Self::new();
-
-                        VimParseResult::Complete(VimCommand::Operate {
-                            operator: VimOperator::Delete,
-                            target: OperatorTarget::Motion(
-                                VimMotion::CharsUnderCursor { count },
-                            ),
-                        })
-                    }
-                    VimKey(Char('y'), Plain) => {
-                        self.handle_operator(PendingOperatorKind::Yank, count)
-                    }
+                    VimKey(Char('y'), Plain) => self.handle_operator(
+                        PendingOperatorKind::Yank,
+                        mode,
+                        count,
+                    ),
                     _ => {
                         *self = Self::new();
                         VimParseResult::Unsupported
@@ -380,8 +388,23 @@ impl PendingCommand {
     fn handle_operator(
         &mut self,
         kind: PendingOperatorKind,
+        mode: Mode,
         count: u32,
     ) -> VimParseResult {
+        if matches!(mode, Mode::Visual(_)) {
+            *self = Self::new();
+
+            return match kind {
+                PendingOperatorKind::Edit(operator) => {
+                    VimParseResult::Complete(VimCommand::Operate {
+                        operator,
+                        target: OperatorTarget::Selection,
+                    })
+                }
+                PendingOperatorKind::Yank => VimParseResult::Unsupported,
+            };
+        }
+
         if let Some(pending) = &self.pending_operator {
             if pending.kind == kind {
                 return self.complete_motion(VimMotion::CurrentLines { count });
@@ -498,6 +521,7 @@ pub(crate) enum VimMotion {
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum OperatorTarget {
     Motion(VimMotion),
+    Selection,
 }
 
 /// A complete Vim editing intent.
