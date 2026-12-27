@@ -200,6 +200,21 @@ impl PendingCommand {
                         FindDirection::Backward,
                         FindLanding::BeforeTarget,
                     ),
+                    VimKey(Char('v'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        *self = Self::new();
+
+                        let command = match mode {
+                            Mode::Normal => VimCommand::EnterVisualMode,
+                            Mode::Visual(_) => VimCommand::ExitVisualMode,
+                            _ => {
+                                unreachable!("you can't fire v in insert mode")
+                            }
+                        };
+
+                        VimParseResult::Complete(command)
+                    }
                     VimKey(Char('w'), Plain) => {
                         self.complete_motion(VimMotion::WordForward { count })
                     }
@@ -255,12 +270,6 @@ impl PendingCommand {
                         if self.pending_operator.is_none() =>
                     {
                         self.complete_history_step(HistoryDirection::Undo)
-                    }
-                    VimKey(Char('v'), Plain)
-                        if self.pending_operator.is_none() =>
-                    {
-                        *self = Self::new();
-                        VimParseResult::Complete(VimCommand::EnterVisualMode)
                     }
                     VimKey(Char('x'), Plain)
                         if self.pending_operator.is_none() =>
