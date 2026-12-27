@@ -9,3 +9,4 @@ icu_segmenter = { version = "2.4", default-features = false, features = ["compil
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
+proptest = "1.12.0"
