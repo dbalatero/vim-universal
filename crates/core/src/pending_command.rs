@@ -91,6 +91,9 @@ impl PendingCommand {
             let operator_key = match pending.kind {
                 PendingOperatorKind::Edit(VimOperator::Change) => "c",
                 PendingOperatorKind::Edit(VimOperator::Delete) => "d",
+                PendingOperatorKind::Edit(VimOperator::Replace(_)) => {
+                    unreachable!("replacement operators complete immediately")
+                }
                 PendingOperatorKind::Yank => "y",
             };
 
@@ -483,6 +486,8 @@ impl PendingCommand {
 pub(crate) enum VimOperator {
     Change,
     Delete,
+    #[expect(dead_code, reason = "the parser does not emit r commands yet")]
+    Replace(char),
 }
 
 /// A motion that can move the caret or supply a range to an operator.

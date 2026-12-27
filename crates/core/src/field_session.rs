@@ -511,37 +511,13 @@ impl FieldSession {
                         return self.request_visual_selection(selection, text);
                     }
                     VimCommand::Operate { operator, target } => {
-                        let mode = match operator {
-                            VimOperator::Change => Mode::Insert,
-                            VimOperator::Delete => Mode::Normal,
+                        return match operator {
+                            VimOperator::Change | VimOperator::Delete => self
+                                .handle_deletion(
+                                    &snapshot, range, operator, target,
+                                ),
+                            VimOperator::Replace(_) => unimplemented!(),
                         };
-
-                        let range = match target {
-                            OperatorTarget::Motion(_) => {
-                                range.normalize_for_operator(text)
-                            }
-                            OperatorTarget::Selection => range,
-                        };
-
-                        let (deletion, caret) =
-                            Self::plan_operator_deletion(text, range, operator);
-
-                        if deletion.is_empty() {
-                            if let Some(position) = caret
-                                && position.0 != snapshot.selection().start()
-                            {
-                                self.request_selection_change(
-                                    mode, position, 0, text,
-                                )
-                            } else {
-                                self.mode = mode;
-                                return self.finish_operation();
-                            }
-                        } else {
-                            self.request_delete_range(
-                                text, deletion, mode, caret,
-                            )
-                        }
                     }
                     VimCommand::HistoryStep(_)
                     | VimCommand::EnterInsertMode
@@ -1001,6 +977,49 @@ impl FieldSession {
         id
     }
 
+    fn handle_deletion(
+        &mut self,
+        snapshot: &FieldSnapshot<'_>,
+        range: MotionRange,
+        operator: &VimOperator,
+        target: &OperatorTarget,
+    ) -> FieldSessionUpdate {
+        let text = snapshot.text();
+        let mode = match operator {
+            VimOperator::Change => Mode::Insert,
+            VimOperator::Delete => Mode::Normal,
+            VimOperator::Replace(_) => {
+                unreachable!("replacement bypasses deletion handling")
+            }
+        };
+
+        let range = match target {
+            OperatorTarget::Motion(_) => range.normalize_for_operator(text),
+            OperatorTarget::Selection => range,
+        };
+
+        let (deletion, caret) =
+            Self::plan_operator_deletion(text, range, operator);
+
+        let request = if deletion.is_empty() {
+            if let Some(position) = caret
+                && position.0 != snapshot.selection().start()
+            {
+                self.request_selection_change(mode, position, 0, text)
+            } else {
+                self.mode = mode;
+                return self.finish_operation();
+            }
+        } else {
+            self.request_delete_range(text, deletion, mode, caret)
+        };
+
+        FieldSessionUpdate {
+            requests: vec![request],
+            ..self.empty_update()
+        }
+    }
+
     fn plan_operator_deletion(
         text: &[u16],
         range: MotionRange,
@@ -1055,6 +1074,9 @@ impl FieldSession {
                 let plan = match operator {
                     VimOperator::Change => plan_line_change(text, &range),
                     VimOperator::Delete => plan_line_deletion(text, &range),
+                    VimOperator::Replace(_) => {
+                        unreachable!("replacement bypasses deletion planning")
+                    }
                 };
                 (plan.range, Some(plan.caret_after_deletion))
             }
