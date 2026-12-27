@@ -4,8 +4,11 @@ use std::ops::Range;
 
 use crate::{
     field_snapshot::FieldSnapshot,
-    grapheme::Utf16Offset,
-    motion::{MotionEndpoint, caret_grapheme_column, characterwise_range},
+    grapheme::{GraphemeCursor, Utf16Offset},
+    motion::{
+        MotionEndpoint, MotionRange, MotionRangeKind, caret_grapheme_column,
+        characterwise_range,
+    },
     user_facing_notice::UserFacingNotice,
 };
 
@@ -100,12 +103,59 @@ impl VisualSelection {
         }
     }
 
-    pub(super) fn cursor(&self) -> Utf16Offset {
+    pub(crate) fn cursor(&self) -> Utf16Offset {
         self.cursor
     }
 
     pub(super) fn with_cursor(self, cursor: Utf16Offset) -> Self {
         Self { cursor, ..self }
+    }
+
+    pub(super) fn is_single_grapheme(&self) -> bool {
+        self.anchor == self.cursor
+    }
+
+    pub(crate) fn is_forward_selection(&self) -> bool {
+        self.anchor.0 <= self.cursor.0
+    }
+
+    pub(super) fn expand_to_range(
+        self,
+        range: MotionRange,
+        text: &[u16],
+    ) -> Option<Self> {
+        if range.kind == MotionRangeKind::char_exclusive()
+            && range.origin == range.destination
+        {
+            return Some(self);
+        }
+
+        let end = match range.kind {
+            MotionRangeKind::Characterwise(MotionEndpoint::Inclusive) => {
+                range.destination
+            }
+            MotionRangeKind::Characterwise(MotionEndpoint::Exclusive) => {
+                let cursor =
+                    GraphemeCursor::at(text, range.destination).ok()?;
+                cursor.previous()?.offset()
+            }
+            MotionRangeKind::Linewise => return None,
+        };
+
+        if self.is_single_grapheme() {
+            return Some(Self {
+                anchor: range.origin,
+                cursor: end,
+            });
+        }
+
+        let cursor = if self.is_forward_selection() {
+            end
+        } else {
+            range.origin
+        };
+
+        Some(self.with_cursor(cursor))
     }
 
     pub(super) fn native_range(&self, text: &[u16]) -> Option<Range<usize>> {

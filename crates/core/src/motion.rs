@@ -9,6 +9,7 @@ use icu_properties::props::{ExtendedPictographic, RegionalIndicator};
 use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::{Range, RangeInclusive};
 
+use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{
     Grapheme, GraphemeCursor, GraphemeError, Utf16Offset, logical_line_range,
@@ -183,6 +184,21 @@ impl GraphemeCursor<'_> {
 
         true
     }
+
+    fn move_to_previous_inner_word_start(&mut self) -> bool {
+        if !self.retreat() {
+            return false;
+        }
+
+        // Cross the line break unless we landed on an empty line
+        if self.is_at_end_of_line() && !self.is_on_empty_line() {
+            self.retreat();
+        }
+
+        self.move_to_run_start();
+
+        true
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -263,6 +279,12 @@ pub(crate) enum WordForwardSearch {
 pub(crate) enum WordEndSearch {
     AfterOrigin,     // for e, ce
     AtOrAfterOrigin, // for cw on a non-blank
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextObjectSearch {
+    At(Utf16Offset),
+    Extend(VisualSelection),
 }
 
 pub(crate) fn chars_under_cursor_range(
@@ -439,12 +461,19 @@ pub(crate) fn inner_pair_range(
 /// destination is its exclusive end. The input origin is the caret.
 pub(crate) fn inner_word_range(
     text: &[u16],
-    origin: Utf16Offset,
+    search: TextObjectSearch,
     count: usize,
 ) -> Result<Option<MotionRange>, WordMotionError> {
     if count == 0 {
         return Err(WordMotionError::InvalidCount);
     }
+
+    let (origin, forward) = match search {
+        TextObjectSearch::At(position) => (position, true),
+        TextObjectSearch::Extend(selection) => {
+            (selection.cursor(), selection.is_forward_selection())
+        }
+    };
 
     let mut cursor = GraphemeCursor::at(text, origin)?;
 
@@ -452,23 +481,50 @@ pub(crate) fn inner_word_range(
         return Ok(None);
     }
 
-    cursor.move_to_run_start();
-    let start = cursor.position();
+    let (start, consumed) = match search {
+        TextObjectSearch::At(_) => {
+            cursor.move_to_run_start();
+            let start = cursor.position();
 
-    // select the first inner word, basically (and save off start)
-    if !cursor.is_on_empty_line() {
-        cursor.move_past_run_end();
-    }
+            // select the first inner word, basically (and save off start)
+            if !cursor.is_on_empty_line() {
+                cursor.move_past_run_end();
+            }
 
-    for _ in 1..count {
-        if !cursor.move_past_next_inner_word() {
+            (start, 1)
+        }
+        TextObjectSearch::Extend(_) => {
+            if forward {
+                // When extending, we need to move one grapheme ahead so we can
+                // consume the next run.
+                cursor.advance();
+            }
+
+            (origin, 0)
+        }
+    };
+
+    for _ in consumed..count {
+        let moved = if forward {
+            cursor.move_past_next_inner_word()
+        } else {
+            cursor.move_to_previous_inner_word_start()
+        };
+
+        if !moved {
             return Ok(None);
         }
     }
 
+    let (start, end) = if forward {
+        (start, cursor.position())
+    } else {
+        (cursor.position(), start)
+    };
+
     Ok(Some(MotionRange {
         origin: start,
-        destination: cursor.position(),
+        destination: end,
         kind: MotionRangeKind::char_exclusive(),
     }))
 }
@@ -1540,6 +1596,7 @@ mod tests {
 
     mod inner_word_range {
         use super::*;
+        use TextObjectSearch::At;
 
         #[test]
         fn extensions_skip_at_most_one_line_break_before_the_next_run() {
@@ -1548,8 +1605,8 @@ mod tests {
                 let text: Vec<u16> = input.encode_utf16().collect();
                 let width = ending.len() as u64;
 
-                let second = inner_word_range(&text, Utf16Offset(1), 2);
-                let third = inner_word_range(&text, Utf16Offset(1), 3);
+                let second = inner_word_range(&text, At(Utf16Offset(1)), 2);
+                let third = inner_word_range(&text, At(Utf16Offset(1)), 3);
 
                 assert_eq!(
                     second,
@@ -1567,9 +1624,9 @@ mod tests {
             let text: Vec<u16> = "one\r\n\r\n😀".encode_utf16().collect();
             let origin = Utf16Offset(5);
 
-            let first = inner_word_range(&text, origin, 1);
-            let second = inner_word_range(&text, origin, 2);
-            let excess = inner_word_range(&text, origin, 3);
+            let first = inner_word_range(&text, At(origin), 1);
+            let second = inner_word_range(&text, At(origin), 2);
+            let excess = inner_word_range(&text, At(origin), 3);
 
             assert_eq!(first, Ok(Some(motion_range(5, 5, Exclusive))));
             assert_eq!(second, Ok(Some(motion_range(5, 9, Exclusive))));
@@ -1582,14 +1639,14 @@ mod tests {
                 let text: Vec<u16> = input.encode_utf16().collect();
                 let eof = text.len() as u64;
 
-                let result = inner_word_range(&text, Utf16Offset(eof), 1);
+                let result = inner_word_range(&text, At(Utf16Offset(eof)), 1);
 
                 assert_eq!(result, Ok(Some(motion_range(eof, eof, Exclusive))));
             }
 
             let text: Vec<u16> = "one".encode_utf16().collect();
 
-            let result = inner_word_range(&text, Utf16Offset(3), 1);
+            let result = inner_word_range(&text, At(Utf16Offset(3)), 1);
 
             assert_eq!(result, Ok(None));
         }
@@ -1602,8 +1659,9 @@ mod tests {
                 let text: Vec<u16> = input.encode_utf16().collect();
                 let eof = text.len() as u64;
 
-                let exact = inner_word_range(&text, Utf16Offset(1), count);
-                let excess = inner_word_range(&text, Utf16Offset(1), count + 1);
+                let exact = inner_word_range(&text, At(Utf16Offset(1)), count);
+                let excess =
+                    inner_word_range(&text, At(Utf16Offset(1)), count + 1);
 
                 assert_eq!(
                     exact,
@@ -1646,7 +1704,7 @@ mod tests {
                 ("inside CRLF", vec![13, 10], 1, 1, InvalidOrigin),
             ] {
                 let result =
-                    inner_word_range(&text, Utf16Offset(origin), count);
+                    inner_word_range(&text, At(Utf16Offset(origin)), count);
 
                 assert_eq!(
                     result,
@@ -1660,7 +1718,7 @@ mod tests {
         fn selects_the_whole_punctuation_run() {
             let text: Vec<u16> = "foo::bar".encode_utf16().collect();
 
-            let result = inner_word_range(&text, Utf16Offset(4), 1);
+            let result = inner_word_range(&text, At(Utf16Offset(4)), 1);
 
             assert_eq!(
                 result,
