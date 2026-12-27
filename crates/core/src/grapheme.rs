@@ -124,6 +124,14 @@ impl<'text> GraphemeCursor<'text> {
         })
     }
 
+    pub(crate) fn is_at_eof(&self) -> bool {
+        self.position().0 == self.text.0.len() as u64
+    }
+
+    pub(crate) fn is_on_empty_line(&self) -> bool {
+        self.line_grapheme_boundaries.len() == 1
+    }
+
     pub(crate) fn current_line_only(mut self) -> Self {
         self.current_line_only = true;
         self
