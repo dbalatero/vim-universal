@@ -1,8 +1,8 @@
 use icu_segmenter::GraphemeClusterSegmenter;
 
 use crate::{
-    field_snapshot::FieldSnapshot,
-    motion::{Utf16Offset, logical_line_range},
+    field_snapshot::FieldSnapshot, grapheme::Utf16Offset,
+    motion::logical_line_range,
 };
 
 #[derive(Debug, PartialEq, Eq)]

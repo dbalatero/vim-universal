@@ -10,6 +10,7 @@ use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::{Range, RangeInclusive};
 
 use crate::field_snapshot::FieldSnapshot;
+use crate::grapheme::Utf16Offset;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WordMotionError {
@@ -621,10 +622,6 @@ pub(crate) enum FindLanding {
     OnTarget,     // f motion
     BeforeTarget, // t motion
 }
-
-/// An offset measured in UTF-16 code units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Utf16Offset(pub(crate) u64);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FindCharPositionError {
