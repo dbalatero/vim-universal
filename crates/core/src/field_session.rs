@@ -9,8 +9,8 @@ use protocol::{
     FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
     HistoryDirection, HistoryStepReply, InputDeliveryOutcome,
     InputDeliveryReply, InputId, KeyHandlingDecision, KeyResponse, Mode,
-    OperationId, PlatformRequest, SelectionChangeOutcome, SelectionChangeReply,
-    UiState,
+    OperationId, PlatformRequest, ReplacementReply, SelectionChangeOutcome,
+    SelectionChangeReply, UiState,
 };
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -19,7 +19,7 @@ use icu_segmenter::GraphemeClusterSegmenter;
 
 use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
-use crate::grapheme::{Utf16Offset, logical_line_range};
+use crate::grapheme::{GraphemeCursor, Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
     CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn,
@@ -516,7 +516,10 @@ impl FieldSession {
                                 .handle_deletion(
                                     &snapshot, range, operator, target,
                                 ),
-                            VimOperator::Replace(_) => unimplemented!(),
+                            VimOperator::Replace(ch) => self
+                                .handle_replacement(
+                                    &snapshot, range, *ch, target,
+                                ),
                         };
                     }
                     VimCommand::HistoryStep(_)
@@ -686,6 +689,63 @@ impl FieldSession {
         }
     }
 
+    pub fn handle_replacement_reply(
+        &mut self,
+        reply: ReplacementReply<'_>,
+    ) -> FieldSessionUpdate {
+        let Some(PendingFieldRequest::Replacement {
+            operation_id,
+            expected_text,
+            expected_caret,
+            caret_after_replacement,
+        }) = self.execution.pending_request()
+        else {
+            return self.empty_update();
+        };
+
+        if reply.session_id != self.id || reply.operation_id != *operation_id {
+            return self.empty_update();
+        }
+
+        let failure = match reply.readback {
+            Ok(snapshot)
+                if snapshot.text() == expected_text.as_slice()
+                    && snapshot.selection().start() == expected_caret.0
+                    && snapshot.selection().length() == 0 =>
+            {
+                self.mode = Mode::Normal;
+
+                if caret_after_replacement != expected_caret {
+                    let request = self.request_selection_change(
+                        self.mode,
+                        *caret_after_replacement,
+                        0,
+                        snapshot.text(),
+                    );
+
+                    return FieldSessionUpdate {
+                        requests: vec![request],
+                        ..self.empty_update()
+                    };
+                }
+
+                return self.finish_operation();
+            }
+            Ok(_) => FieldSessionFailure::ReplacementReadbackMismatch,
+            Err(FieldSnapshotFailure::AcquisitionFailed) => {
+                FieldSessionFailure::SnapshotAcquisitionFailed
+            }
+            Err(FieldSnapshotFailure::TargetUnavailable) => {
+                FieldSessionFailure::FieldTargetUnavailable
+            }
+        };
+
+        FieldSessionUpdate {
+            failure: Some(failure),
+            ..self.retire()
+        }
+    }
+
     pub fn handle_deletion_reply(
         &mut self,
         reply: DeletionReply<'_>,
@@ -700,6 +760,7 @@ impl FieldSession {
         else {
             return self.empty_update();
         };
+
         if reply.session_id != self.id || reply.operation_id != *operation_id {
             return self.empty_update();
         }
@@ -989,6 +1050,88 @@ impl FieldSession {
             .expect("operation ID counter exhausted");
 
         id
+    }
+
+    fn handle_replacement(
+        &mut self,
+        snapshot: &FieldSnapshot<'_>,
+        range: MotionRange,
+        replacement: char,
+        target: &OperatorTarget,
+    ) -> FieldSessionUpdate {
+        let text = snapshot.text();
+        let start = range.start().as_usize();
+        let end = range.end().as_usize();
+
+        let selected = &text[start..end];
+        let mut replacement_text = Vec::new();
+
+        let mut buffer = [0; 2];
+        let encoded = replacement.encode_utf16(&mut buffer);
+
+        let mut cursor = GraphemeCursor::at(selected, Utf16Offset(0))
+            .expect("replacement range contains valid UTF-16");
+
+        let mut replaced = 0;
+
+        while let Some(grapheme) = cursor.current() {
+            if cursor.is_at_end_of_line() {
+                // If we're on the \r\n ending (or \r, or \n), we want to
+                // preserve the line break even when we go over a line.
+                //
+                // If we're replacing "abc\r\ndef" with "x", we want to end up
+                // with "xxx\r\nxxx" - so we just append the grapheme to the
+                // replacement here!
+                replacement_text.extend_from_slice(grapheme.text());
+            } else {
+                replacement_text.extend_from_slice(encoded);
+                replaced += 1;
+            }
+
+            cursor.advance();
+        }
+
+        if let OperatorTarget::Motion(VimMotion::CharsUnderCursor { count }) =
+            target
+            && replaced < *count
+        {
+            return self.finish_operation();
+        }
+
+        let expected_caret = start + replacement_text.len();
+        let caret_after_replacement = match target {
+            OperatorTarget::Motion(_) => expected_caret - encoded.len(),
+            OperatorTarget::Selection => start,
+        };
+
+        let expected_text =
+            [&text[..start], replacement_text.as_slice(), &text[end..]]
+                .concat();
+
+        let operation_id = self.allocate_operation_id();
+
+        self.execution
+            .set_pending_request(PendingFieldRequest::Replacement {
+                operation_id,
+                expected_text,
+                expected_caret: Utf16Offset(expected_caret as u64),
+                caret_after_replacement: Utf16Offset(
+                    caret_after_replacement as u64,
+                ),
+            });
+
+        let request = PlatformRequest::ReplaceRange {
+            session_id: self.id,
+            operation_id,
+            start: range.start(),
+            length: selected.len() as u64,
+            replacement: replacement_text,
+        };
+
+        FieldSessionUpdate {
+            requests: vec![request],
+            ..self.empty_update()
+        }
     }
 
     fn handle_deletion(
@@ -5091,6 +5234,235 @@ mod tests {
                     ..
                 }]
             ));
+        }
+
+        mod replacement {
+            use super::*;
+
+            fn plan(
+                before: &str,
+                keys: &str,
+            ) -> (FieldSession, FakeField, FieldSessionUpdate) {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(before);
+                let mut keys = keys.chars();
+                let target = keys.next_back().unwrap();
+
+                for (id, key) in (1..).zip(keys) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    let mut update = response.update;
+                    while !update.requests.is_empty() {
+                        let [request] = update.requests.try_into().unwrap();
+                        update = field.fulfill(&mut session, request);
+                    }
+                    assert_eq!(update.failure, None);
+                }
+
+                // Only the final key is gated until Swift can execute edits.
+                // Use the real parser and resume at the snapshot request.
+                let key = VimKey(Key::Character(target), VimModifiers::Plain);
+                let VimParseResult::Complete(command) =
+                    session.pending_command.handle_key(key, session.mode)
+                else {
+                    panic!("expected a completed replacement");
+                };
+                let snapshot = session.request_field_snapshot(
+                    FieldOperationPurpose::ExecuteCommand(command),
+                );
+                let planned = field.fulfill(&mut session, snapshot);
+                assert_eq!(planned.failure, None);
+
+                (session, field, planned)
+            }
+
+            #[test]
+            fn normal_replaces_whole_graphemes_and_lands_on_the_last_one() {
+                for (before, keys, after) in [
+                    ("o|ne two", "rx", "o|xe two"),
+                    ("o|ne two", "3rx", "oxx|xtwo"),
+                    ("a|bc!", "2r😀", "a😀|😀!"),
+                    ("a|😀b", "rx", "a|xb"),
+                    ("|e\u{301}a", "rx", "|xa"),
+                    ("a|👩‍💻b", "2rx", "ax|x"),
+                    ("|abc", "ra", "|abc"),
+                ] {
+                    let (mut session, mut field, plan) = plan(before, keys);
+                    let [edit] = plan.requests.try_into().unwrap();
+
+                    let edited = field.fulfill(&mut session, edit);
+                    let [caret] = edited.requests.try_into().unwrap();
+                    let finished = field.fulfill(&mut session, caret);
+
+                    assert_unchanged_update(&finished);
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{keys} on {before:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn insufficient_characters_leave_the_entire_line_untouched() {
+                for (before, keys) in [
+                    ("|", "rx"),
+                    ("o|ne", "3rx"),
+                    ("o|ne\ntwo", "3rx"),
+                    ("|😀\r\ntwo", "2rx"),
+                ] {
+                    let (mut session, field, plan) = plan(before, keys);
+
+                    assert_unchanged_update(&plan);
+                    assert_eq!(field.marked_text(), before);
+                    assert_eq!(
+                        press_char(&mut session, 10, 'i').update.ui_state.mode,
+                        Mode::Insert
+                    );
+                }
+            }
+
+            #[test]
+            fn visual_preserves_line_breaks_and_lands_at_selection_start() {
+                for (before, keys, after) in [
+                    ("|one two", "vwrx", "|xxxxxwo"),
+                    ("one |two", "vbrx", "|xxxxxwo"),
+                    ("|one two", "v2l4rx", "|xxx two"),
+                    ("o|ne\ntwo", "vjrx", "o|xx\nxxo"),
+                    ("o|ne\rtwo", "vjrx", "o|xx\rxxo"),
+                    ("o|ne\r\ntwo", "vjrx", "o|xx\r\nxxo"),
+                    ("o|ne\n\ntwo", "v2jrx", "o|xx\n\nxxo"),
+                ] {
+                    let (mut session, mut field, plan) = plan(before, keys);
+                    assert!(matches!(plan.ui_state.mode, Mode::Visual(_)));
+                    let [edit] = plan.requests.try_into().unwrap();
+
+                    let edited = field.fulfill(&mut session, edit);
+                    assert_eq!(edited.ui_state.mode, Mode::Normal);
+                    let [caret] = edited.requests.try_into().unwrap();
+                    let finished = field.fulfill(&mut session, caret);
+
+                    assert_unchanged_update(&finished);
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{keys} on {before:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn stale_replies_cannot_release_input_before_caret_verification() {
+                let (mut session, mut field, plan) = plan("a|bc!", "2r😀");
+                let [
+                    edit @ PlatformRequest::ReplaceRange {
+                        session_id,
+                        operation_id,
+                        start: Utf16Offset(1),
+                        length: 2,
+                        ..
+                    },
+                ]: [_; 1] = plan.requests.try_into().unwrap()
+                else {
+                    panic!("expected a two-unit replacement");
+                };
+                let queued = field.type_char(&mut session, 4, 'i');
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                for (id, op) in [
+                    (FieldSessionId(session_id.0 + 1), operation_id),
+                    (session_id, OperationId(operation_id.0 + 1)),
+                ] {
+                    let stale =
+                        session.handle_replacement_reply(ReplacementReply {
+                            session_id: id,
+                            operation_id: op,
+                            readback: Ok(field.snapshot()),
+                        });
+                    assert_unchanged_update(&stale);
+                }
+
+                let edited = field.fulfill(&mut session, edit);
+                assert_eq!(field.marked_text(), "a😀😀|!");
+                let [
+                    caret @ PlatformRequest::SetSelection {
+                        start: Utf16Offset(3),
+                        length: 0,
+                        ..
+                    },
+                ]: [_; 1] = edited.requests.try_into().unwrap()
+                else {
+                    panic!("expected only the Vim caret correction");
+                };
+
+                let duplicate =
+                    session.handle_replacement_reply(ReplacementReply {
+                        session_id,
+                        operation_id,
+                        readback: Ok(field.snapshot()),
+                    });
+                assert_unchanged_update(&duplicate);
+
+                let finished = field.fulfill(&mut session, caret);
+
+                assert_eq!(field.marked_text(), "a😀|😀!");
+                assert_eq!(finished.ui_state.mode, Mode::Insert);
+                assert_eq!(finished.failure, None);
+                assert_only_discard(&finished, InputId(4));
+            }
+
+            #[test]
+            fn unverified_replacement_retires_and_discards_queued_input() {
+                use FieldSessionFailure::ReplacementReadbackMismatch;
+
+                for (observed, failure) in [
+                    (Ok("a|b"), ReplacementReadbackMismatch),
+                    (Ok("|xb"), ReplacementReadbackMismatch),
+                    (Ok("x|b|"), ReplacementReadbackMismatch),
+                    (
+                        Err(FieldSnapshotFailure::AcquisitionFailed),
+                        FieldSessionFailure::SnapshotAcquisitionFailed,
+                    ),
+                    (
+                        Err(FieldSnapshotFailure::TargetUnavailable),
+                        FieldSessionFailure::FieldTargetUnavailable,
+                    ),
+                ] {
+                    let (mut session, mut field, plan) = plan("|ab", "rx");
+                    let [
+                        PlatformRequest::ReplaceRange {
+                            session_id,
+                            operation_id,
+                            ..
+                        },
+                    ]: [_; 1] = plan.requests.try_into().unwrap()
+                    else {
+                        panic!("expected a replacement");
+                    };
+                    let queued = field.type_char(&mut session, 3, 'w');
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                    let observed_field;
+                    let readback = match observed {
+                        Ok(marked) => {
+                            observed_field =
+                                FakeField::from_marked_text(marked);
+                            Ok(observed_field.snapshot())
+                        }
+                        Err(error) => Err(error),
+                    };
+
+                    let update =
+                        session.handle_replacement_reply(ReplacementReply {
+                            session_id,
+                            operation_id,
+                            readback,
+                        });
+
+                    assert_eq!(update.failure, Some(failure));
+                    assert!(session.is_retired());
+                    assert_only_discard(&update, InputId(3));
+                }
+            }
         }
 
         mod x_command {

@@ -90,6 +90,7 @@ typedef struct {
 #define VU_REQUEST_DELIVER_INPUTS 3U
 #define VU_REQUEST_DELETE_RANGE 4U
 #define VU_REQUEST_HISTORY_STEP 5U
+#define VU_REQUEST_REPLACE_RANGE 6U
 
 #define VU_HISTORY_DIRECTION_UNDO 1U
 #define VU_HISTORY_DIRECTION_REDO 2U
@@ -111,10 +112,17 @@ typedef struct {
   const uint64_t *input_ids;
   size_t input_ids_len;
 
-  // UTF-16 range for SET_SELECTION and DELETE_RANGE. Zero otherwise.
+  // Original UTF-16 range for SET_SELECTION, DELETE_RANGE and REPLACE_RANGE.
+  // Zero for other requests.
   // SET_SELECTION with length zero places the caret at range_start.
   uint64_t range_start;
   uint64_t range_length;
+
+  // REPLACE_RANGE only. Copy before freeing the owning update.
+  // Counts UTF-16 code units independently of range_length. No terminator.
+  // Empty or unused text has a NULL pointer and zero length.
+  const uint16_t *replacement;
+  size_t replacement_len;
 } VUPlatformRequest;
 
 #define VU_SESSION_FAILURE_NONE 0U
@@ -128,6 +136,7 @@ typedef struct {
 #define VU_SESSION_FAILURE_SESSION_BUSY 8U
 #define VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE 9U
 #define VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH 10U
+#define VU_SESSION_FAILURE_REPLACEMENT_READBACK_MISMATCH 11U
 
 typedef struct {
   VUOwnedUiState ui_state;
@@ -138,10 +147,10 @@ typedef struct {
 } VUOwnedSessionUpdate;
 
 /**
- * Releases the nested UI text and request array. Pass the original Rust-owned
- * update exactly once with its pointers and lengths intact. Finish reading
- * both buffers before calling. Struct copies share the same allocations.
- * Do not free the nested UI state or request array separately.
+ * Releases the nested UI text, request array, input IDs and replacement text.
+ * Pass the original Rust-owned update exactly once with its pointers and
+ * lengths intact. Finish reading all buffers before calling. Struct copies
+ * share the same allocations. Do not free any nested buffers separately.
  */
 void vu_owned_session_update_free(VUOwnedSessionUpdate update);
 
@@ -253,6 +262,13 @@ typedef struct {
 typedef struct {
   uint64_t session_id;
   uint64_t operation_id;
+  uint32_t readback_outcome; // VU_SNAPSHOT_OUTCOME_*
+  VUFieldSnapshot readback;
+} VUReplacementReply;
+
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
   uint32_t posted;           // 1 if the adapter posted the step, 0 otherwise.
   uint32_t readback_outcome; // VU_SNAPSHOT_OUTCOME_*
   VUFieldSnapshot readback;
@@ -306,6 +322,17 @@ vu_session_reply_to_selection_change(VUSessionHandle handle,
  */
 VUSessionUpdateResult vu_session_reply_to_deletion(VUSessionHandle handle,
                                                    VUDeletionReply reply);
+
+/**
+ * Echo both IDs from the REPLACE_RANGE request. Report the observed text
+ * and selection before any separate caret adjustment. For AVAILABLE, keep
+ * the UTF-16 readback readable and unchanged until this call returns.
+ * Otherwise zero-initialize readback. Unknown outcomes return
+ * VU_STATUS_INVALID_SNAPSHOT_REPLY. Free result.update exactly once with
+ * vu_owned_session_update_free on every result.
+ */
+VUSessionUpdateResult vu_session_reply_to_replacement(VUSessionHandle handle,
+                                                      VUReplacementReply reply);
 
 /**
  * Echo both IDs from the HISTORY_STEP request. Report the observed field

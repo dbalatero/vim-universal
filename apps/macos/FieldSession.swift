@@ -86,6 +86,7 @@ public enum SessionError: Error {
     case invalidRequestType(UInt32)
     case invalidHistoryDirection(UInt32)
     case unsupportedDeleteRange
+    case unsupportedReplaceRange
     case invalidSessionFailure(UInt32)
     case unexpectedRequestCount(Int)
     case invalidUserFacingNotice
@@ -141,6 +142,7 @@ public enum FieldSessionFailure: Equatable {
     case invalidPlanningContext
     case selectionReadbackMismatch
     case deletionReadbackMismatch
+    case replacementReadbackMismatch
     case selectionReadbackUnavailable
     case unsupportedModifiedInput
     case sessionBusy
@@ -162,6 +164,8 @@ extension FieldSessionFailure {
             return .invalidPlanningContext
         case VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH:
             return .deletionReadbackMismatch
+        case VU_SESSION_FAILURE_REPLACEMENT_READBACK_MISMATCH:
+            return .replacementReadbackMismatch
         case VU_SESSION_FAILURE_SELECTION_READBACK_MISMATCH:
             return .selectionReadbackMismatch
         case VU_SESSION_FAILURE_SELECTION_READBACK_UNAVAILABLE:
@@ -220,6 +224,13 @@ public enum PlatformRequest {
         utf16Start: UInt64,
         utf16Length: UInt64
     )
+    case replaceRange(
+        sessionId: UInt64,
+        operationId: UInt64,
+        utf16Start: UInt64,
+        utf16Length: UInt64,
+        replacement: [UInt16]
+    )
     case discardInputs(sessionId: UInt64, inputIds: [UInt64])
     case deliverInputs(
         sessionId: UInt64,
@@ -261,6 +272,20 @@ extension PlatformRequest {
                 operationId: raw.operation_id,
                 utf16Start: raw.range_start,
                 utf16Length: raw.range_length
+            )
+        case VU_REQUEST_REPLACE_RANGE:
+            let replacement = UnsafeBufferPointer(
+                start: raw.replacement,
+                count: raw.replacement_len
+            )
+
+            // Copy before the enclosing Rust update is freed.
+            self = .replaceRange(
+                sessionId: raw.session_id,
+                operationId: raw.operation_id,
+                utf16Start: raw.range_start,
+                utf16Length: raw.range_length,
+                replacement: Array(replacement)
             )
         case VU_REQUEST_DISCARD_INPUTS:
             let ids = UnsafeBufferPointer(
@@ -425,6 +450,22 @@ public final class FieldSession {
                 readback: snapshot
             )
             return vu_session_reply_to_deletion(handle, reply)
+        }
+    }
+
+    func replyToReplacement(
+        sessionId: UInt64,
+        operationId: UInt64,
+        outcome: FieldSnapshotOutcome
+    ) throws -> FieldSessionUpdate {
+        try replyWithReadback(outcome) { handle, status, snapshot in
+            let reply = VUReplacementReply(
+                session_id: sessionId,
+                operation_id: operationId,
+                readback_outcome: status,
+                readback: snapshot
+            )
+            return vu_session_reply_to_replacement(handle, reply)
         }
     }
 

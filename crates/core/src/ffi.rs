@@ -7,8 +7,8 @@ use crate::{
         FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
         FieldSnapshotReply, HistoryDirection, HistoryStepReply,
         InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
-        KeyResponse, OperationId, PlatformRequest, SelectionChangeOutcome,
-        SelectionChangeReply,
+        KeyResponse, OperationId, PlatformRequest, ReplacementReply,
+        SelectionChangeOutcome, SelectionChangeReply,
     },
     field_snapshot::FieldSnapshot,
     user_facing_notice::{
@@ -157,6 +157,30 @@ pub struct VUDeletionReply {
     operation_id: u64,
     readback_outcome: u32,
     readback: VUFieldSnapshot,
+}
+
+#[repr(C)]
+pub struct VUReplacementReply {
+    session_id: u64,
+    operation_id: u64,
+    readback_outcome: u32,
+    readback: VUFieldSnapshot,
+}
+
+impl VUReplacementReply {
+    /// # Safety
+    /// An AVAILABLE readback must satisfy `VUFieldSnapshot::decode`'s
+    /// buffer contract for the lifetime of the returned reply.
+    unsafe fn decode(&self) -> Result<ReplacementReply<'_>, u32> {
+        Ok(ReplacementReply {
+            session_id: FieldSessionId(self.session_id),
+            operation_id: OperationId(self.operation_id),
+            // SAFETY: The caller keeps the readback valid for this borrow.
+            readback: unsafe {
+                self.readback.decode_outcome(self.readback_outcome)?
+            },
+        })
+    }
 }
 
 #[repr(C)]
@@ -765,6 +789,41 @@ pub unsafe extern "C" fn vu_session_reply_to_deletion(
     }
 }
 
+/// Reports the observed text and selection after a replacement attempt.
+///
+/// # Safety
+/// For AVAILABLE, the caller must uphold the UTF-16 buffer contract of
+/// `VUFieldSnapshot::decode` until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_session_reply_to_replacement(
+    handle: VUSessionHandle,
+    reply: VUReplacementReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: The session finishes using the borrowed text in this call.
+        let reply = unsafe { reply.decode()? };
+        let update = session_registry()
+            .with_session(handle, |session| {
+                session.handle_replacement_reply(reply)
+            })
+            .map_err(session_registry_error_status)?;
+
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
 /// Reports dispatch and the observed field state for a history step.
 ///
 /// # Safety
@@ -896,6 +955,7 @@ const VU_SESSION_FAILURE_UNSUPPORTED_MODIFIED_INPUT: u32 = 7;
 // Code 8 is reserved for the former SessionBusy failure.
 const VU_SESSION_FAILURE_QUEUE_OVERFLOW_FAILURE: u32 = 9;
 const VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH: u32 = 10;
+const VU_SESSION_FAILURE_REPLACEMENT_READBACK_MISMATCH: u32 = 11;
 
 impl FieldSessionFailure {
     fn ffi_code(self) -> u32 {
@@ -914,6 +974,9 @@ impl FieldSessionFailure {
             }
             Self::DeletionReadbackMismatch => {
                 VU_SESSION_FAILURE_DELETION_READBACK_MISMATCH
+            }
+            Self::ReplacementReadbackMismatch => {
+                VU_SESSION_FAILURE_REPLACEMENT_READBACK_MISMATCH
             }
             Self::SelectionReadbackMismatch => {
                 VU_SESSION_FAILURE_SELECTION_READBACK_MISMATCH
@@ -937,6 +1000,7 @@ const VU_REQUEST_DISCARD_INPUTS: u32 = 2;
 const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
 const VU_REQUEST_DELETE_RANGE: u32 = 4;
 const VU_REQUEST_HISTORY_STEP: u32 = 5;
+const VU_REQUEST_REPLACE_RANGE: u32 = 6;
 
 const VU_HISTORY_DIRECTION_UNDO: u32 = 1;
 const VU_HISTORY_DIRECTION_REDO: u32 = 2;
@@ -956,9 +1020,13 @@ pub struct VUPlatformRequest {
     pub input_ids: *const u64,
     pub input_ids_len: usize,
 
-    // Used for SET_SELECTION and DELETE_RANGE (UTF-16 code units)
+    // Original UTF-16 range for SET_SELECTION, DELETE_RANGE and REPLACE_RANGE.
     pub range_start: u64,
     pub range_length: u64,
+
+    // Owned by the enclosing update. Length is in UTF-16 code units.
+    pub replacement: *const u16,
+    pub replacement_len: usize,
 }
 
 fn to_ffi_input_ids(input_ids: Vec<InputId>) -> (usize, *const u64) {
@@ -1016,6 +1084,31 @@ impl VUPlatformRequest {
                 range_length: length,
                 ..Self::default()
             },
+            PlatformRequest::ReplaceRange {
+                session_id,
+                operation_id,
+                start,
+                length,
+                replacement,
+            } => {
+                let replacement_len = replacement.len();
+                let replacement = if replacement.is_empty() {
+                    std::ptr::null()
+                } else {
+                    Box::into_raw(replacement.into_boxed_slice()) as *const u16
+                };
+
+                VUPlatformRequest {
+                    request_type: VU_REQUEST_REPLACE_RANGE,
+                    session_id: session_id.0,
+                    operation_id: operation_id.0,
+                    range_start: start.0,
+                    range_length: length,
+                    replacement,
+                    replacement_len,
+                    ..Self::default()
+                }
+            }
             PlatformRequest::DiscardInputs {
                 session_id,
                 input_ids,
@@ -1110,7 +1203,7 @@ impl VUOwnedSessionUpdate {
     }
 }
 
-/// Releases the UI text and platform request array owned by a session update.
+/// Releases the UI text, platform requests and their nested buffers.
 /// Copy any data you need to keep before calling this function.
 ///
 /// # Safety
@@ -1136,6 +1229,17 @@ pub unsafe extern "C" fn vu_owned_session_update_free(
         let requests = unsafe { Box::from_raw(requests) };
 
         for request in requests.iter() {
+            if !request.replacement.is_null() {
+                let text = std::ptr::slice_from_raw_parts_mut(
+                    request.replacement as *mut u16,
+                    request.replacement_len,
+                );
+
+                // SAFETY: from_request transferred a boxed UTF-16 slice
+                // with this pointer and length to the owning update.
+                unsafe { drop(Box::from_raw(text)) }
+            }
+
             if !request.input_ids.is_null() {
                 let ids = std::ptr::slice_from_raw_parts_mut(
                     request.input_ids as *mut u64,
@@ -1175,6 +1279,117 @@ mod tests {
         assert_eq!(raw.operation_id, 8);
         assert_eq!(raw.range_start, 3);
         assert_eq!(raw.range_length, 5);
+        assert!(raw.replacement.is_null());
+        assert_eq!(raw.replacement_len, 0);
+    }
+
+    #[test]
+    fn replace_range_owns_utf16_independently_of_the_original_range() {
+        use crate::field_session::protocol::{Mode, UiState};
+        use crate::grapheme::Utf16Offset;
+
+        for (length, text) in [(3, "😀\0e\u{301}\r\n"), (0, "abc"), (2, "")] {
+            let expected: Vec<u16> = text.encode_utf16().collect();
+            let update = FieldSessionUpdate {
+                ui_state: UiState {
+                    mode: Mode::Normal,
+                    pending_input: String::new(),
+                    notice: None,
+                },
+                requests: vec![PlatformRequest::ReplaceRange {
+                    session_id: FieldSessionId(7),
+                    operation_id: OperationId(8),
+                    start: Utf16Offset(4),
+                    length,
+                    replacement: expected.clone(),
+                }],
+                failure: None,
+            };
+
+            let raw = VUOwnedSessionUpdate::from_update(update);
+
+            assert_eq!(raw.requests_len, 1);
+            assert!(!raw.requests.is_null());
+            // SAFETY: The live update owns this one-element request array.
+            let request = unsafe { &*raw.requests };
+            assert_eq!(request.request_type, VU_REQUEST_REPLACE_RANGE);
+            assert_eq!(request.session_id, 7);
+            assert_eq!(request.operation_id, 8);
+            assert_eq!(request.range_start, 4);
+            assert_eq!(request.range_length, length);
+            assert_eq!(request.replacement_len, expected.len());
+            assert!(request.input_ids.is_null());
+
+            if expected.is_empty() {
+                assert!(request.replacement.is_null());
+            } else {
+                assert!(!request.replacement.is_null());
+                // SAFETY: The update owns these units until it is freed below.
+                let units = unsafe {
+                    std::slice::from_raw_parts(
+                        request.replacement,
+                        request.replacement_len,
+                    )
+                };
+                assert_eq!(units, expected.as_slice());
+            }
+
+            // SAFETY: All reads are finished. Free the original update once.
+            unsafe { vu_owned_session_update_free(raw) };
+        }
+    }
+
+    #[test]
+    fn replacement_reply_preserves_ids_and_validates_utf16_readback() {
+        let text: Vec<u16> = "a😀".encode_utf16().collect();
+        let mut raw = VUReplacementReply {
+            session_id: 7,
+            operation_id: 8,
+            readback_outcome: VU_SNAPSHOT_OUTCOME_AVAILABLE,
+            readback: VUFieldSnapshot {
+                text: text.as_ptr(),
+                text_len: text.len(),
+                selection: VUSelection {
+                    start: 3,
+                    length: 0,
+                },
+            },
+        };
+
+        // SAFETY: The UTF-16 buffer outlives the decoded snapshot.
+        let reply = unsafe { raw.decode() }.unwrap();
+
+        assert_eq!(reply.session_id, FieldSessionId(7));
+        assert_eq!(reply.operation_id, OperationId(8));
+        let Ok(snapshot) = reply.readback else {
+            panic!("expected a replacement readback");
+        };
+        assert_eq!(snapshot.text(), text.as_slice());
+        assert_eq!(snapshot.selection().start(), 3);
+        assert_eq!(snapshot.selection().length(), 0);
+
+        // The caret would split the emoji's surrogate pair.
+        raw.readback.selection.start = 2;
+        // SAFETY: Only the selection changed. The buffer is still valid.
+        assert_eq!(
+            unsafe { raw.decode() }.err(),
+            Some(VU_STATUS_INVALID_SNAPSHOT)
+        );
+
+        raw.readback_outcome = u32::MAX;
+        // SAFETY: Unknown outcomes do not read the snapshot.
+        assert_eq!(
+            unsafe { raw.decode() }.err(),
+            Some(VU_STATUS_INVALID_SNAPSHOT_REPLY)
+        );
+    }
+
+    #[test]
+    fn replacement_mismatch_has_its_own_failure_code() {
+        assert_eq!(
+            FieldSessionFailure::ReplacementReadbackMismatch.ffi_code(),
+            VU_SESSION_FAILURE_REPLACEMENT_READBACK_MISMATCH
+        );
     }
 
     fn invalid_field_facts() -> Vec<VUFieldInputFacts> {

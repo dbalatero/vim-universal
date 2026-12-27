@@ -64,6 +64,72 @@ struct BridgeTestField {
 }
 
 final class FieldSessionTests: XCTestCase {
+    func testReplaceRangeCopiesUTF16BeforeReleasingTheUpdate() throws {
+        let expected = Array("😀\0e\u{301}\r\n".utf16)
+        var units = expected
+        let request = try units.withUnsafeMutableBufferPointer { buffer in
+            var raw = VUPlatformRequest()
+            raw.request_type = VU_REQUEST_REPLACE_RANGE
+            raw.session_id = 7
+            raw.operation_id = 8
+            raw.range_start = 4
+            raw.range_length = 3
+            raw.replacement = UnsafePointer(buffer.baseAddress)
+            raw.replacement_len = buffer.count
+            let decoded = try PlatformRequest(raw)
+            buffer[0] = 0
+            return decoded
+        }
+
+        guard case .replaceRange(7, 8, 4, 3, let replacement) = request else {
+            return XCTFail("Unexpected replacement request")
+        }
+        XCTAssertEqual(replacement, expected)
+    }
+
+    func testReplaceRangeDecodesEmptyReplacement() throws {
+        var raw = VUPlatformRequest()
+        raw.request_type = VU_REQUEST_REPLACE_RANGE
+        raw.range_length = 3
+
+        let request = try PlatformRequest(raw)
+
+        guard case .replaceRange(_, _, _, 3, let replacement) = request else {
+            return XCTFail("Unexpected replacement request")
+        }
+        XCTAssertTrue(replacement.isEmpty)
+    }
+
+    func testUnsolicitedReplacementRepliesLeaveTheSessionUnchanged() throws {
+        let session = try FieldSession()
+        let outcomes: [FieldSnapshotOutcome] = [
+            .available(text: "😀", selection: NSRange(location: 2, length: 0)),
+            .acquisitionFailed,
+            .targetUnavailable,
+        ]
+
+        for outcome in outcomes {
+            let update = try session.replyToReplacement(
+                sessionId: 7,
+                operationId: 8,
+                outcome: outcome
+            )
+
+            XCTAssertNil(update.failure)
+            XCTAssertTrue(update.requests.isEmpty)
+            XCTAssertEqual(update.uiState.mode, .insert)
+        }
+    }
+
+    func testReplacementReadbackMismatchDecodes() throws {
+        XCTAssertEqual(
+            try FieldSessionFailure.decode(
+                VU_SESSION_FAILURE_REPLACEMENT_READBACK_MISMATCH
+            ),
+            .replacementReadbackMismatch
+        )
+    }
+
     func testSetSelectionDecodesBothRangeFieldsAndRequestIDs() throws {
         var raw = VUPlatformRequest()
         raw.request_type = VU_REQUEST_SET_SELECTION
@@ -306,6 +372,7 @@ final class FieldSessionTests: XCTestCase {
 
         enum UnexpectedRequest: Error {
             case deleteRange
+            case replaceRange
             case discardInputs
             case deliverInputs
             case historyStep
@@ -342,6 +409,8 @@ final class FieldSessionTests: XCTestCase {
                 )
             case .deleteRange:
                 throw UnexpectedRequest.deleteRange
+            case .replaceRange:
+                throw UnexpectedRequest.replaceRange
             case .discardInputs:
                 throw UnexpectedRequest.discardInputs
             case .deliverInputs:
