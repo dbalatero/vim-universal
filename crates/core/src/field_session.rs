@@ -25,7 +25,7 @@ use crate::motion::{
     CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn,
     TextObjectSearch, WordEndSearch, WordForwardSearch, caret_grapheme_column,
     characterwise_range, chars_under_cursor_range, current_lines_range,
-    find_char_position, inner_pair_range, inner_word_range, line_motion_range,
+    find_char_position, inner_quote_range, inner_word_range, line_motion_range,
     normal_cursor_position, plan_line_change, plan_line_deletion,
     word_backward_position, word_end_position, word_forward_position,
 };
@@ -1246,8 +1246,8 @@ impl FieldSession {
                 cursor_policy,
             )
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
-            VimMotion::InnerPair { count, object } => {
-                inner_pair_range(text, origin, *object, *count as usize)
+            VimMotion::InnerQuote { count, object } => {
+                inner_quote_range(text, origin, *object, *count as usize)
                     .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
             }
             VimMotion::InnerWord { count } => {
