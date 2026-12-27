@@ -3,8 +3,14 @@ use icu_segmenter::GraphemeClusterSegmenter;
 const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
 
 /// An offset measured in UTF-16 code units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Utf16Offset(pub(crate) u64);
+
+impl Utf16Offset {
+    pub(crate) fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ValidatedUtf16<'text>(&'text [u16]);

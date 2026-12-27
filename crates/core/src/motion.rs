@@ -235,13 +235,21 @@ fn is_blank(unit: u16) -> bool {
 }
 
 impl MotionRange {
+    pub(crate) fn start(&self) -> Utf16Offset {
+        self.origin.min(self.destination)
+    }
+
+    pub(crate) fn end(&self) -> Utf16Offset {
+        self.origin.max(self.destination)
+    }
+
     pub(crate) fn normalize_for_operator(self, text: &[u16]) -> Self {
         if self.kind != MotionRangeKind::char_exclusive() {
             return self;
         }
 
-        let start = self.origin.0.min(self.destination.0) as usize;
-        let end = self.origin.0.max(self.destination.0) as usize;
+        let start = self.start().as_usize();
+        let end = self.end().as_usize();
 
         let end_line = logical_line_range(text, end);
         if start >= end_line.start || end != end_line.start {
@@ -351,23 +359,23 @@ pub(super) fn characterwise_range(
     // origin and destination can be either something like (0, 4) or (4, 0)
     // depending on direction, so we have to figure out which is the lower
     // or upper value
-    let lower = origin.0.min(destination.0);
-    let upper = origin.0.max(destination.0);
+    let lower = origin.min(destination).as_usize();
+    let upper = origin.max(destination).as_usize();
 
     let end = match endpoint {
         MotionEndpoint::Exclusive => upper,
         MotionEndpoint::Inclusive => {
-            let tail = &text[upper as usize..];
+            let tail = &text[upper..];
             let width = GraphemeClusterSegmenter::new()
                 .segment_utf16(tail)
                 .nth(1) // grab the next boundary after `upper` position
                 .unwrap_or(0); // 0 if we're at EOF
 
-            upper + width as u64
+            upper + width
         }
     };
 
-    (lower as usize)..(end as usize)
+    lower..end
 }
 
 /// Returns the characterwise, end-exclusive object range in UTF-16 units.
@@ -836,10 +844,10 @@ pub(crate) fn current_lines_range(
 
 /// Content from the start of the first affected line to the end of the last.
 fn line_contents(text: &[u16], motion: &MotionRange) -> std::ops::Range<usize> {
-    let origin = motion.origin.0 as usize;
-    let destination = motion.destination.0 as usize;
-    logical_line_range(text, origin.min(destination)).start
-        ..logical_line_range(text, origin.max(destination)).end
+    let start = motion.start().as_usize();
+    let end = motion.end().as_usize();
+
+    logical_line_range(text, start).start..logical_line_range(text, end).end
 }
 
 /// Preserve the first line's indent and the last line's ending for `cc`.
@@ -876,8 +884,9 @@ pub(crate) fn plan_line_deletion(
 ) -> LineDeletion {
     let line = line_contents(text, motion);
     let last_end = line.end;
-    let origin = motion.origin.0 as usize;
+    let origin = motion.origin.as_usize();
     let origin_start = logical_line_range(text, origin).start;
+
     let column = GraphemeClusterSegmenter::new()
         .segment_utf16(&text[origin_start..origin])
         .count()
@@ -886,6 +895,7 @@ pub(crate) fn plan_line_deletion(
     if last_end < text.len() {
         let next_start = next_line_start(text, last_end);
         let next_line = logical_line_range(text, next_start);
+
         // The next surviving line slides up to the start of the deletion.
         let caret = line.start
             + offset_at_grapheme_column(
@@ -893,6 +903,7 @@ pub(crate) fn plan_line_deletion(
                 column,
                 CursorPolicy::OnCharacter,
             );
+
         return LineDeletion {
             range: line.start..next_start,
             caret_after_deletion: Utf16Offset(caret as u64),
@@ -1029,7 +1040,7 @@ pub(crate) fn normal_cursor_position(
     text: &[u16],
     cursor: Utf16Offset,
 ) -> Utf16Offset {
-    let index = cursor.0 as usize;
+    let index = cursor.as_usize();
     let line = logical_line_range(text, index);
 
     if index == line.end {

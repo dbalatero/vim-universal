@@ -116,7 +116,7 @@ impl VisualSelection {
     }
 
     pub(crate) fn is_forward_selection(&self) -> bool {
-        self.anchor.0 <= self.cursor.0
+        self.anchor <= self.cursor
     }
 
     pub(super) fn expand_to_range(
