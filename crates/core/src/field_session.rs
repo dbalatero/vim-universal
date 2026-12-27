@@ -2577,6 +2577,72 @@ mod tests {
             }
 
             #[test]
+            fn repeated_visual_inner_quote_extends_to_the_next_pair() {
+                check_visual_steps(
+                    r#"a "b|ar" "baz" z"#,
+                    &[
+                        ("i\"", r#"a "|bar|" "baz" z"#, 3, 5),
+                        ("i\"", r#"a |"bar"| "baz" z"#, 2, 6),
+                        ("i\"", r#"a |"bar" "baz|" z"#, 2, 11),
+                        ("i\"", r#"a |"bar" "baz|" z"#, 2, 11),
+                    ],
+                );
+            }
+
+            #[test]
+            fn repeated_visual_inner_quote_extends_to_the_previous_pair() {
+                check_visual_steps(
+                    "a 'bar' 'b|az' z",
+                    &[
+                        ("h", "a 'bar' '|ba|z' z", 10, 9),
+                        ("i'", "a 'bar' '|baz|' z", 11, 9),
+                        ("i'", "a 'bar' |'baz'| z", 12, 8),
+                        ("i'", "a '|bar' 'baz'| z", 12, 3),
+                        ("i'", "a '|bar' 'baz'| z", 12, 3),
+                    ],
+                );
+            }
+
+            #[test]
+            fn counted_visual_inner_quote_includes_the_next_closing_quote() {
+                check_visual_steps(
+                    r#"a "b|ar" "baz" z"#,
+                    &[
+                        ("2i\"", r#"a |"bar"| "baz" z"#, 2, 6),
+                        ("2i\"", r#"a |"bar" "baz"| z"#, 2, 12),
+                    ],
+                );
+            }
+
+            #[test]
+            fn visual_inner_quote_ignores_pairs_on_neighboring_lines() {
+                for (before, motion, quote, selected) in [
+                    ("a |\"bar\"\n\"baz\"", 'l', '"', "a |\"bar\"|\n\"baz\""),
+                    ("'baz'\na 'bar|'", 'h', '\'', "'baz'\na |'bar'|"),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+                    type_visual_prefix(&mut session, &mut field, 2, "4");
+                    let moved = field.type_char(&mut session, 3, motion);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, moved.update);
+                    let completed = fulfill_one(&mut session, &mut field, plan);
+                    assert_eq!(completed.failure, None);
+                    assert_eq!(field.marked_text(), selected);
+
+                    type_visual_prefix(&mut session, &mut field, 4, "i");
+                    let response = field.type_char(&mut session, 5, quote);
+                    let missed =
+                        fulfill_one(&mut session, &mut field, response.update);
+
+                    assert_eq!(missed.failure, None);
+                    assert!(missed.requests.is_empty());
+                    assert_eq!(missed.ui_state, completed.ui_state);
+                    assert_eq!(field.marked_text(), selected);
+                }
+            }
+
+            #[test]
             fn visual_inner_quote_recognizes_manually_selected_contents() {
                 check_visual_steps(
                     "a 'ba|r' z",

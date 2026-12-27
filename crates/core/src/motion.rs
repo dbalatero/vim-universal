@@ -453,27 +453,52 @@ pub(crate) fn inner_quote_range(
         cursor.advance();
     }
 
+    let selected_quote = match search {
+        TextObjectSearch::At(_) => false,
+        TextObjectSearch::Extend(selection) => {
+            let range = selection.start()..=selection.end();
+
+            delimiters.iter().any(|g| range.contains(&g.offset()))
+        }
+    };
+
+    let cursor_quote = delimiters
+        .binary_search_by_key(&origin, |g| g.offset())
+        .ok();
+
     // First try complete pairs. Either delimiter belongs to its pair.
     // "one" "t|wo"  ->  "one" "[two]"
     let (pairs, _) = delimiters.as_chunks::<2>();
-    let selected = pairs
-        .iter()
-        .find(|&&[start, end]| {
-            (start.offset()..=end.offset()).contains(&origin)
-        })
-        .or_else(|| {
-            // Between pairs, use the two neighboring delimiters.
-            // "one" a|nd "two"  ->  "one"[ and ]"two"
-            delimiters.array_windows::<2>().find(|&&[start, end]| {
-                start.offset() < origin && origin < end.offset()
+    let selected = if let TextObjectSearch::Extend(selection) = search
+        && let Some(index) = cursor_quote
+    {
+        // already on a delimiter here, so we find the neighboring pair
+        if selection.is_forward_selection() {
+            delimiters[index + 1..].first_chunk::<2>()
+        } else {
+            delimiters[..index].last_chunk::<2>()
+        }
+    } else {
+        pairs
+            .iter()
+            .find(|&&[start, end]| {
+                (start.offset()..=end.offset()).contains(&origin)
             })
-        })
-        // Before the first pair, look ahead. After the last pair, give up.
-        // |say "one"  ->  say "[one]"
-        .or_else(|| {
-            pairs.first().filter(|&&[start, _]| origin < start.offset())
-        });
+            .or_else(|| {
+                // Between pairs, use the two neighboring delimiters.
+                // "one" a|nd "two"  ->  "one"[ and ]"two"
+                delimiters.array_windows::<2>().find(|&&[start, end]| {
+                    start.offset() < origin && origin < end.offset()
+                })
+            })
+            // Before the first pair, look ahead. After the last pair, give up.
+            // |say "one"  ->  say "[one]"
+            .or_else(|| {
+                pairs.first().filter(|&&[start, _]| origin < start.offset())
+            })
+    };
 
+    // Handle missing neighboring pairs
     let Some(&[start, end]) = selected else {
         return Ok(None);
     };
@@ -490,11 +515,25 @@ pub(crate) fn inner_quote_range(
     let include_quotes = count > 1 || already_selected;
 
     // Use whole graphemes so combining marks stay with their quotes.
-    let (origin, destination) = if include_quotes {
+    let (mut origin, mut destination) = if include_quotes {
         (start.offset(), end.end_offset())
     } else {
         (start.end_offset(), end.offset())
     };
+
+    if let TextObjectSearch::Extend(selection) = search
+        && selected_quote
+    {
+        if selection.is_forward_selection() {
+            origin = selection.start();
+        } else {
+            let Some(after_end) = after_end else {
+                return Ok(None);
+            };
+
+            destination = Utf16Offset(after_end as u64);
+        }
+    }
 
     Ok(Some(MotionRange {
         origin,
