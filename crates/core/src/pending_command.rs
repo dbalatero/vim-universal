@@ -184,6 +184,17 @@ impl PendingCommand {
                             motion: LineMotion::Left,
                         })
                     }
+                    VimKey(Char('i'), Plain) => {
+                        match (&self.pending_operator, mode) {
+                            (None, Mode::Normal) => {
+                                *self = Self::new();
+                                VimParseResult::Complete(
+                                    VimCommand::EnterInsertMode,
+                                )
+                            }
+                            _ => self.await_inner_text_object(),
+                        }
+                    }
                     VimKey(Char('j'), Plain) => {
                         self.complete_motion(VimMotion::Line {
                             count,
@@ -264,15 +275,6 @@ impl PendingCommand {
                             UnsupportedCommand::LastLine,
                         )
                     }
-                    VimKey(Char('i'), Plain) => match self.pending_operator {
-                        None => {
-                            *self = Self::new();
-                            VimParseResult::Complete(
-                                VimCommand::EnterInsertMode,
-                            )
-                        }
-                        Some(_) => self.await_inner_text_object(),
-                    },
                     VimKey(Char('p'), Plain)
                         if self.pending_operator.is_none() =>
                     {
@@ -335,14 +337,14 @@ impl PendingCommand {
                 result
             }
             PendingCommandState::AwaitInnerTextObject => match key {
-                VimKey(Char('\''), Plain) => {
+                VimKey(Char('\''), Plain) if mode == Mode::Normal => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerPair {
                         count,
                         object: PairTextObject::SingleQuote,
                     })
                 }
-                VimKey(Char('"'), Plain) => {
+                VimKey(Char('"'), Plain) if mode == Mode::Normal => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerPair {
                         count,

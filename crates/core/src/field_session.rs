@@ -22,10 +22,10 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
-    CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn, WordEndSearch,
-    WordForwardSearch, caret_grapheme_column, characterwise_range,
-    chars_under_cursor_range, current_lines_range, find_char_position,
-    inner_pair_range, inner_word_range, line_motion_range,
+    CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn,
+    TextObjectSearch, WordEndSearch, WordForwardSearch, caret_grapheme_column,
+    characterwise_range, chars_under_cursor_range, current_lines_range,
+    find_char_position, inner_pair_range, inner_word_range, line_motion_range,
     normal_cursor_position, plan_line_change, plan_line_deletion,
     word_backward_position, word_end_position, word_forward_position,
 };
@@ -464,12 +464,9 @@ impl FieldSession {
                     }
                 }
 
-                let range = match resolve_command_range(
-                    &command,
-                    &snapshot,
-                    origin,
-                    self.preferred_column,
-                ) {
+                let range = match self
+                    .resolve_command_range(&command, &snapshot, origin)
+                {
                     Ok(Some(range)) => range,
                     Ok(None) => return self.finish_operation(),
                     Err(failure) => {
@@ -487,15 +484,28 @@ impl FieldSession {
                         0,
                         text,
                     ),
-                    VimCommand::ExtendSelection(_) => {
+                    VimCommand::ExtendSelection(motion) => {
                         let Mode::Visual(selection) = self.mode else {
                             unreachable!("can only extend a Visual selection")
                         };
 
-                        return self.request_visual_selection(
-                            selection.with_cursor(range.destination),
-                            text,
-                        );
+                        let selection = match motion {
+                            VimMotion::InnerWord { .. } => {
+                                let Some(expanded) =
+                                    selection.expand_to_range(range, text)
+                                else {
+                                    return FieldSessionUpdate {
+                                        failure: Some(FieldSessionFailure::InvalidPlanningContext),
+                                        ..self.retire()
+                                    };
+                                };
+
+                                expanded
+                            }
+                            _ => selection.with_cursor(range.destination),
+                        };
+
+                        return self.request_visual_selection(selection, text);
                     }
                     VimCommand::Operate { operator, target } => {
                         let mode = match operator {
@@ -1126,6 +1136,140 @@ impl FieldSession {
             ..self.empty_update()
         }
     }
+
+    fn resolve_command_range(
+        &self,
+        command: &VimCommand,
+        snapshot: &FieldSnapshot<'_>,
+        origin: Utf16Offset,
+    ) -> Result<Option<MotionRange>, FieldSessionFailure> {
+        let text = snapshot.text();
+
+        let cursor_policy = match command {
+            VimCommand::ExtendSelection(_) => CursorPolicy::AllowPastEnd,
+            _ => CursorPolicy::OnCharacter,
+        };
+
+        let motion = match command {
+            VimCommand::Operate {
+                target: OperatorTarget::Selection,
+                ..
+            } => {
+                let selection = snapshot.selection();
+                let start = selection.start();
+                let end = start + selection.length();
+
+                return Ok(Some(MotionRange {
+                    origin: Utf16Offset(start),
+                    destination: Utf16Offset(end),
+                    kind: MotionRangeKind::char_exclusive(),
+                }));
+            }
+            VimCommand::Operate {
+                operator: VimOperator::Change,
+                target: OperatorTarget::Motion(VimMotion::WordForward { count }),
+            } if is_nonblank_at(text, origin) => {
+                // On a nonblank, `cw` counts word ends, including one under the cursor.
+                return word_end_position(
+                    text,
+                    origin,
+                    WordEndSearch::AtOrAfterOrigin,
+                    *count as usize,
+                    cursor_policy,
+                )
+                .map(Some)
+                .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
+            }
+            VimCommand::Move(motion)
+            | VimCommand::ExtendSelection(motion)
+            | VimCommand::Operate {
+                target: OperatorTarget::Motion(motion),
+                ..
+            } => motion,
+            VimCommand::HistoryStep(_)
+            | VimCommand::EnterInsertMode
+            | VimCommand::EnterVisualMode
+            | VimCommand::ExitVisualMode => {
+                unreachable!("only motions and operators have a command range")
+            }
+        };
+
+        match motion {
+            VimMotion::CurrentLines { count } => {
+                current_lines_range(snapshot, *count)
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+            }
+            VimMotion::WordBackward { count } => {
+                word_backward_position(text, origin, *count as usize)
+                    .map(Some)
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+            }
+            VimMotion::WordEnd { count } => word_end_position(
+                text,
+                origin,
+                WordEndSearch::AfterOrigin,
+                *count as usize,
+                cursor_policy,
+            )
+            .map(Some)
+            .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+            VimMotion::FindCharacter {
+                count,
+                direction,
+                landing,
+                target,
+            } => find_char_position(
+                text,
+                origin,
+                *target,
+                *direction,
+                *landing,
+                *count as usize,
+            )
+            .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+            VimMotion::WordForward { count } => {
+                let search = match command {
+                    VimCommand::Operate { .. } => WordForwardSearch::Operator,
+                    _ => WordForwardSearch::Motion(cursor_policy),
+                };
+
+                word_forward_position(text, origin, *count as usize, search)
+                    .map(Some)
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+            }
+            VimMotion::Line { count, motion } => line_motion_range(
+                text,
+                origin,
+                *motion,
+                *count as usize,
+                self.preferred_column,
+                cursor_policy,
+            )
+            .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+            VimMotion::InnerPair { count, object } => {
+                inner_pair_range(text, origin, *object, *count as usize)
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+            }
+            VimMotion::InnerWord { count } => {
+                let search = match self.mode {
+                    Mode::Visual(selection)
+                        if !selection.is_single_grapheme() =>
+                    {
+                        TextObjectSearch::Extend(selection)
+                    }
+                    _ => TextObjectSearch::At(origin),
+                };
+
+                inner_word_range(text, search, *count as usize)
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+            }
+            VimMotion::CharsUnderCursor { count } => {
+                chars_under_cursor_range(text, origin, *count as usize)
+                    .map(Some)
+                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
+            }
+        }
+    }
 }
 
 fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
@@ -1136,131 +1280,6 @@ fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
     match text.get(index).copied() {
         None | Some(0x0000 | 0x0009 | 0x000A | 0x000D | 0x0020) => false,
         Some(_) => true,
-    }
-}
-
-fn resolve_command_range(
-    command: &VimCommand,
-    snapshot: &FieldSnapshot<'_>,
-    origin: Utf16Offset,
-    preferred_column: Option<PreferredColumn>,
-) -> Result<Option<MotionRange>, FieldSessionFailure> {
-    let text = snapshot.text();
-
-    let cursor_policy = match command {
-        VimCommand::ExtendSelection(_) => CursorPolicy::AllowPastEnd,
-        _ => CursorPolicy::OnCharacter,
-    };
-
-    let motion = match command {
-        VimCommand::Operate {
-            target: OperatorTarget::Selection,
-            ..
-        } => {
-            let selection = snapshot.selection();
-            let start = selection.start();
-            let end = start + selection.length();
-
-            return Ok(Some(MotionRange {
-                origin: Utf16Offset(start),
-                destination: Utf16Offset(end),
-                kind: MotionRangeKind::char_exclusive(),
-            }));
-        }
-        VimCommand::Operate {
-            operator: VimOperator::Change,
-            target: OperatorTarget::Motion(VimMotion::WordForward { count }),
-        } if is_nonblank_at(text, origin) => {
-            // On a nonblank, `cw` counts word ends, including one under the cursor.
-            return word_end_position(
-                text,
-                origin,
-                WordEndSearch::AtOrAfterOrigin,
-                *count as usize,
-                cursor_policy,
-            )
-            .map(Some)
-            .map_err(|_| FieldSessionFailure::InvalidPlanningContext);
-        }
-        VimCommand::Move(motion)
-        | VimCommand::ExtendSelection(motion)
-        | VimCommand::Operate {
-            target: OperatorTarget::Motion(motion),
-            ..
-        } => motion,
-        VimCommand::HistoryStep(_)
-        | VimCommand::EnterInsertMode
-        | VimCommand::EnterVisualMode
-        | VimCommand::ExitVisualMode => {
-            unreachable!("only motions and operators have a command range")
-        }
-    };
-
-    match motion {
-        VimMotion::CurrentLines { count } => {
-            current_lines_range(snapshot, *count)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
-        VimMotion::WordBackward { count } => {
-            word_backward_position(text, origin, *count as usize)
-                .map(Some)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
-        VimMotion::WordEnd { count } => word_end_position(
-            text,
-            origin,
-            WordEndSearch::AfterOrigin,
-            *count as usize,
-            cursor_policy,
-        )
-        .map(Some)
-        .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
-        VimMotion::FindCharacter {
-            count,
-            direction,
-            landing,
-            target,
-        } => find_char_position(
-            text,
-            origin,
-            *target,
-            *direction,
-            *landing,
-            *count as usize,
-        )
-        .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
-        VimMotion::WordForward { count } => {
-            let search = match command {
-                VimCommand::Operate { .. } => WordForwardSearch::Operator,
-                _ => WordForwardSearch::Motion(cursor_policy),
-            };
-
-            word_forward_position(text, origin, *count as usize, search)
-                .map(Some)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
-        VimMotion::Line { count, motion } => line_motion_range(
-            text,
-            origin,
-            *motion,
-            *count as usize,
-            preferred_column,
-            cursor_policy,
-        )
-        .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
-        VimMotion::InnerPair { count, object } => {
-            inner_pair_range(text, origin, *object, *count as usize)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
-        VimMotion::InnerWord { count } => {
-            inner_word_range(text, origin, *count as usize)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
-        VimMotion::CharsUnderCursor { count } => {
-            chars_under_cursor_range(text, origin, *count as usize)
-                .map(Some)
-                .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-        }
     }
 }
 
@@ -2130,7 +2149,7 @@ mod tests {
                 let mut field =
                     FakeField::from_marked_text("one |two three velvet");
                 let mut session = enter_visual(&mut field);
-                type_find_prefix(&mut session, &mut field, 2, "f");
+                type_visual_prefix(&mut session, &mut field, 2, "f");
 
                 let target = field.type_char(&mut session, 3, 'v');
                 let plan = fulfill_one(&mut session, &mut field, target.update);
@@ -2159,7 +2178,7 @@ mod tests {
                 assert!(session.is_retired());
             }
 
-            fn type_find_prefix(
+            fn type_visual_prefix(
                 session: &mut FieldSession,
                 field: &mut FakeField,
                 first_id: u64,
@@ -2196,7 +2215,7 @@ mod tests {
                     let Mode::Visual(selection) = visual else {
                         unreachable!()
                     };
-                    type_find_prefix(&mut session, &mut field, 2, prefix);
+                    type_visual_prefix(&mut session, &mut field, 2, prefix);
 
                     let target = field.type_char(&mut session, 4, ',');
                     assert_eq!(target.decision, KeyHandlingDecision::Consume);
@@ -2226,7 +2245,7 @@ mod tests {
                     let mut field = FakeField::from_marked_text("|a,b");
                     let mut session = enter_visual(&mut field);
                     let visual = session.ui_state();
-                    type_find_prefix(&mut session, &mut field, 2, prefix);
+                    type_visual_prefix(&mut session, &mut field, 2, prefix);
 
                     let canceled = escape(&mut session, 4);
 
@@ -2257,7 +2276,7 @@ mod tests {
                         fulfill_one(&mut session, &mut field, right.update);
                     let moved = fulfill_one(&mut session, &mut field, plan);
                     assert_eq!(field.marked_text(), "|a,|b,c,d,e\nz,");
-                    type_find_prefix(&mut session, &mut field, 3, prefix);
+                    type_visual_prefix(&mut session, &mut field, 3, prefix);
 
                     let target = field.type_char(&mut session, 5, target);
                     let missed =
@@ -2267,6 +2286,231 @@ mod tests {
                     assert!(missed.requests.is_empty());
                     assert_eq!(missed.ui_state, moved.ui_state);
                     assert_eq!(field.marked_text(), "|a,|b,c,d,e\nz,");
+                }
+            }
+
+            fn check_visual_steps(
+                before: &str,
+                steps: &[(&str, &str, u64, u64)],
+            ) {
+                let mut field = FakeField::from_marked_text(before);
+                let mut session = enter_visual(&mut field);
+                let mut id = 2;
+
+                for &(keys, selected, anchor, cursor) in steps {
+                    let initial = session.ui_state().mode;
+                    let expected = VisualSelection::at(Utf16Offset(anchor))
+                        .with_cursor(Utf16Offset(cursor));
+
+                    let mut prefix = keys.chars();
+                    let key = prefix.next_back().unwrap();
+                    type_visual_prefix(
+                        &mut session,
+                        &mut field,
+                        id,
+                        prefix.as_str(),
+                    );
+                    id += prefix.count() as u64;
+                    let motion = field.type_char(&mut session, id, key);
+                    id += 1;
+
+                    assert_eq!(motion.decision, KeyHandlingDecision::Consume);
+                    assert!(motion.update.ui_state.pending_input.is_empty());
+
+                    let plan =
+                        fulfill_one(&mut session, &mut field, motion.update);
+                    assert_eq!(plan.ui_state.mode, initial);
+
+                    let expanded = fulfill_one(&mut session, &mut field, plan);
+                    assert_eq!(expanded.failure, None);
+                    assert!(expanded.requests.is_empty());
+                    assert_eq!(
+                        expanded.ui_state.mode,
+                        Mode::Visual(expected),
+                        "{keys} on {before:?}"
+                    );
+                    assert_eq!(
+                        field.marked_text(),
+                        selected,
+                        "{keys} on {before:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn visual_inner_word_expands_both_endpoints_after_confirmation() {
+                for (before, keys, selected, anchor, cursor) in [
+                    ("foo b|ar baz", "iw", "foo |bar| baz", 4, 6),
+                    ("foo b|ar baz", "2iw", "foo |bar |baz", 4, 7),
+                    ("foo:|:bar", "iw", "foo|::|bar", 3, 4),
+                    ("a |  b", "iw", "a|   |b", 1, 3),
+                    ("a😀|😀b", "iw", "a|😀😀|b", 1, 3),
+                    ("c|afe\u{301}", "iw", "|cafe\u{301}|", 0, 3),
+                ] {
+                    check_visual_steps(
+                        before,
+                        &[(keys, selected, anchor, cursor)],
+                    );
+                }
+            }
+
+            #[test]
+            fn repeated_visual_inner_word_counts_the_intervening_space() {
+                check_visual_steps(
+                    "foo b|ar baz",
+                    &[
+                        ("iw", "foo |bar| baz", 4, 6),
+                        ("iw", "foo |bar |baz", 4, 7),
+                        ("iw", "foo |bar baz|", 4, 10),
+                    ],
+                );
+            }
+
+            #[test]
+            fn visual_inner_word_advances_past_a_whole_emoji() {
+                check_visual_steps(
+                    "a😀|😀::baz",
+                    &[
+                        ("iw", "a|😀😀|::baz", 1, 3),
+                        ("iw", "a|😀😀::|baz", 1, 6),
+                    ],
+                );
+            }
+
+            #[test]
+            fn counted_visual_inner_word_extends_by_the_full_count() {
+                check_visual_steps(
+                    "foo b|ar baz",
+                    &[
+                        ("iw", "foo |bar| baz", 4, 6),
+                        ("2iw", "foo |bar baz|", 4, 10),
+                    ],
+                );
+            }
+
+            #[test]
+            fn visual_inner_word_keeps_an_anchor_inside_the_word() {
+                check_visual_steps(
+                    "foo b|ar baz",
+                    &[
+                        ("l", "foo b|ar| baz", 5, 6),
+                        ("iw", "foo b|ar |baz", 5, 7),
+                        ("iw", "foo b|ar baz|", 5, 10),
+                    ],
+                );
+            }
+
+            #[test]
+            fn visual_inner_word_extends_across_lines_and_counts_indentation() {
+                check_visual_steps(
+                    "foo b|ar\nbaz",
+                    &[
+                        ("iw", "foo |bar|\nbaz", 4, 6),
+                        ("iw", "foo |bar\nbaz|", 4, 10),
+                    ],
+                );
+
+                check_visual_steps(
+                    "foo b|ar\r\n  baz",
+                    &[
+                        ("iw", "foo |bar|\r\n  baz", 4, 6),
+                        ("iw", "foo |bar\r\n  |baz", 4, 10),
+                        ("iw", "foo |bar\r\n  baz|", 4, 13),
+                    ],
+                );
+            }
+
+            #[test]
+            fn backward_visual_inner_word_preserves_the_anchor_on_repetition() {
+                check_visual_steps(
+                    "foo b|ar baz",
+                    &[
+                        ("h", "foo |ba|r baz", 5, 4),
+                        ("iw", "foo| ba|r baz", 5, 3),
+                        ("iw", "|foo ba|r baz", 5, 0),
+                    ],
+                );
+            }
+
+            #[test]
+            fn backward_visual_inner_word_counts_the_partial_word_first() {
+                check_visual_steps(
+                    "foo ba|r baz",
+                    &[
+                        ("h", "foo b|ar| baz", 6, 5),
+                        ("2iw", "foo| bar| baz", 6, 3),
+                    ],
+                );
+            }
+
+            #[test]
+            fn backward_visual_inner_word_consumes_a_whole_emoji_run() {
+                check_visual_steps(
+                    "foo😀😀b|ar",
+                    &[
+                        ("h", "foo😀😀|ba|r", 8, 7),
+                        ("iw", "foo|😀😀ba|r", 8, 3),
+                    ],
+                );
+            }
+
+            #[test]
+            fn backward_visual_inner_word_crosses_crlf_after_indentation() {
+                check_visual_steps(
+                    "foo\r\n  b|ar",
+                    &[
+                        ("h", "foo\r\n  |ba|r", 8, 7),
+                        ("iw", "foo\r\n|  ba|r", 8, 5),
+                        ("iw", "|foo\r\n  ba|r", 8, 0),
+                    ],
+                );
+            }
+
+            #[test]
+            fn backward_visual_inner_word_stops_on_an_empty_line() {
+                check_visual_steps(
+                    "foo\n\nb|ar",
+                    &[
+                        ("h", "foo\n\n|ba|r", 6, 5),
+                        ("iw", "foo\n|\nba|r", 6, 4),
+                        ("iw", "|foo\n\nba|r", 6, 0),
+                    ],
+                );
+            }
+
+            #[test]
+            fn visual_inner_word_keeps_the_cursor_on_an_empty_line() {
+                let mut field = FakeField::from_marked_text("one\n|\ntwo");
+                let mut session = enter_visual(&mut field);
+                let initial = session.ui_state().mode;
+
+                type_visual_prefix(&mut session, &mut field, 2, "i");
+                let word = field.type_char(&mut session, 3, 'w');
+                let plan = fulfill_one(&mut session, &mut field, word.update);
+                let completed = fulfill_one(&mut session, &mut field, plan);
+
+                assert_eq!(completed.failure, None);
+                assert!(completed.requests.is_empty());
+                assert_eq!(completed.ui_state.mode, initial);
+                assert_eq!(field.marked_text(), "one\n|\n|two");
+            }
+
+            #[test]
+            fn unsupported_visual_inner_quotes_clear_the_prefix_without_editing()
+             {
+                for quote in ['\'', '"'] {
+                    let mut field = FakeField::from_marked_text("a|bc");
+                    let mut session = enter_visual(&mut field);
+                    let initial = session.ui_state();
+
+                    type_visual_prefix(&mut session, &mut field, 2, "i");
+                    let response = field.type_char(&mut session, 3, quote);
+
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(response.update.failure, None);
+                    assert!(response.update.requests.is_empty());
+                    assert_eq!(response.update.ui_state, initial);
+                    assert_eq!(field.marked_text(), "a|b|c");
                 }
             }
 
