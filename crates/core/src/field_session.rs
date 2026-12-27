@@ -2643,6 +2643,26 @@ mod tests {
             }
 
             #[test]
+            fn repeated_visual_inner_backtick_extends_to_the_next_pair() {
+                check_visual_steps(
+                    "a `b|ar` `baz` z",
+                    &[
+                        ("i`", "a `|bar|` `baz` z", 3, 5),
+                        ("i`", "a |`bar`| `baz` z", 2, 6),
+                        ("i`", "a |`bar` `baz|` z", 2, 11),
+                    ],
+                );
+            }
+
+            #[test]
+            fn counted_visual_inner_backtick_includes_only_the_pair() {
+                check_visual_steps(
+                    "a `b|ar` `baz` z",
+                    &[("2i`", "a |`bar`| `baz` z", 2, 6)],
+                );
+            }
+
+            #[test]
             fn visual_inner_quote_recognizes_manually_selected_contents() {
                 check_visual_steps(
                     "a 'ba|r' z",
@@ -2696,6 +2716,7 @@ mod tests {
                     ('"', "a|bc"),
                     ('\'', "a 'b|ar\nz'"),
                     ('"', "a \"b|ar\nz\""),
+                    ('`', "a `b|ar\nz`"),
                 ] {
                     let mut field = FakeField::from_marked_text(before);
                     let mut session = enter_visual(&mut field);
@@ -5088,6 +5109,7 @@ mod tests {
                 eprintln!("{case}");
                 let mut field = FakeField::from_marked_text(before);
                 let mut session = normal_session();
+                let final_key_id = keys.chars().count() as u64;
 
                 for (id, key) in (1..).zip(keys.chars()) {
                     let response = field.type_char(&mut session, id, key);
@@ -5099,7 +5121,7 @@ mod tests {
                     );
                     assert_eq!(update.failure, None, "{case}, key {key}");
 
-                    if matches!(key, 'w' | '"') {
+                    if id == final_key_id {
                         assert!(
                             matches!(
                                 update.requests.as_slice(),
@@ -5265,6 +5287,49 @@ mod tests {
                 "2diw",
                 "one\n|\n\ntwo three",
                 "one\n|two three",
+                Normal
+            );
+
+            example!(
+                delete_inner_backtick,
+                "di`",
+                "a `b|ar` `baz` z",
+                "a `|` `baz` z",
+                Normal
+            );
+            example!(
+                change_inner_backtick,
+                "ci`",
+                "a `b|ar` `baz` z",
+                "a `|` `baz` z",
+                Insert
+            );
+            example!(
+                counted_delete_inner_backtick,
+                "2di`",
+                "a `b|ar` `baz` z",
+                "a | `baz` z",
+                Normal
+            );
+            example!(
+                counted_change_inner_backtick,
+                "2ci`",
+                "a `b|ar` `baz` z",
+                "a | `baz` z",
+                Insert
+            );
+            example!(
+                delete_inner_backtick_stops_at_line_break,
+                "di`",
+                "a `b|ar\nbaz` z",
+                "a `b|ar\nbaz` z",
+                Normal
+            );
+            example!(
+                change_inner_backtick_stops_at_line_break,
+                "ci`",
+                "a `b|ar\nbaz` z",
+                "a `b|ar\nbaz` z",
                 Normal
             );
 
