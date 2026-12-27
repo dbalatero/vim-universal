@@ -642,6 +642,15 @@ pub(crate) enum FindCharPositionError {
     InvalidOccurrence,
 }
 
+impl From<GraphemeError> for FindCharPositionError {
+    fn from(error: GraphemeError) -> Self {
+        match error {
+            GraphemeError::InvalidUtf16 => Self::InvalidUtf16,
+            GraphemeError::InvalidOrigin => Self::InvalidOrigin,
+        }
+    }
+}
+
 /// Finds a matching character on the current logical line.
 ///
 /// Searches strictly before or after `origin`.
@@ -654,6 +663,7 @@ pub(crate) enum FindCharPositionError {
 /// * `origin` — Position to search from, in UTF-16 code units.
 /// * `target` — Printable ASCII character to find.
 /// * `direction` — Search forward or backward from the origin.
+/// * `landing` — Stop on the match or one grapheme short of it.
 /// * `occurrence` — Which match to return: 1 means the nearest.
 ///
 /// # Errors
@@ -676,81 +686,40 @@ pub(crate) fn find_char_position(
         return Err(FindCharPositionError::UnsupportedTarget);
     }
 
-    // Validate UTF-16 without allocating a copy.
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| FindCharPositionError::InvalidUtf16)?;
-    }
+    let mut cursor = GraphemeCursor::at(text, origin)?.current_line_only();
+    let mut remaining = occurrence;
 
-    // Ensure the origin is on a grapheme boundary
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| FindCharPositionError::InvalidOrigin)?;
+    let destination = loop {
+        let previous = cursor.position();
+        let moved = match direction {
+            FindDirection::Forward => cursor.advance(),
+            FindDirection::Backward => cursor.retreat(),
+        };
 
-    let segmenter = GraphemeClusterSegmenter::new();
+        if !moved {
+            return Ok(None);
+        }
 
-    if !segmenter
-        .segment_utf16(text)
-        .any(|boundary| boundary == origin_index)
-    {
-        return Err(FindCharPositionError::InvalidOrigin);
-    }
+        let Some(grapheme) = cursor.current() else {
+            return Ok(None);
+        };
 
-    // Figure out the range of text for the current line
-    let line_range = logical_line_range(text, origin_index);
-    let line_start = line_range.start;
-    let line = &text[line_range];
-
-    let target_unit = target as u16;
-    let mut matches = Vec::new();
-
-    for boundary in segmenter.segment_utf16(line) {
-        if line.get(boundary) != Some(&target_unit) {
+        if grapheme.first_char() != target {
             continue;
         }
 
-        // Found a single match
-        let position = line_start + boundary;
-        let in_direction = match direction {
-            FindDirection::Forward => position > origin_index,
-            FindDirection::Backward => position < origin_index,
-        };
-
-        if in_direction {
-            matches.push(position);
-        }
-    }
-
-    if matches.len() < occurrence {
-        return Ok(None);
-    }
-
-    let index = match direction {
-        FindDirection::Forward => occurrence - 1,
-        FindDirection::Backward => matches.len() - occurrence,
-    };
-
-    let matched = matches[index];
-    let destination = match landing {
-        FindLanding::OnTarget => matched,
-        FindLanding::BeforeTarget => {
-            let boundaries =
-                segmenter.segment_utf16(line).map(|i| line_start + i);
-
-            match direction {
-                FindDirection::Forward => boundaries
-                    .take_while(|&i| i < matched)
-                    .last()
-                    .unwrap_or(origin_index),
-                FindDirection::Backward => boundaries
-                    .into_iter()
-                    .find(|&i| i > matched)
-                    .unwrap_or(origin_index),
-            }
+        remaining -= 1;
+        if remaining == 0 {
+            break match landing {
+                FindLanding::OnTarget => grapheme.offset(),
+                FindLanding::BeforeTarget => previous,
+            };
         }
     };
 
     Ok(Some(MotionRange {
         origin,
-        destination: Utf16Offset(destination as u64),
+        destination,
         kind: match direction {
             FindDirection::Forward => MotionRangeKind::char_inclusive(),
             FindDirection::Backward => MotionRangeKind::char_exclusive(),
@@ -1597,6 +1566,18 @@ mod tests {
                     Forward,
                     1,
                     Some(motion_range(0, 0, Inclusive)),
+                );
+            }
+
+            #[test]
+            fn backward_from_line_end_can_land_on_the_same_boundary() {
+                check(
+                    "ae\u{301}\r\nx",
+                    3,
+                    'e',
+                    Backward,
+                    1,
+                    Some(motion_range(3, 3, Exclusive)),
                 );
             }
 
