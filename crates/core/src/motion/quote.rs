@@ -1,5 +1,8 @@
 use super::{MotionRange, MotionRangeKind, TextObjectSearch, WordMotionError};
-use crate::grapheme::{GraphemeCursor, Utf16Offset};
+use crate::{
+    field_session::protocol::VisualSelection,
+    grapheme::{Grapheme, GraphemeCursor, Utf16Offset},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuoteTextObject {
@@ -19,6 +22,110 @@ impl QuoteTextObject {
     }
 }
 
+struct QuoteDelimiters<'text>(Vec<Grapheme<'text>>);
+
+impl<'text> QuoteDelimiters<'text> {
+    /// Collects quote delimiters from the start of the cursor's logical line.
+    ///
+    /// # Example
+    ///
+    /// Each arrow marks a returned `Grapheme` at the UTF-16 offset below it.
+    /// The escaped quote between a and b is skipped.
+    ///
+    /// ```text
+    /// "a\"b" “c”
+    /// ↑    ↑ ↑ ↑
+    /// 0    5 7 9   UTF-16 offsets if the line starts at 0
+    /// ```
+    fn scan(
+        cursor: GraphemeCursor<'text>,
+        text_object: QuoteTextObject,
+    ) -> Self {
+        let mut cursor = cursor.current_line_only();
+
+        // Scan from the start so we know which quotes open and close each pair.
+        cursor.move_to_line_start();
+
+        let mut delimiters = Vec::new();
+        let mut closing = None;
+        let mut backslash_escaped = false;
+
+        while let Some(grapheme) = cursor.current() {
+            let ch = grapheme.first_char();
+
+            if !backslash_escaped {
+                if closing == Some(ch) {
+                    delimiters.push(grapheme);
+                    closing = None;
+                } else if closing.is_none()
+                    && let Some(end) = text_object.closing_delimiter(ch)
+                {
+                    delimiters.push(grapheme);
+                    closing = Some(end);
+                }
+            }
+
+            // An odd number of consecutive backslashes escapes the next quote.
+            backslash_escaped = ch == '\\' && !backslash_escaped;
+            cursor.advance();
+        }
+
+        Self(delimiters)
+    }
+
+    fn find_pair(
+        &self,
+        search: TextObjectSearch,
+    ) -> Option<[Grapheme<'text>; 2]> {
+        let delimiters = &self.0;
+        let origin = search.origin();
+
+        let cursor_quote = delimiters
+            .binary_search_by_key(&origin, |g| g.offset())
+            .ok();
+
+        // First try complete pairs. Either delimiter belongs to its pair.
+        // "one" "t|wo"  ->  "one" "[two]"
+        let (pairs, _) = delimiters.as_chunks::<2>();
+        let selected = if let TextObjectSearch::Extend(selection) = search
+            && let Some(index) = cursor_quote
+        {
+            // already on a delimiter here, so we find the neighboring pair
+            if selection.is_forward_selection() {
+                delimiters[index + 1..].first_chunk::<2>()
+            } else {
+                delimiters[..index].last_chunk::<2>()
+            }
+        } else {
+            pairs
+                .iter()
+                .find(|&&[start, end]| {
+                    (start.offset()..=end.offset()).contains(&origin)
+                })
+                .or_else(|| {
+                    // Between pairs, use the two neighboring delimiters.
+                    // "one" a|nd "two"  ->  "one"[ and ]"two"
+                    delimiters.array_windows::<2>().find(|&&[start, end]| {
+                        start.offset() < origin && origin < end.offset()
+                    })
+                })
+                // Before the first pair, look ahead. After the last pair, give up.
+                // |say "one"  ->  say "[one]"
+                .or_else(|| {
+                    pairs.first().filter(|&&[start, _]| origin < start.offset())
+                })
+        };
+
+        selected.copied()
+    }
+
+    fn intersects(&self, selection: VisualSelection) -> bool {
+        let range = selection.start()..=selection.end();
+
+        self.0.iter().any(|g| range.contains(&g.offset()))
+    }
+}
+
 /// Resolve an inner quote on one logical line. The UTF-16 end is exclusive.
 /// An empty pair can yield a zero-length range. No matching pair yields None.
 /// In the examples below, | marks the caret and brackets mark selected text.
@@ -34,15 +141,17 @@ pub(crate) fn inner_quote_range(
 
     // The active cursor chooses the pair. For a backward selection of
     // "[bar]", the cursor is on b, but the rightmost grapheme is still r.
-    let origin = search.origin();
     let right = match search {
         TextObjectSearch::At(position) => position,
         TextObjectSearch::Extend(selection) => selection.end(),
     };
 
     let mut cursor = GraphemeCursor::at(text, right)?.current_line_only();
+
     // Save the boundary just after r so we can check for an exact match later.
-    let after_end = cursor.next_boundary();
+    let after_end = cursor
+        .next_boundary()
+        .map(|offset| Utf16Offset(offset as u64));
 
     // If the left edge precedes this line, the selection spans multiple lines.
     cursor.move_to_line_start();
@@ -52,79 +161,10 @@ pub(crate) fn inner_quote_range(
         return Ok(None);
     }
 
-    // Scan from the start so we know which quotes open and close each pair.
-    // In "a\"b" “c”, the escaped quote is text and “ must close with ”.
-    let mut delimiters = Vec::new();
-    let mut closing = None;
-    let mut backslash_escaped = false;
+    let delimiters = QuoteDelimiters::scan(cursor, text_object);
 
-    while let Some(grapheme) = cursor.current() {
-        let ch = grapheme.first_char();
-
-        if !backslash_escaped {
-            if closing == Some(ch) {
-                delimiters.push(grapheme);
-                closing = None;
-            } else if closing.is_none()
-                && let Some(end) = text_object.closing_delimiter(ch)
-            {
-                delimiters.push(grapheme);
-                closing = Some(end);
-            }
-        }
-
-        // An odd number of consecutive backslashes escapes the next quote.
-        backslash_escaped = ch == '\\' && !backslash_escaped;
-        cursor.advance();
-    }
-
-    let selected_quote = match search {
-        TextObjectSearch::At(_) => false,
-        TextObjectSearch::Extend(selection) => {
-            let range = selection.start()..=selection.end();
-
-            delimiters.iter().any(|g| range.contains(&g.offset()))
-        }
-    };
-
-    let cursor_quote = delimiters
-        .binary_search_by_key(&origin, |g| g.offset())
-        .ok();
-
-    // First try complete pairs. Either delimiter belongs to its pair.
-    // "one" "t|wo"  ->  "one" "[two]"
-    let (pairs, _) = delimiters.as_chunks::<2>();
-    let selected = if let TextObjectSearch::Extend(selection) = search
-        && let Some(index) = cursor_quote
-    {
-        // already on a delimiter here, so we find the neighboring pair
-        if selection.is_forward_selection() {
-            delimiters[index + 1..].first_chunk::<2>()
-        } else {
-            delimiters[..index].last_chunk::<2>()
-        }
-    } else {
-        pairs
-            .iter()
-            .find(|&&[start, end]| {
-                (start.offset()..=end.offset()).contains(&origin)
-            })
-            .or_else(|| {
-                // Between pairs, use the two neighboring delimiters.
-                // "one" a|nd "two"  ->  "one"[ and ]"two"
-                delimiters.array_windows::<2>().find(|&&[start, end]| {
-                    start.offset() < origin && origin < end.offset()
-                })
-            })
-            // Before the first pair, look ahead. After the last pair, give up.
-            // |say "one"  ->  say "[one]"
-            .or_else(|| {
-                pairs.first().filter(|&&[start, _]| origin < start.offset())
-            })
-    };
-
-    // Handle missing neighboring pairs
-    let Some(&[start, end]) = selected else {
+    let Some([start, end]) = delimiters.find_pair(search) else {
+        // Handle missing neighboring pairs
         return Ok(None);
     };
 
@@ -135,7 +175,7 @@ pub(crate) fn inner_quote_range(
         search,
         TextObjectSearch::Extend(selection)
             if selection.start() == start.end_offset()
-                && after_end == Some(end.offset().as_usize())
+                && after_end == Some(end.offset())
     );
     let include_quotes = count > 1 || already_selected;
 
@@ -147,7 +187,7 @@ pub(crate) fn inner_quote_range(
     };
 
     if let TextObjectSearch::Extend(selection) = search
-        && selected_quote
+        && delimiters.intersects(selection)
     {
         if selection.is_forward_selection() {
             origin = selection.start();
@@ -156,7 +196,7 @@ pub(crate) fn inner_quote_range(
                 return Ok(None);
             };
 
-            destination = Utf16Offset(after_end as u64);
+            destination = after_end;
         }
     }
 
