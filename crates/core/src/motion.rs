@@ -11,7 +11,7 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{
-    GraphemeCursor, GraphemeError, Utf16Offset, logical_line_range,
+    Grapheme, GraphemeCursor, GraphemeError, Utf16Offset, logical_line_range,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +29,15 @@ pub(crate) enum LineMotionError {
 }
 
 impl From<GraphemeError> for LineMotionError {
+    fn from(error: GraphemeError) -> Self {
+        match error {
+            GraphemeError::InvalidUtf16 => Self::InvalidUtf16,
+            GraphemeError::InvalidOrigin => Self::InvalidOrigin,
+        }
+    }
+}
+
+impl From<GraphemeError> for WordMotionError {
     fn from(error: GraphemeError) -> Self {
         match error {
             GraphemeError::InvalidUtf16 => Self::InvalidUtf16,
@@ -84,6 +93,46 @@ impl WordClass {
 
     fn is_word(self) -> bool {
         !matches!(self, Self::Whitespace | Self::LineBreak)
+    }
+
+    fn starts_word_after(self, left: Self) -> bool {
+        match self {
+            Self::LineBreak => left == Self::LineBreak,
+            Self::Whitespace => false,
+            _ => self != left,
+        }
+    }
+}
+
+impl Grapheme<'_> {
+    fn word_class(&self) -> WordClass {
+        WordClass::of(self.first_char())
+    }
+}
+
+impl GraphemeCursor<'_> {
+    fn is_word_start(&self) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+
+        let left = self
+            .previous()
+            .map(|g| g.word_class())
+            .unwrap_or(WordClass::LineBreak);
+
+        current.word_class().starts_word_after(left)
+    }
+
+    fn previous_is_word_end(&self) -> bool {
+        let Some(previous) = self.previous() else {
+            return false;
+        };
+
+        let class = previous.word_class();
+
+        class.is_word()
+            && self.current().is_none_or(|g| g.word_class() != class)
     }
 }
 
@@ -391,60 +440,22 @@ pub(crate) fn word_backward_position(
         return Err(WordMotionError::InvalidCount);
     }
 
-    // Validate UTF-16 without allocating a copy.
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-    }
+    let mut cursor = GraphemeCursor::at(text, origin)?;
+    let mut remaining = count;
 
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| WordMotionError::InvalidOrigin)?;
+    while cursor.retreat() {
+        if cursor.is_word_start() {
+            remaining -= 1;
 
-    if origin_index > text.len() {
-        return Err(WordMotionError::InvalidOrigin);
-    }
-
-    let segmenter = GraphemeClusterSegmenter::new();
-    let positions = segmenter.segment_utf16(text);
-
-    let mut boundaries: Vec<usize> = vec![0];
-    let mut previous_class = None;
-
-    for position in positions {
-        if position == origin_index {
-            break;
-        }
-
-        if position > origin_index {
-            return Err(WordMotionError::InvalidOrigin);
-        }
-
-        let mut chars = char::decode_utf16(text[position..].iter().copied());
-        let Some(decoded) = chars.next() else { break };
-        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-
-        let class = WordClass::of(ch);
-
-        if let Some(previous) = previous_class {
-            let starts_word = match class {
-                WordClass::LineBreak => previous == WordClass::LineBreak,
-                WordClass::Whitespace => false,
-                _ => class != previous,
-            };
-
-            if starts_word {
-                boundaries.push(position);
+            if remaining == 0 {
+                break;
             }
         }
-
-        previous_class = Some(class)
     }
-
-    let index = boundaries.len().saturating_sub(count);
-    let target = boundaries.get(index).copied().unwrap_or(0);
 
     Ok(MotionRange {
         origin,
-        destination: Utf16Offset(target as u64),
+        destination: cursor.position(),
         kind: MotionRangeKind::char_exclusive(),
     })
 }
@@ -460,80 +471,33 @@ pub(crate) fn word_end_position(
         return Err(WordMotionError::InvalidCount);
     }
 
-    // Validate UTF-16 without allocating a copy.
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-    }
-
-    // Ensure the origin is on a grapheme boundary
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| WordMotionError::InvalidOrigin)?;
-
-    let segmenter = GraphemeClusterSegmenter::new();
-
-    // start the segmenter from the passed in `origin` and ignore the chars
-    // prior to it
-    let mut positions = segmenter
-        .segment_utf16(text)
-        .skip_while(|&position| position < origin_index)
-        .peekable();
-
-    if positions.peek() != Some(&origin_index) {
-        return Err(WordMotionError::InvalidOrigin);
-    }
-
+    let mut cursor = GraphemeCursor::at(text, origin)?;
     let mut remaining = count;
-    let mut previous: Option<(WordClass, usize)> = None;
 
-    let is_eligible_word_end = |class: WordClass, offset: usize| {
-        let word_end_in_range =
-            offset > origin_index || search == WordEndSearch::AtOrAfterOrigin;
+    if search == WordEndSearch::AfterOrigin {
+        cursor.advance();
+    }
 
-        class.is_word() && word_end_in_range
-    };
-
-    for position in positions {
-        let mut chars = char::decode_utf16(text[position..].iter().copied());
-        let Some(decoded) = chars.next() else { break };
-        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-
-        let class = WordClass::of(ch);
-
-        if let Some((previous_class, previous_offset)) = previous
-            && previous_class != class
-            && is_eligible_word_end(previous_class, previous_offset)
-        {
+    while cursor.advance() {
+        if cursor.previous_is_word_end() {
             remaining -= 1;
 
             if remaining == 0 {
-                return Ok(MotionRange {
-                    origin,
-                    destination: Utf16Offset(previous_offset as u64),
-                    kind: MotionRangeKind::char_inclusive(),
-                });
+                break;
             }
         }
-
-        previous = Some((class, position));
     }
 
-    // EOF can terminate a word without a change in character class.
-    if let Some((class, offset)) = previous
-        && is_eligible_word_end(class, offset)
-    {
-        remaining -= 1;
-    }
+    let stay_at_eof =
+        remaining > 0 && cursor_policy == CursorPolicy::AllowPastEnd;
 
-    let destination =
-        if remaining > 0 && cursor_policy == CursorPolicy::AllowPastEnd {
-            Utf16Offset(text.len() as u64)
-        } else {
-            previous.map_or(origin, |(_, offset)| Utf16Offset(offset as u64))
-        };
+    if !stay_at_eof && cursor.position() != origin {
+        cursor.retreat();
+    }
 
     Ok(MotionRange {
         origin,
-        destination,
+        destination: cursor.position(),
         kind: MotionRangeKind::char_inclusive(),
     })
 }
@@ -548,76 +512,42 @@ pub(crate) fn word_forward_position(
         return Err(WordMotionError::InvalidCount);
     }
 
-    // Validate UTF-16 without allocating a copy.
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-    }
-
-    // Ensure the origin is on a grapheme boundary
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| WordMotionError::InvalidOrigin)?;
-
-    let segmenter = GraphemeClusterSegmenter::new();
-
-    // start the segmenter from the passed in `origin` and ignore the chars
-    // prior to it
-    let mut positions = segmenter
-        .segment_utf16(text)
-        .skip_while(|&position| position < origin_index)
-        .peekable();
-
-    if positions.peek() != Some(&origin_index) {
-        return Err(WordMotionError::InvalidOrigin);
-    }
-
+    let mut cursor = GraphemeCursor::at(text, origin)?;
     let mut remaining = count; // how many matches we have left to find
-    let mut previous_class = None;
-    let mut last_seen_position = origin_index as u64;
 
-    for position in positions {
-        let mut chars = char::decode_utf16(text[position..].iter().copied());
-        let Some(decoded) = chars.next() else { break };
-        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    // Search until the requested word or reach EOF
+    while cursor.advance() {
+        if cursor.is_word_start() {
+            remaining -= 1;
 
-        let class = WordClass::of(ch);
-
-        if let Some(previous) = previous_class {
-            let starts_word = match class {
-                WordClass::LineBreak => previous == WordClass::LineBreak,
-                WordClass::Whitespace => false,
-                _ => class != previous,
-            };
-
-            if starts_word {
-                remaining -= 1;
-                if remaining == 0 {
-                    return Ok(MotionRange {
-                        origin,
-                        destination: Utf16Offset(position as u64),
-                        kind: MotionRangeKind::char_exclusive(),
-                    });
-                }
+            if remaining == 0 {
+                return Ok(MotionRange {
+                    origin,
+                    destination: cursor.position(),
+                    kind: MotionRangeKind::char_exclusive(),
+                });
             }
         }
-
-        previous_class = Some(class);
-        last_seen_position = position as u64;
     }
 
     // Visual motions and trailing line breaks can land at EOF.
     if cursor_policy == CursorPolicy::AllowPastEnd
-        || matches!(previous_class, Some(WordClass::LineBreak))
+        || (cursor.position() != origin && cursor.column() == 0)
     {
         return Ok(MotionRange {
             origin,
-            destination: Utf16Offset(text.len() as u64),
+            destination: cursor.position(), // EOF here
             kind: MotionRangeKind::char_exclusive(),
         });
     }
 
+    if cursor.position() != origin {
+        cursor.retreat();
+    }
+
     Ok(MotionRange {
         origin,
-        destination: Utf16Offset(last_seen_position),
+        destination: cursor.position(),
         kind: MotionRangeKind::char_inclusive(),
     })
 }
@@ -2668,18 +2598,62 @@ mod tests {
         }
 
         #[test]
-        fn skips_the_word_end_under_the_cursor() {
+        fn e_skips_the_word_end_under_the_cursor_but_cw_counts_it() {
             let text: Vec<u16> = "one two".encode_utf16().collect();
 
-            let result = word_end_position(
+            let e = word_end_position(
                 &text,
                 Utf16Offset(2),
                 AfterOrigin,
                 1,
                 CursorPolicy::OnCharacter,
             );
+            let cw = word_end_position(
+                &text,
+                Utf16Offset(2),
+                WordEndSearch::AtOrAfterOrigin,
+                1,
+                CursorPolicy::OnCharacter,
+            );
 
-            assert_eq!(result, Ok(motion_range(2, 6, Inclusive)));
+            assert_eq!(e, Ok(motion_range(2, 6, Inclusive)));
+            assert_eq!(cw, Ok(motion_range(2, 2, Inclusive)));
+        }
+
+        #[test]
+        fn starting_at_eof_never_retreats_to_the_last_grapheme() {
+            let text: Vec<u16> = "one".encode_utf16().collect();
+
+            for policy in
+                [CursorPolicy::OnCharacter, CursorPolicy::AllowPastEnd]
+            {
+                let result = word_end_position(
+                    &text,
+                    Utf16Offset(3),
+                    AfterOrigin,
+                    1,
+                    policy,
+                );
+
+                assert_eq!(result, Ok(motion_range(3, 3, Inclusive)));
+            }
+        }
+
+        #[test]
+        fn counted_e_skips_empty_lines_and_counts_the_word_ending_at_eof() {
+            let text: Vec<u16> = "one\r\n\r\ntwo".encode_utf16().collect();
+
+            for (count, destination) in [(2, 9), (3, 10)] {
+                let result = word_end_position(
+                    &text,
+                    Utf16Offset(0),
+                    AfterOrigin,
+                    count,
+                    CursorPolicy::AllowPastEnd,
+                );
+
+                assert_eq!(result, Ok(motion_range(0, destination, Inclusive)));
+            }
         }
 
         #[test]
@@ -2866,6 +2840,30 @@ mod tests {
                 word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
 
             assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
+        }
+
+        #[test]
+        fn starting_at_eof_preserves_the_origin_and_endpoint_kind() {
+            for input in ["", "one", "one\r\n"] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let eof = text.len() as u64;
+
+                let normal = word_forward_position(
+                    &text,
+                    Utf16Offset(eof),
+                    1,
+                    OnCharacter,
+                );
+                let visual = word_forward_position(
+                    &text,
+                    Utf16Offset(eof),
+                    1,
+                    AllowPastEnd,
+                );
+
+                assert_eq!(normal, Ok(motion_range(eof, eof, Inclusive)));
+                assert_eq!(visual, Ok(motion_range(eof, eof, Exclusive)));
+            }
         }
 
         #[test]
