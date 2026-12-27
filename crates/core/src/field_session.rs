@@ -965,20 +965,6 @@ impl FieldSession {
     fn handle_idle_key(&mut self, key: VimKey) -> KeyResponse {
         let parsed = self.pending_command.handle_key(key, self.mode);
 
-        // TODO: remove once replacement is fully implemented
-        if matches!(
-            parsed,
-            VimParseResult::Complete(VimCommand::Operate {
-                operator: VimOperator::Replace(_),
-                ..
-            })
-        ) {
-            return KeyResponse {
-                decision: KeyHandlingDecision::Consume,
-                update: self.empty_update(),
-            };
-        }
-
         if let VimParseResult::Complete(command) = &parsed {
             self.preferred_column =
                 command.preferred_column(self.preferred_column);
@@ -2069,8 +2055,7 @@ mod tests {
         }
 
         #[test]
-        fn replace_is_consumed_without_platform_work_until_execution_is_enabled()
-         {
+        fn replace_requests_a_snapshot_only_after_the_target_character() {
             for mode in [Mode::Normal, test_support::visual_mode(3, 1)] {
                 let mut session = normal_session();
                 session.mode = mode;
@@ -2085,6 +2070,10 @@ mod tests {
                     assert_eq!(response.update.ui_state.mode, mode);
                     assert_eq!(response.update.failure, None);
                     assert!(response.update.requests.is_empty());
+                    assert_eq!(
+                        session.preferred_column,
+                        Some(PreferredColumn::EndOfLine)
+                    );
                 }
 
                 let response = press_char(&mut session, 3, 'x');
@@ -2092,11 +2081,11 @@ mod tests {
                 assert_eq!(response.decision, KeyHandlingDecision::Consume);
                 assert_eq!(response.update.ui_state, initial);
                 assert_eq!(response.update.failure, None);
-                assert!(response.update.requests.is_empty());
-                assert_eq!(
-                    session.preferred_column,
-                    Some(PreferredColumn::EndOfLine)
-                );
+                assert!(matches!(
+                    response.update.requests.as_slice(),
+                    [PlatformRequest::ReadFieldSnapshot { .. }]
+                ));
+                assert_eq!(session.preferred_column, None);
             }
         }
 
@@ -5245,6 +5234,7 @@ mod tests {
             ) -> (FieldSession, FakeField, FieldSessionUpdate) {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text(before);
+                let target_id = keys.chars().count() as u64;
                 let mut keys = keys.chars();
                 let target = keys.next_back().unwrap();
 
@@ -5259,17 +5249,16 @@ mod tests {
                     assert_eq!(update.failure, None);
                 }
 
-                // Only the final key is gated until Swift can execute edits.
-                // Use the real parser and resume at the snapshot request.
-                let key = VimKey(Key::Character(target), VimModifiers::Plain);
-                let VimParseResult::Complete(command) =
-                    session.pending_command.handle_key(key, session.mode)
-                else {
-                    panic!("expected a completed replacement");
-                };
-                let snapshot = session.request_field_snapshot(
-                    FieldOperationPurpose::ExecuteCommand(command),
-                );
+                let response = field.type_char(&mut session, target_id, target);
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert_eq!(response.update.failure, None);
+
+                let [snapshot] = response.update.requests.try_into().unwrap();
+                assert!(matches!(
+                    snapshot,
+                    PlatformRequest::ReadFieldSnapshot { .. }
+                ));
+
                 let planned = field.fulfill(&mut session, snapshot);
                 assert_eq!(planned.failure, None);
 

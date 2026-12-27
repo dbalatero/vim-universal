@@ -1054,6 +1054,166 @@ final class FieldSessionControllerTests: XCTestCase {
     }
 }
 
+@MainActor
+final class ReplacementTests: XCTestCase {
+    func testCountedEmojiReplacementLandsOnTheLastEmoji() async throws {
+        try await checkReplacement(
+            in: "abc!",
+            keys: "2r😀",
+            range: NSRange(location: 1, length: 2),
+            replacement: "😀😀",
+            expectedText: "a😀😀!",
+            expectedCaret: 3
+        )
+    }
+
+    func testVisualReplacementPreservesCRLFAndReturnsToSelectionStart()
+        async throws
+    {
+        try await checkReplacement(
+            in: "one\r\ntwo",
+            keys: "vjrx",
+            range: NSRange(location: 1, length: 6),
+            replacement: "xx\r\nxx",
+            expectedText: "oxx\r\nxxo",
+            expectedCaret: 1
+        )
+    }
+
+    func testIdenticalReplacementFinishesWhenTheSelectionCollapses()
+        async throws
+    {
+        try await checkReplacement(
+            in: "abc",
+            keys: "rb",
+            range: NSRange(location: 1, length: 1),
+            replacement: "b",
+            expectedText: "abc",
+            expectedCaret: 1
+        )
+    }
+
+    private func checkReplacement(
+        in original: String,
+        keys: String,
+        range: NSRange,
+        replacement: String,
+        expectedText: String,
+        expectedCaret: Int
+    ) async throws {
+        let field = SnapshotProbeField()
+        var text = original
+        // Escape moves the insertion point back to UTF-16 offset 1.
+        var selection = NSRange(location: 2, length: 0)
+        var posts: [CGEventType] = []
+
+        field.onReadSnapshot = {
+            .available(text: text, selection: selection)
+        }
+        field.onSetSelection = { start, length in
+            selection = NSRange(location: Int(start), length: Int(length))
+            return .finished(
+                readback: .available(text: text, selection: selection)
+            )
+        }
+
+        let controller = FieldSessionController { event, pid in
+            XCTAssertEqual(pid, getpid())
+            XCTAssertEqual(event.flags.rawValue, 0)
+            XCTAssertEqual(
+                event.getIntegerValueField(.eventSourceUserData),
+                manualEventMarker
+            )
+            posts.append(event.type)
+
+            var count = 0
+            var units = [UInt16](
+                repeating: 0,
+                count: replacement.utf16.count + 1
+            )
+            event.keyboardGetUnicodeString(
+                maxStringLength: units.count,
+                actualStringLength: &count,
+                unicodeString: &units
+            )
+            let payload = units.prefix(count)
+            XCTAssertEqual(Array(payload), Array(replacement.utf16))
+
+            guard event.type == .keyDown else { return }
+            XCTAssertEqual(selection, range)
+            text = (text as NSString).replacingCharacters(
+                in: selection,
+                with: String(decoding: payload, as: UTF16.self)
+            )
+            selection = NSRange(location: selection.location + count, length: 0)
+        }
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        await waitForQueuedKeyWork()
+        for key in keys.unicodeScalars {
+            XCTAssertEqual(press(.character(key)), .consume)
+            await waitForQueuedKeyWork()
+        }
+
+        XCTAssertEqual(posts, [.keyDown, .keyUp])
+        XCTAssertEqual(text, expectedText)
+        XCTAssertEqual(selection, NSRange(location: expectedCaret, length: 0))
+        XCTAssertEqual(press(.character("i")), .consume)
+        XCTAssertEqual(press(.character("x")), .passThrough)
+    }
+
+    func testWrongSelectionSkipsReplacementAndRetiresTheSession() async throws {
+        let field = SnapshotProbeField()
+        let caret = FieldSnapshotOutcome.available(
+            text: "abc",
+            selection: NSRange(location: 0, length: 0)
+        )
+        let wrongRange = FieldSnapshotOutcome.available(
+            text: "abc",
+            selection: NSRange(location: 1, length: 1)
+        )
+        var attempts = 0
+        field.onReadSnapshot = { attempts == 0 ? caret : wrongRange }
+        field.onSetSelection = { start, length in
+            if length == 0 { return .finished(readback: caret) }
+            XCTAssertEqual(start, 0)
+            XCTAssertEqual(length, 1)
+            attempts += 1
+            return .finished(readback: wrongRange)
+        }
+        let controller = FieldSessionController { _, _ in
+            XCTFail(
+                "A mismatched selection must never receive replacement text"
+            )
+        }
+        try controller.focusChanged(to: field)
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        await waitForQueuedKeyWork()
+        XCTAssertEqual(press(.character("r")), .consume)
+        XCTAssertEqual(press(.character("x")), .consume)
+
+        let deadline = ContinuousClock.now + .seconds(1)
+        var decision: KeyHandlingDecision
+        repeat {
+            try await Task.sleep(for: .milliseconds(20))
+            decision = press(.character("w"))
+        } while decision == .deferInput && ContinuousClock.now < deadline
+
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(decision, .passThrough)
+    }
+}
+
 private final class SnapshotProbeField: FieldAdapter {
     var onReadSnapshot: () -> FieldSnapshotOutcome = { .acquisitionFailed }
     var onSetSelection: ((UInt64, UInt64) -> SelectionChangeOutcome)?
