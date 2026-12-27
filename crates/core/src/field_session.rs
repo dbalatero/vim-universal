@@ -4758,6 +4758,70 @@ mod tests {
             example!(count_next_indent, "d2iw", "on|e\n  two", "|two", Normal);
 
             example!(
+                delete_through_empty_line,
+                "2diw",
+                "o|ne\n\ntwo three",
+                "|two three",
+                Normal
+            );
+            example!(
+                change_through_empty_line,
+                "2ciw",
+                "o|ne\n\ntwo three",
+                "|\ntwo three",
+                Insert
+            );
+            example!(
+                preserve_prefix_before_empty_line,
+                "2diw",
+                "hello o|ne\n\ntwo three",
+                "hello| \ntwo three",
+                Normal
+            );
+            example!(
+                stop_at_first_of_two_empty_lines,
+                "2diw",
+                "o|ne\n\n\ntwo three",
+                "|\ntwo three",
+                Normal
+            );
+            example!(
+                extend_past_two_empty_lines,
+                "3diw",
+                "o|ne\n\n\ntwo three",
+                "| three",
+                Normal
+            );
+            example!(
+                extend_through_three_empty_lines,
+                "3ciw",
+                "o|ne\n\n\n\ntwo three",
+                "|\ntwo three",
+                Insert
+            );
+            example!(
+                count_from_empty_line_into_word,
+                "2diw",
+                "one\n|\ntwo three",
+                "one\n| three",
+                Normal
+            );
+            example!(
+                count_from_empty_line_into_indent,
+                "2ciw",
+                "one\n|\n  two three",
+                "one\n|two three",
+                Insert
+            );
+            example!(
+                count_from_empty_line_into_another_empty_line,
+                "2diw",
+                "one\n|\n\ntwo three",
+                "one\n|two three",
+                Normal
+            );
+
+            example!(
                 delete_inner_quote,
                 "di\"",
                 r#"say "he|llo""#,

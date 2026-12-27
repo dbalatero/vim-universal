@@ -168,6 +168,21 @@ impl GraphemeCursor<'_> {
             self.advance();
         }
     }
+
+    fn move_past_next_inner_word(&mut self) -> bool {
+        if self.is_at_eof() {
+            return false;
+        }
+
+        if self.is_at_end_of_line() {
+            // Skip at most one new line
+            self.advance();
+        }
+
+        self.move_past_run_end();
+
+        true
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -433,36 +448,22 @@ pub(crate) fn inner_word_range(
 
     let mut cursor = GraphemeCursor::at(text, origin)?;
 
-    if count == 1 && cursor.is_on_empty_line() {
-        return Ok(Some(MotionRange {
-            origin,
-            destination: origin,
-            kind: MotionRangeKind::char_exclusive(),
-        }));
-    }
-
-    if cursor.is_at_eof() {
+    if cursor.is_at_eof() && !cursor.is_on_empty_line() {
         return Ok(None);
     }
 
     cursor.move_to_run_start();
     let start = cursor.position();
-    let mut remaining = count;
 
-    while let Some(current) = cursor.current() {
+    // select the first inner word, basically (and save off start)
+    if !cursor.is_on_empty_line() {
         cursor.move_past_run_end();
-
-        if current.word_class() != WordClass::LineBreak || cursor.is_at_eof() {
-            remaining -= 1;
-
-            if remaining == 0 {
-                break;
-            }
-        }
     }
 
-    if remaining > 0 {
-        return Ok(None);
+    for _ in 1..count {
+        if !cursor.move_past_next_inner_word() {
+            return Ok(None);
+        }
     }
 
     Ok(Some(MotionRange {
@@ -1539,6 +1540,41 @@ mod tests {
 
     mod inner_word_range {
         use super::*;
+
+        #[test]
+        fn extensions_skip_at_most_one_line_break_before_the_next_run() {
+            for ending in ["\n", "\r", "\r\n"] {
+                let input = format!("one{ending}{ending}{ending}two three");
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let width = ending.len() as u64;
+
+                let second = inner_word_range(&text, Utf16Offset(1), 2);
+                let third = inner_word_range(&text, Utf16Offset(1), 3);
+
+                assert_eq!(
+                    second,
+                    Ok(Some(motion_range(0, 3 + 2 * width, Exclusive)))
+                );
+                assert_eq!(
+                    third,
+                    Ok(Some(motion_range(0, 6 + 3 * width, Exclusive)))
+                );
+            }
+        }
+
+        #[test]
+        fn empty_first_object_keeps_its_anchor_when_extended() {
+            let text: Vec<u16> = "one\r\n\r\n😀".encode_utf16().collect();
+            let origin = Utf16Offset(5);
+
+            let first = inner_word_range(&text, origin, 1);
+            let second = inner_word_range(&text, origin, 2);
+            let excess = inner_word_range(&text, origin, 3);
+
+            assert_eq!(first, Ok(Some(motion_range(5, 5, Exclusive))));
+            assert_eq!(second, Ok(Some(motion_range(5, 9, Exclusive))));
+            assert_eq!(excess, Ok(None));
+        }
 
         #[test]
         fn at_eof_only_an_empty_final_line_has_an_inner_word() {
