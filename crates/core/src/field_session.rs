@@ -904,6 +904,20 @@ impl FieldSession {
     fn handle_idle_key(&mut self, key: VimKey) -> KeyResponse {
         let parsed = self.pending_command.handle_key(key, self.mode);
 
+        // TODO: remove once replacement is fully implemented
+        if matches!(
+            parsed,
+            VimParseResult::Complete(VimCommand::Operate {
+                operator: VimOperator::Replace(_),
+                ..
+            })
+        ) {
+            return KeyResponse {
+                decision: KeyHandlingDecision::Consume,
+                update: self.empty_update(),
+            };
+        }
+
         if let VimParseResult::Complete(command) = &parsed {
             self.preferred_column =
                 command.preferred_column(self.preferred_column);
@@ -1912,6 +1926,38 @@ mod tests {
         }
 
         #[test]
+        fn replace_is_consumed_without_platform_work_until_execution_is_enabled()
+         {
+            for mode in [Mode::Normal, test_support::visual_mode(3, 1)] {
+                let mut session = normal_session();
+                session.mode = mode;
+                session.preferred_column = Some(PreferredColumn::EndOfLine);
+                let initial = session.ui_state();
+
+                for (id, key, pending) in [(1, '3', "3"), (2, 'r', "3r")] {
+                    let response = press_char(&mut session, id, key);
+
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(response.update.ui_state.pending_input, pending);
+                    assert_eq!(response.update.ui_state.mode, mode);
+                    assert_eq!(response.update.failure, None);
+                    assert!(response.update.requests.is_empty());
+                }
+
+                let response = press_char(&mut session, 3, 'x');
+
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert_eq!(response.update.ui_state, initial);
+                assert_eq!(response.update.failure, None);
+                assert!(response.update.requests.is_empty());
+                assert_eq!(
+                    session.preferred_column,
+                    Some(PreferredColumn::EndOfLine)
+                );
+            }
+        }
+
+        #[test]
         fn only_complete_known_unimplemented_commands_show_a_warning() {
             for (prefix, last, command) in [
                 ("", 'p', UnsupportedCommand::Put),
@@ -2270,8 +2316,8 @@ mod tests {
             }
 
             #[test]
-            fn escape_cancels_a_pending_find_before_exiting_visual() {
-                for prefix in ["f", "2f", "F", "t", "T"] {
+            fn escape_cancels_find_or_replace_before_exiting_visual() {
+                for prefix in ["f", "2f", "F", "t", "T", "r", "2r"] {
                     let mut field = FakeField::from_marked_text("|a,b");
                     let mut session = enter_visual(&mut field);
                     let visual = session.ui_state();

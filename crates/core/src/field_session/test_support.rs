@@ -279,6 +279,13 @@ pub(super) fn supported_field_facts() -> FieldInputFacts {
     }
 }
 
+pub(crate) fn visual_mode(anchor: u64, cursor: u64) -> Mode {
+    Mode::Visual(
+        VisualSelection::at(Utf16Offset(anchor))
+            .with_cursor(Utf16Offset(cursor)),
+    )
+}
+
 pub(super) fn char_input(character: char) -> KeyInput {
     KeyInput {
         key: Key::Character(character),
