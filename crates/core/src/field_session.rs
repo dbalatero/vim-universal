@@ -30,7 +30,8 @@ use crate::motion::{
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    PendingCommand, VimCommand, VimMotion, VimOperator, VimParseResult,
+    OperatorTarget, PendingCommand, VimCommand, VimMotion, VimOperator,
+    VimParseResult,
 };
 use crate::user_facing_notice::{
     UserFacingError, UserFacingNotice, UserFacingWarning,
@@ -1145,7 +1146,7 @@ fn resolve_command_range(
     let motion = match command {
         VimCommand::Operate {
             operator: VimOperator::Change,
-            motion: VimMotion::WordForward { count },
+            target: OperatorTarget::Motion(VimMotion::WordForward { count }),
         } if is_nonblank_at(text, origin) => {
             // On a nonblank, `cw` counts word ends, including one under the cursor.
             return word_end_position(
@@ -1160,7 +1161,10 @@ fn resolve_command_range(
         }
         VimCommand::Move(motion)
         | VimCommand::ExtendSelection(motion)
-        | VimCommand::Operate { motion, .. } => motion,
+        | VimCommand::Operate {
+            target: OperatorTarget::Motion(motion),
+            ..
+        } => motion,
         VimCommand::HistoryStep(_)
         | VimCommand::EnterInsertMode
         | VimCommand::EnterVisualMode
