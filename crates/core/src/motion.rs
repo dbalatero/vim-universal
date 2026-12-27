@@ -12,6 +12,7 @@ use std::ops::{Range, RangeInclusive};
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{
     Grapheme, GraphemeCursor, GraphemeError, Utf16Offset, logical_line_range,
+    previous_line_end_before,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -196,6 +197,51 @@ pub(crate) struct MotionRange {
     pub(crate) origin: Utf16Offset,
     pub(crate) destination: Utf16Offset,
     pub(crate) kind: MotionRangeKind,
+}
+
+fn is_blank(unit: u16) -> bool {
+    unit == u16::from(b' ') || unit == u16::from(b'\t')
+}
+
+impl MotionRange {
+    pub(crate) fn normalize_for_operator(self, text: &[u16]) -> Self {
+        if self.kind != MotionRangeKind::char_exclusive() {
+            return self;
+        }
+
+        let start = self.origin.0.min(self.destination.0) as usize;
+        let end = self.origin.0.max(self.destination.0) as usize;
+
+        let end_line = logical_line_range(text, end);
+        if start >= end_line.start || end != end_line.start {
+            return self;
+        }
+
+        // At this point we're on a multiline exclusion motion ending on column
+        // 0
+        let start_line = logical_line_range(text, start);
+        let prefix = &text[start_line.start..start];
+
+        let is_linewise = prefix.iter().copied().all(is_blank);
+        let previous_end = previous_line_end_before(text, end)
+            .expect("multiline motion must have a previous line");
+
+        Self {
+            origin: Utf16Offset(start as u64),
+            destination: Utf16Offset(previous_end as u64),
+            kind: if is_linewise {
+                MotionRangeKind::Linewise
+            } else {
+                MotionRangeKind::char_exclusive()
+            },
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WordForwardSearch {
+    Motion(CursorPolicy),
+    Operator,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -501,7 +547,7 @@ pub(crate) fn word_forward_position(
     text: &[u16],
     origin: Utf16Offset,
     count: usize,
-    cursor_policy: CursorPolicy,
+    search: WordForwardSearch,
 ) -> Result<MotionRange, WordMotionError> {
     if count == 0 {
         return Err(WordMotionError::InvalidCount);
@@ -512,6 +558,24 @@ pub(crate) fn word_forward_position(
 
     // Search until the requested word or reach EOF
     while cursor.advance() {
+        // When w is used with an operator, the final step stops at
+        // the line boundary instead of continuing to the next word.
+        //
+        // Given "|one\ntwo three":
+        //   w   → "one\n|two three"
+        //   dw  → deletes "one"
+        //   2dw → deletes "one\ntwo "
+        //
+        // Earlier steps may cross lines normally. Check both boundaries
+        // because advancing from an empty line lands at the beginning
+        // of the next line.
+        if search == WordForwardSearch::Operator
+            && remaining == 1
+            && (cursor.is_at_beginning_of_line() || cursor.is_at_end_of_line())
+        {
+            break;
+        }
+
         if cursor.is_word_start() {
             remaining -= 1;
 
@@ -526,12 +590,12 @@ pub(crate) fn word_forward_position(
     }
 
     // Visual motions and trailing line breaks can land at EOF.
-    if cursor_policy == CursorPolicy::AllowPastEnd
-        || (cursor.position() != origin && cursor.column() == 0)
+    if search == WordForwardSearch::Motion(CursorPolicy::AllowPastEnd)
+        || (cursor.position() != origin && cursor.is_at_beginning_of_line())
     {
         return Ok(MotionRange {
             origin,
-            destination: cursor.position(), // EOF here
+            destination: cursor.position(),
             kind: MotionRangeKind::char_exclusive(),
         });
     }
@@ -730,9 +794,8 @@ pub(crate) fn plan_line_change(
     let first_line = &text[logical_line_range(text, lines.start)];
     let indent_len = first_line
         .iter()
-        .take_while(|&&unit| {
-            unit == u16::from(b' ') || unit == u16::from(b'\t')
-        })
+        .copied()
+        .take_while(|&unit| is_blank(unit))
         .count();
 
     // A space followed by a combining mark belongs to a single grapheme.
@@ -779,16 +842,7 @@ pub(crate) fn plan_line_deletion(
         };
     }
 
-    if line.start > 0 {
-        // The last line has no following line ending. Remove the preceding
-        // ending with it. The previous line keeps its original start offset.
-        let previous_end = line.start
-            - if text[..line.start].ends_with(&CRLF) {
-                2
-            } else {
-                1
-            };
-
+    if let Some(previous_end) = previous_line_end_before(text, line.start) {
         let previous_line = logical_line_range(text, previous_end);
         let caret = previous_line.start
             + offset_at_grapheme_column(
@@ -1121,6 +1175,68 @@ mod tests {
             origin: Utf16Offset(origin),
             destination: Utf16Offset(destination),
             kind: MotionRangeKind::Linewise,
+        }
+    }
+
+    mod normalize_for_operator {
+        use super::*;
+
+        #[test]
+        fn promotes_both_directions_when_only_indentation_precedes_the_range() {
+            for (input, start, end, previous_end) in [
+                ("one\ntwo", 0, 4, 3),
+                (" \tone\r\ntwo", 2, 7, 5),
+                ("  one\rtwo", 1, 6, 5),
+                ("one\n\ntwo", 0, 5, 4),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                for (from, to) in [(start, end), (end, start)] {
+                    let range = motion_range(from, to, Exclusive);
+
+                    let result = range.normalize_for_operator(&text);
+
+                    assert_eq!(
+                        result,
+                        build_line_motion_range(start, previous_end),
+                        "{input:?} from {from} to {to}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn preserves_the_line_break_after_a_partial_line() {
+            for ending in ["\n", "\r", "\r\n"] {
+                let input = format!("x 😀{ending}two");
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let end = 4 + ending.len() as u64;
+
+                for (from, to) in [(2, end), (end, 2)] {
+                    let range = motion_range(from, to, Exclusive);
+
+                    let result = range.normalize_for_operator(&text);
+
+                    assert_eq!(result, motion_range(2, 4, Exclusive));
+                }
+            }
+        }
+
+        #[test]
+        fn leaves_other_ranges_unchanged() {
+            let text: Vec<u16> = "one\ntwo".encode_utf16().collect();
+
+            for make_range in [
+                || motion_range(0, 4, Inclusive),
+                || build_line_motion_range(0, 4),
+                || motion_range(0, 5, Exclusive),
+                || motion_range(4, 4, Exclusive),
+                || motion_range(6, 4, Exclusive),
+            ] {
+                let range = make_range().normalize_for_operator(&text);
+
+                assert_eq!(range, make_range());
+            }
         }
     }
 
@@ -2830,16 +2946,19 @@ mod tests {
 
     mod word_forward_position {
         use super::*;
-        use CursorPolicy::{AllowPastEnd, OnCharacter};
+
+        const NORMAL: WordForwardSearch =
+            WordForwardSearch::Motion(CursorPolicy::OnCharacter);
+        const VISUAL: WordForwardSearch =
+            WordForwardSearch::Motion(CursorPolicy::AllowPastEnd);
 
         #[test]
         fn adjacent_emoji_form_one_run_in_utf16_coordinates() {
             let text: Vec<u16> = "a😀😀b".encode_utf16().collect();
 
-            let first =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+            let first = word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
             let second =
-                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 2, NORMAL);
 
             assert_eq!(first, Ok(motion_range(0, 1, Exclusive)));
             assert_eq!(second, Ok(motion_range(0, 5, Exclusive)));
@@ -2850,7 +2969,7 @@ mod tests {
             let text: Vec<u16> = "a.😀😀b".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 2, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
@@ -2860,7 +2979,7 @@ mod tests {
             let text: Vec<u16> = ".界字b".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 1, Exclusive)));
         }
@@ -2869,10 +2988,9 @@ mod tests {
         fn han_and_emoji_are_separate_runs() {
             let text: Vec<u16> = "a界字😀b".encode_utf16().collect();
 
-            let first =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+            let first = word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
             let second =
-                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 2, NORMAL);
 
             assert_eq!(first, Ok(motion_range(0, 1, Exclusive)));
             assert_eq!(second, Ok(motion_range(0, 3, Exclusive)));
@@ -2883,7 +3001,7 @@ mod tests {
             let text: Vec<u16> = "café.x".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 4, Exclusive)));
         }
@@ -2893,7 +3011,7 @@ mod tests {
             let text: Vec<u16> = "e\u{0301}.x".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
@@ -2903,7 +3021,7 @@ mod tests {
             let text: Vec<u16> = "a\u{200b}b".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 2, Exclusive)));
         }
@@ -2913,7 +3031,7 @@ mod tests {
             let text: Vec<u16> = "foo...bar_baz 42".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 2, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 2, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 6, Exclusive)));
         }
@@ -2923,7 +3041,7 @@ mod tests {
             let text: Vec<u16> = "abc".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 2, Inclusive)));
         }
@@ -2934,18 +3052,10 @@ mod tests {
                 let text: Vec<u16> = input.encode_utf16().collect();
                 let eof = text.len() as u64;
 
-                let normal = word_forward_position(
-                    &text,
-                    Utf16Offset(eof),
-                    1,
-                    OnCharacter,
-                );
-                let visual = word_forward_position(
-                    &text,
-                    Utf16Offset(eof),
-                    1,
-                    AllowPastEnd,
-                );
+                let normal =
+                    word_forward_position(&text, Utf16Offset(eof), 1, NORMAL);
+                let visual =
+                    word_forward_position(&text, Utf16Offset(eof), 1, VISUAL);
 
                 assert_eq!(normal, Ok(motion_range(eof, eof, Inclusive)));
                 assert_eq!(visual, Ok(motion_range(eof, eof, Exclusive)));
@@ -2956,10 +3066,9 @@ mod tests {
         fn counted_w_can_land_at_eof_after_the_last_word_start() {
             let text: Vec<u16> = "one\ncafe\u{301}".encode_utf16().collect();
 
-            let first =
-                word_forward_position(&text, Utf16Offset(0), 1, AllowPastEnd);
+            let first = word_forward_position(&text, Utf16Offset(0), 1, VISUAL);
             let second =
-                word_forward_position(&text, Utf16Offset(0), 2, AllowPastEnd);
+                word_forward_position(&text, Utf16Offset(0), 2, VISUAL);
 
             assert_eq!(first, Ok(motion_range(0, 4, Exclusive)));
             assert_eq!(second, Ok(motion_range(0, 9, Exclusive)));
@@ -2970,7 +3079,7 @@ mod tests {
             let text: Vec<u16> = "one x".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(1), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(1), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(1, 4, Exclusive)));
         }
@@ -2980,7 +3089,7 @@ mod tests {
             let text: Vec<u16> = "foo\n  bar".encode_utf16().collect();
 
             let result =
-                word_forward_position(&text, Utf16Offset(0), 1, OnCharacter);
+                word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
             assert_eq!(result, Ok(motion_range(0, 6, Exclusive)));
         }
@@ -2994,18 +3103,10 @@ mod tests {
             ] {
                 let text: Vec<u16> = input.encode_utf16().collect();
 
-                let first = word_forward_position(
-                    &text,
-                    Utf16Offset(0),
-                    1,
-                    OnCharacter,
-                );
-                let second = word_forward_position(
-                    &text,
-                    Utf16Offset(0),
-                    2,
-                    OnCharacter,
-                );
+                let first =
+                    word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
+                let second =
+                    word_forward_position(&text, Utf16Offset(0), 2, NORMAL);
 
                 assert_eq!(
                     first,
@@ -3027,12 +3128,8 @@ mod tests {
             {
                 let text: Vec<u16> = input.encode_utf16().collect();
 
-                let result = word_forward_position(
-                    &text,
-                    Utf16Offset(0),
-                    1,
-                    OnCharacter,
-                );
+                let result =
+                    word_forward_position(&text, Utf16Offset(0), 1, NORMAL);
 
                 assert_eq!(
                     result,

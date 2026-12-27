@@ -23,11 +23,11 @@ use crate::grapheme::{Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
     CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn, WordEndSearch,
-    caret_grapheme_column, characterwise_range, chars_under_cursor_range,
-    current_lines_range, find_char_position, inner_pair_range,
-    inner_word_range, line_motion_range, normal_cursor_position,
-    plan_line_change, plan_line_deletion, word_backward_position,
-    word_end_position, word_forward_position,
+    WordForwardSearch, caret_grapheme_column, characterwise_range,
+    chars_under_cursor_range, current_lines_range, find_char_position,
+    inner_pair_range, inner_word_range, line_motion_range,
+    normal_cursor_position, plan_line_change, plan_line_deletion,
+    word_backward_position, word_end_position, word_forward_position,
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
@@ -497,11 +497,19 @@ impl FieldSession {
                             text,
                         );
                     }
-                    VimCommand::Operate { operator, .. } => {
+                    VimCommand::Operate { operator, target } => {
                         let mode = match operator {
                             VimOperator::Change => Mode::Insert,
                             VimOperator::Delete => Mode::Normal,
                         };
+
+                        let range = match target {
+                            OperatorTarget::Motion(_) => {
+                                range.normalize_for_operator(text)
+                            }
+                            OperatorTarget::Selection => range,
+                        };
+
                         let (deletion, caret) =
                             Self::plan_operator_deletion(text, range, operator);
 
@@ -1222,7 +1230,12 @@ fn resolve_command_range(
         )
         .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
         VimMotion::WordForward { count } => {
-            word_forward_position(text, origin, *count as usize, cursor_policy)
+            let search = match command {
+                VimCommand::Operate { .. } => WordForwardSearch::Operator,
+                _ => WordForwardSearch::Motion(cursor_policy),
+            };
+
+            word_forward_position(text, origin, *count as usize, search)
                 .map(Some)
                 .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
         }
@@ -2623,6 +2636,7 @@ mod tests {
                     ("vbd", "one |two three", "|wo three", Mode::Normal),
                     ("vbc", "one |two three", "|wo three", Mode::Insert),
                     ("v$d", "one |two\nthree", "one |three", Mode::Normal),
+                    ("v$c", "|one\ntwo", "|two", Mode::Insert),
                     ("vd", "ab|c", "a|b", Mode::Normal),
                     ("vc", "ab|c", "ab|", Mode::Insert),
                 ] {
@@ -5313,6 +5327,9 @@ mod tests {
                 ('h', "a👩‍💻|bc", 1, 5, "abc"),
                 ('$', "o|n👩‍💻\ntwo", 1, 6, "o\ntwo"),
                 ('w', "|one two", 0, 4, "two"),
+                ('w', "|one\ntwo", 0, 3, "\ntwo"),
+                ('w', "|one  \r\n  two", 0, 5, "\r\n  two"),
+                ('w', "|\n  two", 0, 1, "  two"),
                 ('b', "one |two", 0, 4, "two"),
                 ('w', "|one", 0, 3, ""),
                 ('w', "|😀😀", 0, 4, ""),
@@ -5362,6 +5379,46 @@ mod tests {
                     &remaining.encode_utf16().collect::<Vec<_>>()
                 );
                 assert_eq!(*expected_caret, Utf16Offset(start));
+            }
+        }
+
+        #[test]
+        fn word_operators_respect_line_boundaries_and_counts() {
+            for (keys, before, after, mode) in [
+                ("db", "one\n|two", "|two", Mode::Normal),
+                ("cb", "  one\r\n|two", "  |\r\ntwo", Mode::Insert),
+                ("db", "hello one\n|two", "hello| \ntwo", Mode::Normal),
+                ("cb", "hello one\n|two", "hello |\ntwo", Mode::Insert),
+                ("cw", "|\n  two", "|\n  two", Mode::Insert),
+                ("cw", "one|  \n  two", "one|\n  two", Mode::Insert),
+                ("2dw", "|one\ntwo three", "|three", Mode::Normal),
+                ("2cw", "|one\ntwo three", "| three", Mode::Insert),
+                ("d2w", "|one two\nthree", "|\nthree", Mode::Normal),
+            ] {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(before);
+                let case = format!("{keys} on {before:?}");
+
+                for (id, key) in (1..).zip(keys.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(
+                        response.decision,
+                        KeyHandlingDecision::Consume,
+                        "{case}"
+                    );
+
+                    let mut update = response.update;
+                    while !update.requests.is_empty() {
+                        assert_eq!(update.failure, None, "{case}");
+                        let [request] =
+                            update.requests.try_into().expect(&case);
+                        update = field.fulfill(&mut session, request);
+                    }
+                    assert_eq!(update.failure, None, "{case}");
+                }
+
+                assert_eq!(field.marked_text(), after, "{case}");
+                assert_eq!(session.ui_state().mode, mode, "{case}");
             }
         }
 
