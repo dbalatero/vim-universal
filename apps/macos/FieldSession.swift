@@ -86,7 +86,6 @@ public enum SessionError: Error {
     case invalidRequestType(UInt32)
     case invalidHistoryDirection(UInt32)
     case unsupportedDeleteRange
-    case unsupportedReplaceRange
     case invalidSessionFailure(UInt32)
     case unexpectedRequestCount(Int)
     case invalidUserFacingNotice

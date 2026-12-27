@@ -284,6 +284,75 @@ public final class FieldSessionController {
         }
     }
 
+    private func replaceRange(
+        in field: FocusedField,
+        start: UInt64,
+        length: UInt64,
+        replacement: [UInt16]
+    ) async -> FieldSnapshotOutcome {
+        let outcome = await setSelection(
+            in: field,
+            start: start,
+            length: length
+        )
+        guard case .finished(let readback) = outcome else {
+            return field.adapter.readSnapshot()
+        }
+
+        guard case .available(_, let selection) = readback,
+            length > 0,
+            UInt64(exactly: selection.location) == start,
+            UInt64(exactly: selection.length) == length
+        else { return readback }
+
+        guard
+            let down = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: 0,  // we pass 0 because we'll override this key with the unicodeString below
+                keyDown: true
+            ),
+            let up = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: 0,
+                keyDown: false
+            )
+        else { return readback }
+
+        down.flags = []
+        up.flags = []
+
+        // Copy the replacement text in
+        replacement.withUnsafeBufferPointer { buffer in
+            for event in [down, up] {
+                event.keyboardSetUnicodeString(
+                    stringLength: buffer.count,
+                    unicodeString: buffer.baseAddress
+                )
+            }
+        }
+
+        guard focused?.session === field.session else {
+            return .targetUnavailable
+        }
+
+        postManualEvent(down, field.processID)
+        postManualEvent(up, field.processID)
+
+        // We just poll for the caret. Certain replacements do not actually
+        // affect the text, for example:
+        //
+        //   "|abc" and pressing `ra`, would replace the "a" with another "a"
+        let expectedCaret = selection.location + replacement.count
+
+        return await pollForSnapshot(
+            in: field,
+            timeout: .milliseconds(100),
+            interval: .milliseconds(10)
+        ) { _, selection in
+            selection.length == 0 && selection.location == expectedCaret
+        }
+    }
+
     private func setFocused(_ field: FocusedField?) {
         focused = field
         statusline.update(nil)
@@ -426,9 +495,31 @@ public final class FieldSessionController {
                     }
 
                     pendingUpdates.append(update)
-                case .replaceRange:
-                    // Rust keeps replacement gated until host execution is ready.
-                    throw SessionError.unsupportedReplaceRange
+                case .replaceRange(
+                    let sessionId,
+                    let operationId,
+                    let utf16Start,
+                    let utf16Length,
+                    let replacement
+                ):
+                    let readback = await replaceRange(
+                        in: field,
+                        start: utf16Start,
+                        length: utf16Length,
+                        replacement: replacement
+                    )
+
+                    let update = try field.session.replyToReplacement(
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        outcome: readback
+                    )
+
+                    guard self.focused?.session === field.session else {
+                        return update
+                    }
+
+                    pendingUpdates.append(update)
                 case .discardInputs(_, let inputIds):
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)
