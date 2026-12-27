@@ -119,7 +119,15 @@ impl VisualSelection {
         self.anchor <= self.cursor
     }
 
-    pub(super) fn expand_to_range(
+    pub(crate) fn start(&self) -> Utf16Offset {
+        self.anchor.min(self.cursor)
+    }
+
+    pub(crate) fn end(&self) -> Utf16Offset {
+        self.anchor.max(self.cursor)
+    }
+
+    pub(super) fn select_range(
         self,
         range: MotionRange,
         text: &[u16],
@@ -142,20 +150,27 @@ impl VisualSelection {
             MotionRangeKind::Linewise => return None,
         };
 
-        if self.is_single_grapheme() {
-            return Some(Self {
-                anchor: range.origin,
-                cursor: end,
-            });
-        }
-
-        let cursor = if self.is_forward_selection() {
-            end
+        let (anchor, cursor) = if self.is_forward_selection() {
+            (range.origin, end)
         } else {
-            range.origin
+            (end, range.origin)
         };
 
-        Some(self.with_cursor(cursor))
+        Some(Self { anchor, cursor })
+    }
+
+    pub(super) fn expand_to_range(
+        self,
+        range: MotionRange,
+        text: &[u16],
+    ) -> Option<Self> {
+        let expanded = self.select_range(range, text)?;
+
+        if self.is_single_grapheme() {
+            Some(expanded)
+        } else {
+            Some(self.with_cursor(expanded.cursor))
+        }
     }
 
     pub(super) fn native_range(&self, text: &[u16]) -> Option<Range<usize>> {

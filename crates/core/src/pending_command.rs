@@ -338,14 +338,14 @@ impl PendingCommand {
                 result
             }
             PendingCommandState::AwaitInnerTextObject => match key {
-                VimKey(Char('\''), Plain) if mode == Mode::Normal => {
+                VimKey(Char('\''), Plain) => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerQuote {
                         count,
                         object: QuoteTextObject::SingleQuote,
                     })
                 }
-                VimKey(Char('"'), Plain) if mode == Mode::Normal => {
+                VimKey(Char('"'), Plain) => {
                     let count = self.effective_count();
                     self.complete_motion(VimMotion::InnerQuote {
                         count,
