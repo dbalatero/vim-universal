@@ -8,6 +8,7 @@ use crate::{
 pub(crate) enum QuoteTextObject {
     DoubleQuote,
     SingleQuote,
+    Backtick,
 }
 
 impl QuoteTextObject {
@@ -17,6 +18,7 @@ impl QuoteTextObject {
             (Self::DoubleQuote, '“') => Some('”'),
             (Self::SingleQuote, '\'') => Some('\''),
             (Self::SingleQuote, '‘') => Some('’'),
+            (Self::Backtick, '`') => Some('`'),
             _ => None,
         }
     }
