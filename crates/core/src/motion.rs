@@ -393,74 +393,63 @@ pub(crate) fn inner_quote_range(
     // If the count is > 1, then we include the quotes in the range.
     let include_quotes = count > 1;
 
-    for decoded in char::decode_utf16(text.iter().copied()) {
-        decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
-    }
+    let mut cursor = GraphemeCursor::at(text, origin)?.current_line_only();
+    cursor.move_to_line_start();
 
-    let origin_index = usize::try_from(origin.0)
-        .map_err(|_| WordMotionError::InvalidOrigin)?;
-    if !GraphemeClusterSegmenter::new()
-        .segment_utf16(text)
-        .any(|offset| offset == origin_index)
-    {
-        return Err(WordMotionError::InvalidOrigin);
-    }
-
-    let line_range = logical_line_range(text, origin_index);
-    let offsets = GraphemeClusterSegmenter::new()
-        .segment_utf16(&text[line_range.clone()]);
-
-    let mut pair_positions: Vec<usize> = Vec::new();
+    let mut delimiters = Vec::new();
     let mut closing = None;
     let mut backslash_escaped = false; // track the backslashes before the char
 
-    for offset in offsets {
-        let position = line_range.start + offset;
-
-        let mut chars = char::decode_utf16(text[position..].iter().copied());
-        let Some(decoded) = chars.next() else { break };
-        let ch = decoded.map_err(|_| WordMotionError::InvalidUtf16)?;
+    while let Some(grapheme) = cursor.current() {
+        let ch = grapheme.first_char();
 
         if !backslash_escaped {
             if closing == Some(ch) {
-                pair_positions.push(position);
+                delimiters.push(grapheme);
                 closing = None;
             } else if closing.is_none()
                 && let Some(end) = text_object.closing_delimiter(ch)
             {
-                pair_positions.push(position);
+                delimiters.push(grapheme);
                 closing = Some(end);
             }
         }
+
         backslash_escaped = ch == '\\' && !backslash_escaped;
+        cursor.advance();
     }
 
-    let (pairs, _) = pair_positions.as_chunks::<2>();
+    let (pairs, _) = delimiters.as_chunks::<2>();
+
     let selected = pairs
         .iter()
-        .find(|&&[start, end]| (start..=end).contains(&origin_index))
+        .find(|&&[start, end]| {
+            (start.offset()..=end.offset()).contains(&origin)
+        })
         .or_else(|| {
             // Between quoted strings, use the quotes on either side of the caret.
-            pair_positions.array_windows::<2>().find(|&&[start, end]| {
-                start < origin_index && origin_index < end
+            delimiters.array_windows::<2>().find(|&&[start, end]| {
+                start.offset() < origin && origin < end.offset()
             })
         })
         // Fallback to the first real pair
-        .or_else(|| pairs.first().filter(|&&[start, _]| origin_index < start));
+        .or_else(|| {
+            pairs.first().filter(|&&[start, _]| origin < start.offset())
+        });
 
     let Some(&[start, end]) = selected else {
         return Ok(None);
     };
 
     let (origin, destination) = if include_quotes {
-        (start, end + 1)
+        (start.offset(), end.end_offset())
     } else {
-        (start + 1, end)
+        (start.end_offset(), end.offset())
     };
 
     Ok(Some(MotionRange {
-        origin: Utf16Offset(origin as u64),
-        destination: Utf16Offset(destination as u64),
+        origin,
+        destination,
         kind: MotionRangeKind::char_exclusive(),
     }))
 }
@@ -1395,6 +1384,22 @@ mod tests {
 
     mod inner_quote_range {
         use super::*;
+
+        #[test]
+        fn keeps_combining_marks_with_both_quote_delimiters() {
+            // Neovim includes the opening quote's mark in the inner text.
+            // Keep our range endpoints on grapheme boundaries instead.
+            let text: Vec<u16> =
+                "a\"\u{301}x\"\u{301}b".encode_utf16().collect();
+            let origin = Utf16Offset(3);
+            let quote = QuoteTextObject::DoubleQuote;
+
+            let inner = inner_quote_range(&text, origin, quote, 1);
+            let quoted = inner_quote_range(&text, origin, quote, 2);
+
+            assert_eq!(inner, Ok(Some(motion_range(3, 4, Exclusive))));
+            assert_eq!(quoted, Ok(Some(motion_range(1, 6, Exclusive))));
+        }
 
         // Stock Neovim, default 'quoteescape'. | marks the caret.
         // Expected bounds are document-relative UTF-16 offsets, end exclusive.
