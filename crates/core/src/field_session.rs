@@ -489,20 +489,23 @@ impl FieldSession {
                             unreachable!("can only extend a Visual selection")
                         };
 
-                        let selection = match motion {
+                        let expanded = match motion {
                             VimMotion::InnerWord { .. } => {
-                                let Some(expanded) =
-                                    selection.expand_to_range(range, text)
-                                else {
-                                    return FieldSessionUpdate {
-                                        failure: Some(FieldSessionFailure::InvalidPlanningContext),
-                                        ..self.retire()
-                                    };
-                                };
-
-                                expanded
+                                selection.expand_to_range(range, text)
                             }
-                            _ => selection.with_cursor(range.destination),
+                            VimMotion::InnerQuote { .. } => {
+                                selection.select_range(range, text)
+                            }
+                            _ => Some(selection.with_cursor(range.destination)),
+                        };
+
+                        let Some(selection) = expanded else {
+                            return FieldSessionUpdate {
+                                failure: Some(
+                                    FieldSessionFailure::InvalidPlanningContext,
+                                ),
+                                ..self.retire()
+                            };
                         };
 
                         return self.request_visual_selection(selection, text);
@@ -1246,28 +1249,33 @@ impl FieldSession {
                 cursor_policy,
             )
             .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
-            VimMotion::InnerQuote { count, object } => {
-                inner_quote_range(text, origin, *object, *count as usize)
-                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-            }
-            VimMotion::InnerWord { count } => {
-                let search = match self.mode {
-                    Mode::Visual(selection)
-                        if !selection.is_single_grapheme() =>
-                    {
-                        TextObjectSearch::Extend(selection)
-                    }
-                    _ => TextObjectSearch::At(origin),
-                };
-
-                inner_word_range(text, search, *count as usize)
-                    .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
-            }
+            VimMotion::InnerQuote { count, object } => inner_quote_range(
+                text,
+                self.text_object_search(origin),
+                *object,
+                *count as usize,
+            )
+            .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
+            VimMotion::InnerWord { count } => inner_word_range(
+                text,
+                self.text_object_search(origin),
+                *count as usize,
+            )
+            .map_err(|_| FieldSessionFailure::InvalidPlanningContext),
             VimMotion::CharsUnderCursor { count } => {
                 chars_under_cursor_range(text, origin, *count as usize)
                     .map(Some)
                     .map_err(|_| FieldSessionFailure::InvalidPlanningContext)
             }
+        }
+    }
+
+    fn text_object_search(&self, origin: Utf16Offset) -> TextObjectSearch {
+        match self.mode {
+            Mode::Visual(selection) if !selection.is_single_grapheme() => {
+                TextObjectSearch::Extend(selection)
+            }
+            _ => TextObjectSearch::At(origin),
         }
     }
 }
@@ -2496,21 +2504,150 @@ mod tests {
             }
 
             #[test]
-            fn unsupported_visual_inner_quotes_clear_the_prefix_without_editing()
-             {
-                for quote in ['\'', '"'] {
-                    let mut field = FakeField::from_marked_text("a|bc");
+            fn visual_inner_quote_selects_the_contents_without_delimiters() {
+                check_visual_steps(
+                    r#"a "b|ar" z"#,
+                    &[("i\"", r#"a "|bar|" z"#, 3, 5)],
+                );
+                check_visual_steps(
+                    "a 'b|ar' z",
+                    &[("i'", "a '|bar|' z", 3, 5)],
+                );
+                check_visual_steps(
+                    "a “b|😀r” z",
+                    &[("i\"", "a “|b😀r|” z", 3, 6)],
+                );
+            }
+
+            #[test]
+            fn visual_inner_quote_moves_the_anchor_of_a_forward_selection() {
+                check_visual_steps(
+                    r#"a "b|ar" z"#,
+                    &[
+                        ("l", r#"a "b|ar|" z"#, 4, 5),
+                        ("i\"", r#"a "|bar|" z"#, 3, 5),
+                    ],
+                );
+                check_visual_steps(
+                    "a 'b|ar' z",
+                    &[("l", "a 'b|ar|' z", 4, 5), ("i'", "a '|bar|' z", 3, 5)],
+                );
+            }
+
+            #[test]
+            fn visual_inner_quote_preserves_a_backward_selection() {
+                check_visual_steps(
+                    r#"a "b|ar" z"#,
+                    &[
+                        ("h", r#"a "|ba|r" z"#, 4, 3),
+                        ("i\"", r#"a "|bar|" z"#, 5, 3),
+                    ],
+                );
+                check_visual_steps(
+                    "a 'b|ar' z",
+                    &[("h", "a '|ba|r' z", 4, 3), ("i'", "a '|bar|' z", 5, 3)],
+                );
+            }
+
+            #[test]
+            fn repeated_visual_inner_quote_includes_the_delimiters() {
+                check_visual_steps(
+                    r#"a "b|ar" z"#,
+                    &[
+                        ("i\"", r#"a "|bar|" z"#, 3, 5),
+                        ("i\"", r#"a |"bar"| z"#, 2, 6),
+                    ],
+                );
+                check_visual_steps(
+                    "a 'b|ar' z",
+                    &[("i'", "a '|bar|' z", 3, 5), ("i'", "a |'bar'| z", 2, 6)],
+                );
+            }
+
+            #[test]
+            fn repeated_visual_inner_quote_keeps_backward_direction() {
+                check_visual_steps(
+                    r#"a "b|ar" z"#,
+                    &[
+                        ("h", r#"a "|ba|r" z"#, 4, 3),
+                        ("i\"", r#"a "|bar|" z"#, 5, 3),
+                        ("i\"", r#"a |"bar"| z"#, 6, 2),
+                    ],
+                );
+            }
+
+            #[test]
+            fn visual_inner_quote_recognizes_manually_selected_contents() {
+                check_visual_steps(
+                    "a 'ba|r' z",
+                    &[("2h", "a '|bar|' z", 5, 3), ("i'", "a |'bar'| z", 6, 2)],
+                );
+            }
+
+            #[test]
+            fn counted_visual_inner_quote_includes_only_the_pair() {
+                check_visual_steps(
+                    r#"a "b|ar" z"#,
+                    &[("2i\"", r#"a |"bar"| z"#, 2, 6)],
+                );
+                check_visual_steps(
+                    "a 'b|ar' z",
+                    &[("h", "a '|ba|r' z", 4, 3), ("2i'", "a |'bar'| z", 6, 2)],
+                );
+            }
+
+            #[test]
+            fn visual_inner_quote_preserves_multiline_selections() {
+                for (before, motion, quote) in [
+                    ("a \"b|ar\"\na \"baz\"", 'j', '"'),
+                    ("a 'bar'\na 'b|az'", 'k', '\''),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+                    let moved = field.type_char(&mut session, 2, motion);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, moved.update);
+                    let completed = fulfill_one(&mut session, &mut field, plan);
+                    assert_eq!(completed.failure, None);
+                    let selected = field.marked_text();
+
+                    type_visual_prefix(&mut session, &mut field, 3, "i");
+                    let response = field.type_char(&mut session, 4, quote);
+                    let missed =
+                        fulfill_one(&mut session, &mut field, response.update);
+
+                    assert_eq!(missed.failure, None);
+                    assert!(missed.requests.is_empty());
+                    assert_eq!(missed.ui_state, completed.ui_state);
+                    assert_eq!(field.marked_text(), selected);
+                }
+            }
+
+            #[test]
+            fn missing_visual_inner_quote_keeps_the_selection_after_snapshot() {
+                for (quote, before) in [
+                    ('\'', "a|bc"),
+                    ('"', "a|bc"),
+                    ('\'', "a 'b|ar\nz'"),
+                    ('"', "a \"b|ar\nz\""),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
                     let mut session = enter_visual(&mut field);
                     let initial = session.ui_state();
+                    let selected = field.marked_text();
 
                     type_visual_prefix(&mut session, &mut field, 2, "i");
                     let response = field.type_char(&mut session, 3, quote);
-
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
-                    assert_eq!(response.update.failure, None);
-                    assert!(response.update.requests.is_empty());
-                    assert_eq!(response.update.ui_state, initial);
-                    assert_eq!(field.marked_text(), "a|b|c");
+                    assert!(response.update.ui_state.pending_input.is_empty());
+
+                    let missed =
+                        fulfill_one(&mut session, &mut field, response.update);
+
+                    assert_eq!(missed.failure, None);
+                    assert!(missed.requests.is_empty());
+                    assert_eq!(missed.ui_state, initial);
+                    assert_eq!(field.marked_text(), selected);
                 }
             }
 

@@ -295,6 +295,22 @@ pub(crate) enum TextObjectSearch {
     Extend(VisualSelection),
 }
 
+impl TextObjectSearch {
+    fn is_forward(self) -> bool {
+        match self {
+            Self::At(_) => true,
+            Self::Extend(selection) => selection.is_forward_selection(),
+        }
+    }
+
+    fn origin(self) -> Utf16Offset {
+        match self {
+            Self::At(position) => position,
+            Self::Extend(selection) => selection.cursor(),
+        }
+    }
+}
+
 pub(crate) fn chars_under_cursor_range(
     text: &[u16],
     origin: Utf16Offset,
@@ -378,11 +394,12 @@ pub(super) fn characterwise_range(
     lower..end
 }
 
-/// Returns the characterwise, end-exclusive object range in UTF-16 units.
+/// Resolve an inner quote on one logical line. The UTF-16 end is exclusive.
 /// An empty pair can yield a zero-length range. No matching pair yields None.
+/// In the examples below, | marks the caret and brackets mark selected text.
 pub(crate) fn inner_quote_range(
     text: &[u16],
-    origin: Utf16Offset,
+    search: TextObjectSearch,
     text_object: QuoteTextObject,
     count: usize,
 ) -> Result<Option<MotionRange>, WordMotionError> {
@@ -390,15 +407,31 @@ pub(crate) fn inner_quote_range(
         return Err(WordMotionError::InvalidCount);
     }
 
-    // If the count is > 1, then we include the quotes in the range.
-    let include_quotes = count > 1;
+    // The active cursor chooses the pair. For a backward selection of
+    // "[bar]", the cursor is on b, but the rightmost grapheme is still r.
+    let origin = search.origin();
+    let right = match search {
+        TextObjectSearch::At(position) => position,
+        TextObjectSearch::Extend(selection) => selection.end(),
+    };
 
-    let mut cursor = GraphemeCursor::at(text, origin)?.current_line_only();
+    let mut cursor = GraphemeCursor::at(text, right)?.current_line_only();
+    // Save the boundary just after r so we can check for an exact match later.
+    let after_end = cursor.next_boundary();
+
+    // If the left edge precedes this line, the selection spans multiple lines.
     cursor.move_to_line_start();
+    if let TextObjectSearch::Extend(selection) = search
+        && selection.start() < cursor.position()
+    {
+        return Ok(None);
+    }
 
+    // Scan from the start so we know which quotes open and close each pair.
+    // In "a\"b" “c”, the escaped quote is text and “ must close with ”.
     let mut delimiters = Vec::new();
     let mut closing = None;
-    let mut backslash_escaped = false; // track the backslashes before the char
+    let mut backslash_escaped = false;
 
     while let Some(grapheme) = cursor.current() {
         let ch = grapheme.first_char();
@@ -415,24 +448,28 @@ pub(crate) fn inner_quote_range(
             }
         }
 
+        // An odd number of consecutive backslashes escapes the next quote.
         backslash_escaped = ch == '\\' && !backslash_escaped;
         cursor.advance();
     }
 
+    // First try complete pairs. Either delimiter belongs to its pair.
+    // "one" "t|wo"  ->  "one" "[two]"
     let (pairs, _) = delimiters.as_chunks::<2>();
-
     let selected = pairs
         .iter()
         .find(|&&[start, end]| {
             (start.offset()..=end.offset()).contains(&origin)
         })
         .or_else(|| {
-            // Between quoted strings, use the quotes on either side of the caret.
+            // Between pairs, use the two neighboring delimiters.
+            // "one" a|nd "two"  ->  "one"[ and ]"two"
             delimiters.array_windows::<2>().find(|&&[start, end]| {
                 start.offset() < origin && origin < end.offset()
             })
         })
-        // Fallback to the first real pair
+        // Before the first pair, look ahead. After the last pair, give up.
+        // |say "one"  ->  say "[one]"
         .or_else(|| {
             pairs.first().filter(|&&[start, _]| origin < start.offset())
         });
@@ -441,6 +478,18 @@ pub(crate) fn inner_quote_range(
         return Ok(None);
     };
 
+    // Both edges must touch the delimiters for a repeat to include them.
+    // "b[ar]"  ->  "[bar]"  ->  ["bar"]
+    // A count of two goes straight to ["bar"].
+    let already_selected = matches!(
+        search,
+        TextObjectSearch::Extend(selection)
+            if selection.start() == start.end_offset()
+                && after_end == Some(end.offset().as_usize())
+    );
+    let include_quotes = count > 1 || already_selected;
+
+    // Use whole graphemes so combining marks stay with their quotes.
     let (origin, destination) = if include_quotes {
         (start.offset(), end.end_offset())
     } else {
@@ -465,12 +514,8 @@ pub(crate) fn inner_word_range(
         return Err(WordMotionError::InvalidCount);
     }
 
-    let (origin, forward) = match search {
-        TextObjectSearch::At(position) => (position, true),
-        TextObjectSearch::Extend(selection) => {
-            (selection.cursor(), selection.is_forward_selection())
-        }
-    };
+    let origin = search.origin();
+    let forward = search.is_forward();
 
     let mut cursor = GraphemeCursor::at(text, origin)?;
 
@@ -1384,6 +1429,7 @@ mod tests {
 
     mod inner_quote_range {
         use super::*;
+        use TextObjectSearch::At;
 
         #[test]
         fn keeps_combining_marks_with_both_quote_delimiters() {
@@ -1394,8 +1440,8 @@ mod tests {
             let origin = Utf16Offset(3);
             let quote = QuoteTextObject::DoubleQuote;
 
-            let inner = inner_quote_range(&text, origin, quote, 1);
-            let quoted = inner_quote_range(&text, origin, quote, 2);
+            let inner = inner_quote_range(&text, At(origin), quote, 1);
+            let quoted = inner_quote_range(&text, At(origin), quote, 2);
 
             assert_eq!(inner, Ok(Some(motion_range(3, 4, Exclusive))));
             assert_eq!(quoted, Ok(Some(motion_range(1, 6, Exclusive))));
@@ -1420,7 +1466,7 @@ mod tests {
 
                     let result = inner_quote_range(
                         &text,
-                        origin,
+                        At(origin),
                         QuoteTextObject::$pair,
                         $count,
                     );
@@ -1543,7 +1589,7 @@ mod tests {
             ] {
                 let result = inner_quote_range(
                     &text,
-                    Utf16Offset(origin),
+                    At(Utf16Offset(origin)),
                     QuoteTextObject::DoubleQuote,
                     count,
                 );
