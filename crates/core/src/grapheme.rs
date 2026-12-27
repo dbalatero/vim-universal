@@ -153,6 +153,93 @@ impl<'text> GraphemeCursor<'text> {
             })
     }
 
+    pub(crate) fn move_to_line_start(&mut self) {
+        self.move_to_column(0);
+    }
+
+    pub(crate) fn move_to_line_end(&mut self) {
+        self.move_to_column(self.line_grapheme_boundaries.len() - 1);
+    }
+
+    pub(crate) fn move_to_column(&mut self, column: usize) {
+        self.column = column.min(self.line_grapheme_boundaries.len() - 1);
+    }
+
+    pub(crate) fn move_up(&mut self, count: usize) -> bool {
+        if self.current_line_only || count == 0 {
+            return false;
+        }
+
+        let Some(mut destination) = self.previous_line_end() else {
+            return false;
+        };
+
+        for _ in 1..count {
+            let line = logical_line_range(self.text.0, destination);
+
+            let Some(previous) = self.previous_line_end_before(line.start)
+            else {
+                break;
+            };
+
+            destination = previous;
+        }
+
+        Self::collect_line_boundaries(
+            self.text,
+            destination,
+            &mut self.line_grapheme_boundaries,
+        );
+
+        self.column = 0;
+
+        true
+    }
+
+    pub(crate) fn move_down(&mut self, count: usize) -> bool {
+        if self.current_line_only || count == 0 {
+            return false;
+        }
+
+        let Some(mut destination) = self.next_line_start() else {
+            return false;
+        };
+
+        for _ in 1..count {
+            let line = logical_line_range(self.text.0, destination);
+
+            let Some(next) = self.next_line_start_after(line.end) else {
+                break;
+            };
+
+            destination = next;
+        }
+
+        Self::collect_line_boundaries(
+            self.text,
+            destination,
+            &mut self.line_grapheme_boundaries,
+        );
+
+        self.column = 0;
+
+        true
+    }
+
+    fn next_line_start_after(&self, end: usize) -> Option<usize> {
+        if end == self.text.0.len() {
+            return None;
+        }
+
+        let width = if self.text.0[end..].starts_with(&CRLF) {
+            2
+        } else {
+            1
+        };
+
+        Some(end + width)
+    }
+
     pub(crate) fn current(&self) -> Option<Grapheme<'text>> {
         let start = self.line_grapheme_boundaries[self.column];
         let end = self.next_boundary()?;
@@ -207,22 +294,16 @@ impl<'text> GraphemeCursor<'text> {
     fn next_line_start(&self) -> Option<usize> {
         let end = self.line_grapheme_boundaries.last().copied()?;
 
-        if end == self.text.0.len() {
-            return None;
-        }
-
-        let width = if self.text.0[end..].starts_with(&CRLF) {
-            2
-        } else {
-            1
-        };
-
-        Some(end + width)
+        self.next_line_start_after(end)
     }
 
     fn previous_line_end(&self) -> Option<usize> {
         let start = self.line_grapheme_boundaries.first().copied()?;
 
+        self.previous_line_end_before(start)
+    }
+
+    fn previous_line_end_before(&self, start: usize) -> Option<usize> {
         if start == 0 {
             return None;
         }
@@ -449,6 +530,79 @@ mod tests {
             assert_cursor(&cursor, 6, 2, Some("b"));
             assert_eq!(cursor.prev_boundary(), Some(4));
             assert_eq!(cursor.next_boundary(), Some(7));
+        }
+
+        mod line_navigation {
+            use super::*;
+
+            #[test]
+            fn columns_count_graphemes_and_clamp_at_the_line_ending() {
+                let text: Vec<u16> = "x\na😀b\r\nc".encode_utf16().collect();
+                let mut cursor =
+                    GraphemeCursor::at(&text, Utf16Offset(3)).unwrap();
+
+                cursor.move_to_line_start();
+                assert_cursor(&cursor, 2, 0, Some("a"));
+
+                cursor.move_to_column(2);
+                assert_cursor(&cursor, 5, 2, Some("b"));
+
+                cursor.move_to_line_end();
+                assert_cursor(&cursor, 6, 3, Some("\r\n"));
+
+                cursor.move_to_column(usize::MAX);
+                assert_cursor(&cursor, 6, 3, Some("\r\n"));
+            }
+
+            #[test]
+            fn counted_moves_cross_mixed_line_endings_and_reset_the_column() {
+                let text: Vec<u16> = "ab\n😀\r\n\rcd".encode_utf16().collect();
+                let mut cursor =
+                    GraphemeCursor::at(&text, Utf16Offset(1)).unwrap();
+
+                assert!(cursor.move_down(3));
+                assert_cursor(&cursor, 8, 0, Some("c"));
+
+                cursor.move_to_column(1);
+                assert!(cursor.move_up(2));
+                assert_cursor(&cursor, 3, 0, Some("😀"));
+
+                assert!(cursor.move_down(1));
+                cursor.move_to_column(9);
+                assert_cursor(&cursor, 7, 0, Some("\r"));
+            }
+
+            #[test]
+            fn oversized_counts_stop_at_the_first_or_last_available_line() {
+                let text: Vec<u16> = "a\nb\r\n".encode_utf16().collect();
+                let mut cursor =
+                    GraphemeCursor::at(&text, Utf16Offset(2)).unwrap();
+
+                assert!(cursor.move_down(9));
+                assert!(!cursor.move_down(1));
+                assert_cursor(&cursor, 5, 0, None);
+
+                assert!(cursor.move_up(9));
+                assert!(!cursor.move_up(1));
+                assert_cursor(&cursor, 0, 0, Some("a"));
+            }
+
+            #[test]
+            fn zero_count_and_line_restriction_preserve_the_cursor() {
+                let text: Vec<u16> = "a\nbc\nd".encode_utf16().collect();
+                let mut cursor =
+                    GraphemeCursor::at(&text, Utf16Offset(3)).unwrap();
+
+                assert!(!cursor.move_up(0));
+                assert!(!cursor.move_down(0));
+                assert_cursor(&cursor, 3, 1, Some("c"));
+
+                let mut restricted = cursor.current_line_only();
+
+                assert!(!restricted.move_up(1));
+                assert!(!restricted.move_down(1));
+                assert_cursor(&restricted, 3, 1, Some("c"));
+            }
         }
 
         mod traversal {

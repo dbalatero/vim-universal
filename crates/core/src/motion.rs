@@ -973,20 +973,6 @@ pub(crate) enum PreferredColumn {
     EndOfLine,
 }
 
-impl PreferredColumn {
-    fn offset(&self, line: &[u16], policy: CursorPolicy) -> usize {
-        match self {
-            Self::Column(column) => {
-                offset_at_grapheme_column(line, *column, policy)
-            }
-            Self::EndOfLine => match policy {
-                CursorPolicy::OnCharacter => last_grapheme_start(line),
-                CursorPolicy::AllowPastEnd => line.len(),
-            },
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LineMotion {
     Left,  // h
@@ -1061,11 +1047,12 @@ pub(crate) fn line_motion_range(
         return Err(LineMotionError::InvalidCount);
     }
 
-    let mut cursor = GraphemeCursor::at(text, origin)?.current_line_only();
-    let origin_index = origin.0 as usize;
+    let mut cursor = GraphemeCursor::at(text, origin)?;
 
     match motion {
         LineMotion::Left => {
+            cursor = cursor.current_line_only();
+
             for _ in 0..count {
                 if !cursor.retreat() {
                     break;
@@ -1079,6 +1066,8 @@ pub(crate) fn line_motion_range(
             }))
         }
         LineMotion::Right => {
+            cursor = cursor.current_line_only();
+
             for _ in 0..count {
                 if !cursor.advance() {
                     break;
@@ -1099,19 +1088,17 @@ pub(crate) fn line_motion_range(
             }))
         }
         LineMotion::Start => {
-            let line = logical_line_range(text, origin_index);
-            let destination = line.start;
+            cursor = cursor.current_line_only();
+            cursor.move_to_line_start();
 
             Ok(Some(MotionRange {
                 origin,
-                destination: Utf16Offset(destination as u64),
+                destination: cursor.position(),
                 kind: MotionRangeKind::char_exclusive(),
             }))
         }
         LineMotion::End => {
-            let mut line = logical_line_range(text, origin_index);
-
-            if count > 1 && line.end == text.len() {
+            if count > 1 && !cursor.move_down(count - 1) {
                 return Ok(Some(MotionRange {
                     origin,
                     destination: origin,
@@ -1119,103 +1106,51 @@ pub(crate) fn line_motion_range(
                 }));
             }
 
-            // For count > 1, walk through the next lines until we've found
-            // the line to move to.
-            for _ in 1..count {
-                if line.end == text.len() {
-                    // don't have enough lines to fully do `count` times
-                    break;
-                }
+            cursor = cursor.current_line_only();
+            cursor.move_to_line_end();
 
-                line =
-                    logical_line_range(text, next_line_start(text, line.end));
+            if cursor_policy == CursorPolicy::OnCharacter {
+                cursor.retreat();
             }
-
-            let destination = line.start
-                + PreferredColumn::EndOfLine.offset(&text[line], cursor_policy);
 
             Ok(Some(MotionRange {
                 origin,
-                destination: Utf16Offset(destination as u64),
+                destination: cursor.position(),
                 kind: MotionRangeKind::char_inclusive(),
             }))
         }
-        LineMotion::Up => {
-            // Find our way back by `count` lines
-            let origin_line = logical_line_range(text, origin_index);
-            if origin_line.start == 0 {
+        LineMotion::Up | LineMotion::Down => {
+            let column = preferred_column
+                .unwrap_or(PreferredColumn::Column(cursor.column()));
+
+            let moved = if motion == LineMotion::Up {
+                cursor.move_up(count)
+            } else {
+                cursor.move_down(count)
+            };
+
+            if !moved {
                 return Ok(None);
             }
 
-            let mut current = origin_line.clone();
+            cursor = cursor.current_line_only();
 
-            for _ in 0..count {
-                if current.start == 0 {
-                    break;
+            match column {
+                PreferredColumn::Column(column) => {
+                    cursor.move_to_column(column)
                 }
-
-                let ending_width = if text[..current.start].ends_with(&CRLF) {
-                    2
-                } else {
-                    1
-                };
-
-                current =
-                    logical_line_range(text, current.start - ending_width);
+                PreferredColumn::EndOfLine => cursor.move_to_line_end(),
             }
 
-            let column = match preferred_column {
-                Some(column) => column,
-                None => PreferredColumn::Column(caret_grapheme_column(
-                    text, origin,
-                )?),
-            };
-
-            let caret =
-                current.start + column.offset(&text[current], cursor_policy);
+            if cursor_policy == CursorPolicy::OnCharacter
+                && cursor.current().is_none()
+            {
+                cursor.retreat();
+            }
 
             Ok(Some(MotionRange {
                 origin,
-                destination: Utf16Offset(caret as u64),
-                kind: MotionRangeKind::Linewise,
-            }))
-        }
-        LineMotion::Down => {
-            // Find our way down by `count` lines
-            let origin_line = logical_line_range(text, origin_index);
-            if origin_line.end == text.len() {
-                return Ok(None);
-            }
-
-            let mut current = origin_line.clone();
-
-            for _ in 0..count {
-                if current.end == text.len() {
-                    break;
-                }
-
-                let ending_width = if text[current.end..].starts_with(&CRLF) {
-                    2
-                } else {
-                    1
-                };
-
-                current = logical_line_range(text, current.end + ending_width);
-            }
-
-            let column = match preferred_column {
-                Some(column) => column,
-                None => PreferredColumn::Column(caret_grapheme_column(
-                    text, origin,
-                )?),
-            };
-
-            let caret =
-                current.start + column.offset(&text[current], cursor_policy);
-
-            Ok(Some(MotionRange {
-                origin,
-                destination: Utf16Offset(caret as u64),
+                destination: cursor.position(),
                 kind: MotionRangeKind::Linewise,
             }))
         }
@@ -2340,6 +2275,33 @@ mod tests {
             );
 
             assert_eq!(result, Ok(Some(motion_range(0, 1, Inclusive))));
+        }
+
+        #[test]
+        fn end_never_retreats_across_an_empty_destination_line() {
+            for (input, origin, count, destination) in [
+                ("abc\n\nxyz", 4, 1, 4),
+                ("abc\n\nxyz", 0, 2, 4),
+                ("abc\r\n\r\nxyz", 1, 2, 5),
+                ("abc\r\n", 0, 2, 5),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+
+                let result = line_motion_range(
+                    &text,
+                    Utf16Offset(origin),
+                    LineMotion::End,
+                    count,
+                    None,
+                    CursorPolicy::OnCharacter,
+                );
+
+                assert_eq!(
+                    result,
+                    Ok(Some(motion_range(origin, destination, Inclusive))),
+                    "{count}$ on {input:?} at offset {origin}"
+                );
+            }
         }
 
         #[test]
