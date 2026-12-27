@@ -43,6 +43,14 @@ pub(super) enum PendingFieldRequest {
         mode_after_deletion: Mode,
         caret_after_deletion: Option<Utf16Offset>,
     },
+    Replacement {
+        operation_id: OperationId,
+        expected_text: Vec<u16>,
+        /// Host caret immediately after the inserted text.
+        expected_caret: Utf16Offset,
+        /// Vim caret to request once the host edit is verified.
+        caret_after_replacement: Utf16Offset,
+    },
     HistoryStep {
         operation_id: OperationId,
     },
@@ -82,6 +90,7 @@ impl FieldExecutionState {
             PendingFieldRequest::Snapshot { operation_id, .. }
             | PendingFieldRequest::SelectionChange { operation_id, .. }
             | PendingFieldRequest::Deletion { operation_id, .. }
+            | PendingFieldRequest::Replacement { operation_id, .. }
             | PendingFieldRequest::HistoryStep { operation_id }
             | PendingFieldRequest::InputDelivery { operation_id } => {
                 Some(*operation_id)

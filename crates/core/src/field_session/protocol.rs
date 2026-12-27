@@ -224,6 +224,15 @@ pub(crate) enum PlatformRequest {
         start: Utf16Offset,
         length: u64,
     },
+    /// Replace `length` UTF-16 units at `start` with the supplied UTF-16 text.
+    /// The replacement may be shorter or longer than the original range.
+    ReplaceRange {
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+        start: Utf16Offset,
+        length: u64,
+        replacement: Vec<u16>,
+    },
     DiscardInputs {
         session_id: FieldSessionId,
         input_ids: Vec<InputId>,
@@ -260,6 +269,13 @@ pub struct FieldSnapshotReply<'text> {
 
 /// Readback after the adapter has finished its deletion attempt.
 pub struct DeletionReply<'text> {
+    pub session_id: FieldSessionId,
+    pub operation_id: OperationId,
+    pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
+}
+
+/// Observed text and selection after the adapter's replacement attempt.
+pub struct ReplacementReply<'text> {
     pub session_id: FieldSessionId,
     pub operation_id: OperationId,
     pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
@@ -335,6 +351,9 @@ pub enum FieldSessionFailure {
 
     /// The observed text or selection differs from the planned deletion.
     DeletionReadbackMismatch,
+
+    /// The observed text or selection differs from the planned replacement.
+    ReplacementReadbackMismatch,
 
     /// The attempt finished, but the adapter could not obtain usable
     /// readback, so Rust cannot verify the resulting text and selection.

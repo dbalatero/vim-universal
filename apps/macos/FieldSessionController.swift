@@ -426,6 +426,9 @@ public final class FieldSessionController {
                     }
 
                     pendingUpdates.append(update)
+                case .replaceRange:
+                    // Rust keeps replacement gated until host execution is ready.
+                    throw SessionError.unsupportedReplaceRange
                 case .discardInputs(_, let inputIds):
                     for inputId in inputIds {
                         field.retainedEvents.removeValue(forKey: inputId)

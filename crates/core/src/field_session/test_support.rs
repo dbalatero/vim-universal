@@ -215,6 +215,25 @@ impl FakeField {
                     readback: Ok(self.snapshot()),
                 })
             }
+            PlatformRequest::ReplaceRange {
+                session_id,
+                operation_id,
+                start,
+                length,
+                replacement,
+            } => {
+                assert_eq!(session_id, session.id);
+                let start = usize::try_from(start.0).unwrap();
+                let length = usize::try_from(length).unwrap();
+                self.selection = start..start + length;
+                self.replace_selection(&replacement);
+
+                session.handle_replacement_reply(ReplacementReply {
+                    session_id,
+                    operation_id,
+                    readback: Ok(self.snapshot()),
+                })
+            }
             PlatformRequest::DiscardInputs {
                 session_id,
                 input_ids,
