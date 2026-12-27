@@ -63,3 +63,6 @@ check: build
 # Force regeneration of Rust editor helpers and project metadata.
 editor-setup:
     python3 tools/rust/editor_setup.py --force
+
+doc-review doc:
+    npx @henryavila/mdprobe "{{doc}}"
