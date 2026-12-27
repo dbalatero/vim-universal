@@ -52,6 +52,10 @@ impl<'text> Grapheme<'text> {
         self.offset
     }
 
+    pub(crate) fn end_offset(&self) -> Utf16Offset {
+        Utf16Offset(self.offset.0 + self.width() as u64)
+    }
+
     pub(crate) fn text(&self) -> &'text [u16] {
         self.text.0
     }
