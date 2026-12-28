@@ -10,4 +10,5 @@ mod key;
 mod motion;
 mod normal_entry;
 mod pending_command;
+mod registers;
 mod user_facing_notice;
