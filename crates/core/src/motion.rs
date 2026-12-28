@@ -100,6 +100,15 @@ pub(crate) struct MotionRange {
     pub(crate) kind: MotionRangeKind,
 }
 
+/// Both ranges use half-open UTF-16 offsets in the original snapshot.
+pub(crate) struct DeletionPlan {
+    /// Text the host removes, including any necessary line separator.
+    pub(crate) delete_range: Range<usize>,
+    /// Text to save, including indentation preserved by a linewise change.
+    pub(crate) register_range: Range<usize>,
+    pub(crate) caret_after_deletion: Option<Utf16Offset>,
+}
+
 fn is_blank(unit: u16) -> bool {
     unit == u16::from(b' ') || unit == u16::from(b'\t')
 }

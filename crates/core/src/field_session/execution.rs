@@ -2,6 +2,7 @@ use super::protocol::{Mode, OperationId};
 use crate::field_session::protocol::VisualSelection;
 use crate::grapheme::Utf16Offset;
 use crate::pending_command::VimCommand;
+use crate::registers::{RegisterOperation, RegisterTarget, RegisterValue};
 
 #[derive(Clone, Copy)]
 pub(super) enum FieldOperationPurpose {
@@ -19,6 +20,12 @@ impl InFlightOperation {
     pub(super) fn suspend_input(&mut self) {
         self.input_suspended = true;
     }
+}
+
+pub(super) struct PendingRegisterWrite {
+    pub(super) target: RegisterTarget,
+    pub(super) operation: RegisterOperation,
+    pub(super) value: RegisterValue,
 }
 
 pub(super) enum PendingFieldRequest {
@@ -42,6 +49,7 @@ pub(super) enum PendingFieldRequest {
         expected_caret: Utf16Offset,
         mode_after_deletion: Mode,
         caret_after_deletion: Option<Utf16Offset>,
+        register_write: PendingRegisterWrite,
     },
     Replacement {
         operation_id: OperationId,

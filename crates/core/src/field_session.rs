@@ -13,16 +13,16 @@ use protocol::{
     SelectionChangeReply, UiState,
 };
 use std::collections::VecDeque;
-use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
+use crate::field_session::execution::PendingRegisterWrite;
 use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{GraphemeCursor, Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
 use crate::motion::{
-    CursorPolicy, MotionRange, MotionRangeKind, PreferredColumn,
+    CursorPolicy, DeletionPlan, MotionRange, MotionRangeKind, PreferredColumn,
     TextObjectSearch, WordEndSearch, WordForwardSearch, caret_grapheme_column,
     characterwise_range, chars_under_cursor_range, current_lines_range,
     find_char_position, inner_quote_range, inner_word_range, line_motion_range,
@@ -33,6 +33,9 @@ use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
     OperatorTarget, PendingCommand, VimCommand, VimMotion, VimOperator,
     VimParseResult,
+};
+use crate::registers::{
+    RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue, Registers,
 };
 use crate::user_facing_notice::{
     UserFacingError, UserFacingNotice, UserFacingWarning,
@@ -749,6 +752,7 @@ impl FieldSession {
     pub fn handle_deletion_reply(
         &mut self,
         reply: DeletionReply<'_>,
+        registers: &mut Registers,
     ) -> FieldSessionUpdate {
         let Some(PendingFieldRequest::Deletion {
             operation_id,
@@ -756,6 +760,7 @@ impl FieldSession {
             expected_caret,
             mode_after_deletion,
             caret_after_deletion,
+            ..
         }) = self.execution.pending_request()
         else {
             return self.empty_update();
@@ -773,23 +778,32 @@ impl FieldSession {
             {
                 self.mode = *mode_after_deletion;
 
-                if let Some(target) = *caret_after_deletion
-                    && target != *expected_caret
-                {
-                    let request = self.request_selection_change(
+                let correction = caret_after_deletion
+                    .filter(|target| target != expected_caret);
+
+                let next = correction.map(|target| {
+                    self.prepare_selection_change(
                         self.mode,
                         target,
                         0,
                         snapshot.text(),
-                    );
+                    )
+                });
 
-                    return FieldSessionUpdate {
-                        requests: vec![request],
-                        ..self.empty_update()
+                return self.complete_request(next, |previous| {
+                    let PendingFieldRequest::Deletion {
+                        register_write, ..
+                    } = previous
+                    else {
+                        unreachable!("verified deletion must still be pending");
                     };
-                }
 
-                return self.finish_operation();
+                    registers.write(
+                        register_write.target,
+                        register_write.operation,
+                        register_write.value,
+                    );
+                });
             }
             Ok(_) => FieldSessionFailure::DeletionReadbackMismatch,
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -821,6 +835,30 @@ impl FieldSession {
             session_id: self.id,
             input_ids,
         })
+    }
+
+    fn complete_request(
+        &mut self,
+        next: Option<(PendingFieldRequest, PlatformRequest)>,
+        on_complete: impl FnOnce(PendingFieldRequest),
+    ) -> FieldSessionUpdate {
+        let (pending, request) = next.unzip();
+
+        let previous = self
+            .execution
+            .transition_to(pending)
+            .expect("completing a request requires a pending request");
+
+        on_complete(previous);
+
+        if let Some(request) = request {
+            return FieldSessionUpdate {
+                requests: vec![request],
+                ..self.empty_update()
+            };
+        }
+
+        return self.drain_queued_inputs();
     }
 
     fn finish_operation(&mut self) -> FieldSessionUpdate {
@@ -1128,9 +1166,9 @@ impl FieldSession {
         target: &OperatorTarget,
     ) -> FieldSessionUpdate {
         let text = snapshot.text();
-        let mode = match operator {
-            VimOperator::Change => Mode::Insert,
-            VimOperator::Delete => Mode::Normal,
+        let (mode, operation) = match operator {
+            VimOperator::Change => (Mode::Insert, RegisterOperation::Change),
+            VimOperator::Delete => (Mode::Normal, RegisterOperation::Delete),
             VimOperator::Replace(_) => {
                 unreachable!("replacement bypasses deletion handling")
             }
@@ -1141,11 +1179,11 @@ impl FieldSession {
             OperatorTarget::Selection => range,
         };
 
-        let (deletion, caret) =
-            Self::plan_operator_deletion(text, range, operator);
+        let style = RegisterStyle::from(&range.kind);
+        let plan = Self::plan_operator_deletion(text, range, operator);
 
-        let request = if deletion.is_empty() {
-            if let Some(position) = caret
+        let request = if plan.delete_range.is_empty() {
+            if let Some(position) = plan.caret_after_deletion
                 && position.0 != snapshot.selection().start()
             {
                 self.request_selection_change(mode, position, 0, text)
@@ -1154,7 +1192,16 @@ impl FieldSession {
                 return self.finish_operation();
             }
         } else {
-            self.request_delete_range(text, deletion, mode, caret)
+            let register_write = PendingRegisterWrite {
+                target: RegisterTarget::Default,
+                operation,
+                value: RegisterValue {
+                    text: text[plan.register_range.clone()].to_vec(),
+                    style,
+                },
+            };
+
+            self.request_delete_range(text, plan, mode, register_write)
         };
 
         FieldSessionUpdate {
@@ -1167,7 +1214,7 @@ impl FieldSession {
         text: &[u16],
         range: MotionRange,
         operator: &VimOperator,
-    ) -> (Range<usize>, Option<Utf16Offset>) {
+    ) -> DeletionPlan {
         match range.kind {
             MotionRangeKind::Characterwise(endpoint) => {
                 let deletion = characterwise_range(
@@ -1184,55 +1231,48 @@ impl FieldSession {
                     }
                 };
 
-                if deletion.is_empty() {
-                    let caret_after_deletion = Some(range.origin);
-                    return (deletion, caret_after_deletion);
-                }
-
-                // Deleting through the end of a line leaves the caret just past
-                // the surviving text. In Normal mode, move it onto the last
-                // grapheme if the line still has one.
-                if matches!(operator, VimOperator::Delete)
-                    && !deletion.is_empty()
+                let caret_after_deletion = if deletion.is_empty() {
+                    Some(range.origin)
+                } else if matches!(operator, VimOperator::Delete)
                     && ends_at_line_end
                 {
                     let line_start =
                         logical_line_range(text, deletion.start).start;
                     let surviving_prefix = &text[line_start..deletion.start];
 
-                    let caret_after_deletion = GraphemeClusterSegmenter::new()
+                    GraphemeClusterSegmenter::new()
                         .segment_utf16(surviving_prefix)
                         .take_while(|&offset| offset < surviving_prefix.len())
                         .last()
-                        .map(|offset| {
-                            Utf16Offset((line_start + offset) as u64)
-                        });
-
-                    (deletion, caret_after_deletion)
+                        .map(|offset| Utf16Offset((line_start + offset) as u64))
                 } else {
-                    (deletion, None)
+                    None
+                };
+
+                DeletionPlan {
+                    delete_range: deletion.clone(),
+                    register_range: deletion,
+                    caret_after_deletion,
                 }
             }
-            MotionRangeKind::Linewise => {
-                let plan = match operator {
-                    VimOperator::Change => plan_line_change(text, &range),
-                    VimOperator::Delete => plan_line_deletion(text, &range),
-                    VimOperator::Replace(_) => {
-                        unreachable!("replacement bypasses deletion planning")
-                    }
-                };
-                (plan.range, Some(plan.caret_after_deletion))
-            }
+            MotionRangeKind::Linewise => match operator {
+                VimOperator::Change => plan_line_change(text, &range),
+                VimOperator::Delete => plan_line_deletion(text, &range),
+                VimOperator::Replace(_) => {
+                    unreachable!("replacement bypasses deletion planning")
+                }
+            },
         }
     }
 
     fn request_delete_range(
         &mut self,
         text: &[u16],
-        range: Range<usize>,
+        plan: DeletionPlan,
         mode_after_deletion: Mode,
-        caret_after_deletion: Option<Utf16Offset>,
+        register_write: PendingRegisterWrite,
     ) -> PlatformRequest {
+        let range = plan.delete_range;
         let operation_id = self.allocate_operation_id();
         let expected_text = [&text[..range.start], &text[range.end..]].concat();
 
@@ -1240,9 +1280,10 @@ impl FieldSession {
             .set_pending_request(PendingFieldRequest::Deletion {
                 operation_id,
                 expected_text,
+                register_write,
                 expected_caret: Utf16Offset(range.start as u64),
                 mode_after_deletion,
-                caret_after_deletion,
+                caret_after_deletion: plan.caret_after_deletion,
             });
 
         PlatformRequest::DeleteRange {
@@ -1260,24 +1301,42 @@ impl FieldSession {
         length: u64,
         planning_text: &[u16],
     ) -> PlatformRequest {
-        let operation_id = self.allocate_operation_id();
-
-        self.execution.set_pending_request(
-            PendingFieldRequest::SelectionChange {
-                operation_id,
-                mode_after_selection,
-                expected_start: start,
-                expected_length: length,
-                planning_text: planning_text.to_vec(),
-            },
+        let (pending, request) = self.prepare_selection_change(
+            mode_after_selection,
+            start,
+            length,
+            planning_text,
         );
 
-        PlatformRequest::SetSelection {
+        self.execution.set_pending_request(pending);
+        request
+    }
+
+    fn prepare_selection_change(
+        &mut self,
+        mode_after_selection: Mode,
+        start: Utf16Offset,
+        length: u64,
+        planning_text: &[u16],
+    ) -> (PendingFieldRequest, PlatformRequest) {
+        let operation_id = self.allocate_operation_id();
+
+        let pending = PendingFieldRequest::SelectionChange {
+            operation_id,
+            mode_after_selection,
+            expected_start: start,
+            expected_length: length,
+            planning_text: planning_text.to_vec(),
+        };
+
+        let request = PlatformRequest::SetSelection {
             session_id: self.id,
             operation_id,
             start,
             length,
-        }
+        };
+
+        (pending, request)
     }
 
     fn request_visual_selection(
@@ -2006,6 +2065,7 @@ mod tests {
         };
         use super::*;
         use crate::field_snapshot::FieldSnapshot;
+        use crate::registers::PutSource;
         use crate::user_facing_notice::UnsupportedCommand;
 
         #[test]
@@ -2032,6 +2092,20 @@ mod tests {
             // Explicit fake-harness precondition; native activation is VIM-36.
             session.mode = Mode::Normal;
             session
+        }
+
+        fn assert_unnamed_register(
+            field: &FakeField,
+            text: &str,
+            style: RegisterStyle,
+        ) {
+            assert_eq!(
+                field.registers.put_source(RegisterTarget::Default),
+                Some(PutSource::Local(RegisterValue {
+                    text: text.encode_utf16().collect(),
+                    style,
+                }))
+            );
         }
 
         fn begin_find(session: &mut FieldSession, first_input: u64) {
@@ -6101,6 +6175,17 @@ mod tests {
                 "unexpected cc requests: {:?}",
                 update.requests
             );
+            assert_eq!(
+                field.registers.put_source(RegisterTarget::Default),
+                None
+            );
+
+            let [deletion] = update.requests.try_into().unwrap();
+            let changed = field.fulfill(&mut session, deletion);
+
+            assert_eq!(changed.failure, None);
+            assert_eq!(field.marked_text(), "one\n  |\nthree");
+            assert_unnamed_register(&field, "  two", RegisterStyle::Linewise);
         }
 
         #[test]
@@ -6306,6 +6391,7 @@ mod tests {
             };
             let deleted = field.fulfill(&mut session, deletion);
             assert_eq!(field.marked_text(), "one|");
+            assert_unnamed_register(&field, "two", RegisterStyle::Linewise);
 
             let [
                 set_selection @ PlatformRequest::SetSelection {
@@ -6505,16 +6591,22 @@ mod tests {
                 (FieldSessionId(session_id.0 + 1), operation_id),
                 (session_id, OperationId(operation_id.0 + 1)),
             ] {
-                let ignored = session.handle_deletion_reply(DeletionReply {
-                    session_id: target,
-                    operation_id: operation,
-                    readback: Ok(field.snapshot()),
-                });
+                let ignored =
+                    field.reply_to_deletion(&mut session, target, operation);
                 assert_unchanged_update(&ignored);
+                assert_eq!(
+                    field.registers.put_source(RegisterTarget::Default),
+                    None
+                );
             }
 
             let resumed = field.fulfill(&mut session, deletion);
             assert_eq!(field.marked_text(), "|two three");
+            assert_unnamed_register(
+                &field,
+                "one ",
+                RegisterStyle::Characterwise,
+            );
             assert_eq!(resumed.failure, None);
             let [
                 discard,
@@ -6524,11 +6616,8 @@ mod tests {
                 panic!("expected a discard and a fresh snapshot for queued w");
             };
 
-            let duplicate = session.handle_deletion_reply(DeletionReply {
-                session_id,
-                operation_id,
-                readback: Ok(field.snapshot()),
-            });
+            let duplicate =
+                field.reply_to_deletion(&mut session, session_id, operation_id);
             assert_unchanged_update(&duplicate);
 
             field.execute(&mut session, discard);
@@ -6580,13 +6669,29 @@ mod tests {
                     Err(error) => Err(error),
                 };
 
-                let update = session.handle_deletion_reply(DeletionReply {
+                field.registers.write(
+                    RegisterTarget::Default,
+                    RegisterOperation::Delete,
+                    RegisterValue {
+                        text: "prior".encode_utf16().collect(),
+                        style: RegisterStyle::Characterwise,
+                    },
+                );
+
+                let reply = DeletionReply {
                     session_id,
                     operation_id,
                     readback,
-                });
+                };
+                let update =
+                    session.handle_deletion_reply(reply, &mut field.registers);
 
                 assert_eq!(update.failure, Some(failure));
+                assert_unnamed_register(
+                    &field,
+                    "prior",
+                    RegisterStyle::Characterwise,
+                );
                 assert!(session.is_retired());
                 assert!(matches!(update.requests.as_slice(),
                     [PlatformRequest::DiscardInputs { input_ids, .. }] if input_ids == &[InputId(3)]
