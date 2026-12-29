@@ -300,7 +300,7 @@ public final class FieldSessionController {
         }
 
         guard case .available(_, let selection) = readback,
-            length > 0,
+            !replacement.isEmpty,
             UInt64(exactly: selection.location) == start,
             UInt64(exactly: selection.length) == length
         else { return readback }

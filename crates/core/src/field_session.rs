@@ -32,11 +32,12 @@ use crate::motion::{
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    OperatorTarget, PendingCommand, VimCommand, VimMotion, VimOperator,
-    VimParseResult,
+    OperatorTarget, PendingCommand, PutPlacement, VimCommand, VimMotion,
+    VimOperator, VimParseResult,
 };
 use crate::registers::{
-    RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue, Registers,
+    PutSource, RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue,
+    Registers,
 };
 use crate::user_facing_notice::{
     UserFacingError, UserFacingNotice, UserFacingWarning,
@@ -450,6 +451,11 @@ impl FieldSession {
                     );
                 }
 
+                if let VimCommand::Put { placement, count } = command {
+                    return self
+                        .handle_put(text, origin, placement, count, registers);
+                }
+
                 if command.is_vertical_motion()
                     && self.preferred_column.is_none()
                 {
@@ -541,6 +547,7 @@ impl FieldSession {
                     VimCommand::HistoryStep(_)
                     | VimCommand::EnterInsertMode
                     | VimCommand::EnterVisualMode
+                    | VimCommand::Put { .. }
                     | VimCommand::ExitVisualMode => {
                         unreachable!(
                             "only motions and operators request a snapshot"
@@ -1041,6 +1048,7 @@ impl FieldSession {
                 command @ (VimCommand::Move(_)
                 | VimCommand::ExtendSelection(_)
                 | VimCommand::Operate { .. }
+                | VimCommand::Put { .. }
                 | VimCommand::EnterVisualMode),
             ) => {
                 vec![self.request_field_snapshot(
@@ -1136,6 +1144,80 @@ impl FieldSession {
         }
 
         update
+    }
+
+    fn handle_put(
+        &mut self,
+        text: &[u16],
+        origin: Utf16Offset,
+        placement: PutPlacement,
+        count: u32,
+        registers: &Registers,
+    ) -> FieldSessionUpdate {
+        let Some(PutSource::Local(value)) =
+            registers.put_source(RegisterTarget::Default)
+        else {
+            return self.finish_operation();
+        };
+
+        if value.style == RegisterStyle::Linewise || value.text.is_empty() {
+            return self.finish_operation();
+        }
+
+        let Ok(cursor) = GraphemeCursor::at(text, origin) else {
+            return FieldSessionUpdate {
+                failure: Some(FieldSessionFailure::InvalidPlanningContext),
+                ..self.retire()
+            };
+        };
+
+        let mut cursor = cursor.current_line_only();
+
+        if placement == PutPlacement::After {
+            cursor.advance();
+        }
+
+        let insertion_offset = cursor.position().as_usize();
+
+        // Prevent someone from running something like 9999999999p, and generating
+        // gigabytes of pasted text
+        const MAX_PUT_UNITS: usize = 1_000_000;
+        if count > 1 && value.text.len() > MAX_PUT_UNITS / count as usize {
+            return self.finish_operation();
+        }
+
+        let replacement_text = value.text.repeat(count as usize);
+
+        // Vim has differing behavior for where the cursor ends up, based on
+        // new lines.
+        let first_line = logical_line_range(&replacement_text, 0);
+        let caret_after_replacement = if first_line.is_empty() {
+            // Starts with \n, so we stay on the preceding character
+            cursor.prev_boundary().unwrap_or(insertion_offset)
+        } else if first_line.end < replacement_text.len() {
+            // Multiline, so we need to land on first inserted char
+            insertion_offset
+        } else {
+            // Single line puts will land on the last inserted character
+            let replacement_cursor = GraphemeCursor::at(
+                &replacement_text,
+                Utf16Offset(replacement_text.len() as u64),
+            )
+            .expect("register contains valid UTF-16");
+
+            let last_grapheme_offset = replacement_cursor
+                .prev_boundary()
+                .expect("replacement text is non-empty");
+
+            insertion_offset + last_grapheme_offset
+        };
+
+        self.request_replacement(
+            text,
+            insertion_offset..insertion_offset,
+            replacement_text,
+            caret_after_replacement,
+        )
     }
 
     fn handle_replacement(
@@ -1491,6 +1573,7 @@ impl FieldSession {
             VimCommand::HistoryStep(_)
             | VimCommand::EnterInsertMode
             | VimCommand::EnterVisualMode
+            | VimCommand::Put { .. }
             | VimCommand::ExitVisualMode => {
                 unreachable!("only motions and operators have a command range")
             }
@@ -2324,9 +2407,8 @@ mod tests {
         #[test]
         fn only_complete_known_unimplemented_commands_show_a_warning() {
             for (prefix, last, command) in [
-                ("", 'p', UnsupportedCommand::Put),
-                ("3", 'p', UnsupportedCommand::Put),
                 ("", 'G', UnsupportedCommand::LastLine),
+                ("3", 'G', UnsupportedCommand::LastLine),
                 ("g", 'g', UnsupportedCommand::FirstLine),
                 ("3g", 'g', UnsupportedCommand::FirstLine),
             ] {
@@ -2360,7 +2442,7 @@ mod tests {
         fn warning_survives_stale_replies_until_the_next_user_key() {
             let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
-            let warning = press_char(&mut session, 1, 'p').update.ui_state;
+            let warning = press_char(&mut session, 1, 'G').update.ui_state;
             assert!(warning.notice.is_some());
 
             let reply = FieldSnapshotReply {
@@ -2405,7 +2487,7 @@ mod tests {
             assert_unchanged_update(&cancel.update);
             assert_eq!(cancel.update.ui_state.notice, None);
 
-            let warning = press_char(&mut session, 3, 'p');
+            let warning = press_char(&mut session, 3, 'G');
             assert!(warning.update.ui_state.notice.is_some());
 
             let retired = session.retire();
@@ -2416,7 +2498,9 @@ mod tests {
 
         #[test]
         fn unknown_commands_and_invalid_continuations_are_silent() {
-            for keys in ["?", "g?", "yv", "dG", "cv", "div", "dp", "yp"] {
+            for keys in
+                ["?", "g?", "yv", "dG", "cv", "div", "dp", "yp", "cP", "dP"]
+            {
                 let mut session = normal_session();
                 for (id, key) in keys.chars().enumerate() {
                     let response = press_char(&mut session, id as u64, key);
@@ -2460,11 +2544,11 @@ mod tests {
         fn only_the_last_queued_command_can_warn() {
             for (keys, pending, warning) in [
                 ("gg", "", Some(UnsupportedCommand::FirstLine)),
-                ("pf", "f", None),
-                ("pi", "", None),
-                ("p?", "", None),
-                ("pgg", "", Some(UnsupportedCommand::FirstLine)),
-                ("ggp", "", Some(UnsupportedCommand::Put)),
+                ("Gf", "f", None),
+                ("Gi", "", None),
+                ("G?", "", None),
+                ("Ggg", "", Some(UnsupportedCommand::FirstLine)),
+                ("ggG", "", Some(UnsupportedCommand::LastLine)),
             ] {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text("|one two");
@@ -3723,7 +3807,7 @@ mod tests {
                 let mut session = enter_visual(&mut field);
                 let visual = session.ui_state();
 
-                for (id, key) in [(2, 'p'), (3, 'u')] {
+                for (id, key) in [(2, 'p'), (3, 'P'), (4, 'u')] {
                     let response = field.type_char(&mut session, id, key);
 
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
@@ -4360,7 +4444,7 @@ mod tests {
 
         #[test]
         fn older_queued_keys_cannot_clear_or_replace_an_overflow_notice() {
-            for key in ['w', 'p'] {
+            for key in ['w', 'G'] {
                 let mut session = normal_session();
                 let mut field = FakeField::from_marked_text("|one two");
                 let delivery =
@@ -5668,6 +5752,183 @@ mod tests {
             }
         }
 
+        mod put {
+            use super::*;
+
+            fn plan(
+                before: &str,
+                keys: &str,
+                saved: Option<&str>,
+            ) -> (FieldSession, FakeField, FieldSessionUpdate) {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(before);
+                if let Some(text) = saved {
+                    field.registers.write(
+                        RegisterTarget::Default,
+                        RegisterOperation::Yank,
+                        RegisterValue {
+                            text: text.encode_utf16().collect(),
+                            style: RegisterStyle::Characterwise,
+                        },
+                    );
+                }
+
+                let mut prefix = String::new();
+                let mut keys = keys.chars();
+                let key = keys.next_back().unwrap();
+                for (id, digit) in (1..).zip(keys) {
+                    prefix.push(digit);
+                    let response = field.type_char(&mut session, id, digit);
+
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(response.update.ui_state.pending_input, prefix);
+                    assert!(response.update.requests.is_empty());
+                }
+
+                let id = prefix.len() as u64 + 1;
+                let response = field.type_char(&mut session, id, key);
+
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert!(response.update.ui_state.pending_input.is_empty());
+                assert_eq!(response.update.ui_state.notice, None);
+                let [snapshot] = response.update.requests.try_into().unwrap();
+                assert!(matches!(
+                    snapshot,
+                    PlatformRequest::ReadFieldSnapshot { .. }
+                ));
+
+                let planned = field.fulfill(&mut session, snapshot);
+                assert_eq!(planned.failure, None);
+
+                (session, field, planned)
+            }
+
+            fn check(keys: &str, before: &str, saved: &str, after: &str) {
+                let (mut session, mut field, planned) =
+                    plan(before, keys, Some(saved));
+                let [edit] = planned.requests.try_into().unwrap();
+                assert!(matches!(
+                    edit,
+                    PlatformRequest::ReplaceRange { length: 0, .. }
+                ));
+
+                let inserted = field.fulfill(&mut session, edit);
+                assert_eq!(inserted.failure, None);
+                let [caret] = inserted.requests.try_into().unwrap();
+                assert!(matches!(
+                    caret,
+                    PlatformRequest::SetSelection { length: 0, .. }
+                ));
+
+                let finished = field.fulfill(&mut session, caret);
+
+                assert_unchanged_update(&finished);
+                assert_eq!(
+                    field.marked_text(),
+                    after,
+                    "{keys} on {before:?} with {saved:?}"
+                );
+                assert_unnamed_register(
+                    &field,
+                    saved,
+                    RegisterStyle::Characterwise,
+                );
+                assert!(session.execution.pending_request().is_none());
+            }
+
+            #[test]
+            fn repeated_puts_reuse_the_yank_but_clear_the_count() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|bc");
+
+                for (id, key) in (1..).zip("yl2pP".chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    let mut update = response.update;
+
+                    while !update.requests.is_empty() {
+                        let [request] = update.requests.try_into().unwrap();
+                        let Some(reply) = field.execute(&mut session, request)
+                        else {
+                            break;
+                        };
+
+                        assert_eq!(reply.failure, None);
+                        update = reply;
+                    }
+                }
+
+                assert_eq!(field.marked_text(), "abb|bbc");
+                assert_unnamed_register(
+                    &field,
+                    "b",
+                    RegisterStyle::Characterwise,
+                );
+                assert!(session.execution.pending_request().is_none());
+            }
+
+            #[test]
+            fn puts_before_or_after_and_lands_on_the_last_inserted_grapheme() {
+                check("p", "a|bc", "xyz", "abxy|zc");
+                check("P", "a|bc", "xyz", "axy|zbc");
+                check("2p", "a|bc", "xy", "abxyx|yc");
+                check("2P", "a|bc", "xy", "axyx|ybc");
+                check("p", "a|😀c", "xe\u{301}", "a😀x|e\u{301}c");
+                check("P", "a|e\u{301}c", "x😀", "ax|😀e\u{301}c");
+            }
+
+            #[test]
+            fn after_stays_on_the_destination_line_even_when_empty() {
+                check("p", "a|b\ncd", "xy", "abx|y\ncd");
+                check("p", "a\r\n|\r\nb", "xy", "a\r\nx|y\r\nb");
+                check("p", "a\n|", "xy", "a\nx|y");
+                check("p", "|", "xy", "x|y");
+            }
+
+            #[test]
+            fn multiline_put_lands_at_the_start_of_the_first_copy() {
+                check("p", "a|bc", "xy\nzw", "ab|xy\nzwc");
+                check("P", "a|bc", "xy\r\nzw", "a|xy\r\nzwbc");
+                check("2p", "a|bc", "xy\nzw", "ab|xy\nzwxy\nzwc");
+                check("p", "a|bc", "xy\n", "ab|xy\nc");
+            }
+
+            #[test]
+            fn leading_newline_clamps_the_caret_to_the_destination_line() {
+                check("p", "a|bc", "\nzw", "a|b\nzwc");
+                check("P", "a|bc", "\r\nzw", "|a\r\nzwbc");
+                check("P", "a\n|bc", "\nzw", "a\n|\nzwbc");
+                check("p", "a|😀c", "\rzw", "a|😀\rzwc");
+            }
+
+            #[test]
+            fn missing_or_empty_register_requests_no_edit() {
+                for saved in [None, Some("")] {
+                    let (session, field, finished) = plan("a|bc", "p", saved);
+
+                    assert_unchanged_update(&finished);
+                    assert_eq!(field.marked_text(), "a|bc");
+                    assert!(session.execution.pending_request().is_none());
+                }
+            }
+
+            #[test]
+            fn counted_put_over_the_utf16_limit_requests_no_edit() {
+                // Each copy is one grapheme but two UTF-16 units.
+                let (session, field, finished) =
+                    plan("a|bc", "500001P", Some("😀"));
+
+                assert_unchanged_update(&finished);
+                assert_eq!(field.marked_text(), "a|bc");
+                assert_unnamed_register(
+                    &field,
+                    "😀",
+                    RegisterStyle::Characterwise,
+                );
+                assert!(session.execution.pending_request().is_none());
+            }
+        }
+
         mod replacement {
             use super::*;
 
@@ -6466,9 +6727,9 @@ mod tests {
             }
 
             #[test]
-            fn unsupported_put_preserves_the_preferred_column() {
+            fn unsupported_command_preserves_the_preferred_column() {
                 check_keys(
-                    "jpj",
+                    "jGj",
                     "abcd|ef\nxy\nABCDEF",
                     "abcdef\nxy\nABCD|EF",
                     Mode::Normal,
