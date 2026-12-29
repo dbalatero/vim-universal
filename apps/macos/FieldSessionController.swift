@@ -284,6 +284,78 @@ public final class FieldSessionController {
         }
     }
 
+    private func replacementEvents(for text: [UInt16]) -> [CGEvent]? {
+        var events: [CGEvent] = []
+        var remaining = text[...]
+
+        let newline: UInt16 = 0x0A
+        let tab: UInt16 = 0x09
+        let carriageReturn: UInt16 = 0x0D
+
+        // AppKit treats a leading newline or tab as a command and drops the
+        // rest of that event. For example, "\ncat" inserts only a newline,
+        // so send each leading control character separately.
+        //
+        // Electron textareas ignored a standalone LF but accepted CR as a
+        // newline. Option-Tab tells AppKit to insert a tab instead of moving
+        // focus. A CR can still submit a single-line field.
+        while let first = remaining.first, first == newline || first == tab {
+            let pair =
+                first == newline
+                ? unicodeKeyEvents(for: [carriageReturn])
+                : unicodeKeyEvents(for: [tab], flags: .maskAlternate)
+
+            guard let pair else { return nil }
+
+            events.append(contentsOf: pair)
+            remaining = remaining.dropFirst()
+        }
+
+        if !remaining.isEmpty {
+            // Emit remaining text as one event pair
+            guard let pair = unicodeKeyEvents(for: remaining) else {
+                return nil
+            }
+
+            events.append(contentsOf: pair)
+        }
+
+        return events
+    }
+
+    private func unicodeKeyEvents(
+        for text: ArraySlice<UInt16>,
+        flags: CGEventFlags = []
+    ) -> [CGEvent]? {
+        guard
+            let down = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: 0,  // we pass 0 because we'll override this key with the unicodeString below
+                keyDown: true
+            ),
+            let up = CGEvent(
+                keyboardEventSource: nil,
+                virtualKey: 0,
+                keyDown: false
+            )
+        else { return nil }
+
+        down.flags = flags
+        up.flags = flags
+
+        // Copy the replacement text in
+        text.withUnsafeBufferPointer { buffer in
+            for event in [down, up] {
+                event.keyboardSetUnicodeString(
+                    stringLength: buffer.count,
+                    unicodeString: buffer.baseAddress
+                )
+            }
+        }
+
+        return [down, up]
+    }
+
     private func replaceRange(
         in field: FocusedField,
         start: UInt64,
@@ -305,38 +377,17 @@ public final class FieldSessionController {
             UInt64(exactly: selection.length) == length
         else { return readback }
 
-        guard
-            let down = CGEvent(
-                keyboardEventSource: nil,
-                virtualKey: 0,  // we pass 0 because we'll override this key with the unicodeString below
-                keyDown: true
-            ),
-            let up = CGEvent(
-                keyboardEventSource: nil,
-                virtualKey: 0,
-                keyDown: false
-            )
-        else { return readback }
-
-        down.flags = []
-        up.flags = []
-
-        // Copy the replacement text in
-        replacement.withUnsafeBufferPointer { buffer in
-            for event in [down, up] {
-                event.keyboardSetUnicodeString(
-                    stringLength: buffer.count,
-                    unicodeString: buffer.baseAddress
-                )
-            }
-        }
-
         guard focused?.session === field.session else {
             return .targetUnavailable
         }
 
-        postManualEvent(down, field.processID)
-        postManualEvent(up, field.processID)
+        guard let events = replacementEvents(for: replacement) else {
+            return readback
+        }
+
+        for event in events {
+            postManualEvent(event, field.processID)
+        }
 
         // We just poll for the caret. Certain replacements do not actually
         // affect the text, for example:

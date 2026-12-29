@@ -1092,12 +1092,56 @@ final class FieldSessionControllerTests: XCTestCase {
 
 @MainActor
 final class ReplacementTests: XCTestCase {
+    func testLinewisePutAtEOFLandsAfterIndentation() async throws {
+        try await checkReplacement(
+            in: "  cat",
+            keys: "yyp",
+            range: NSRange(location: 5, length: 0),
+            payloads: ["\r", "  cat"],
+            expectedText: "  cat\n  cat",
+            expectedCaret: 8
+        )
+    }
+
+    func testCountedLinewisePutBeforeInsertsBothLinesAtOnce() async throws {
+        try await checkReplacement(
+            in: "ab\ncd",
+            keys: "yyj2P",
+            range: NSRange(location: 3, length: 0),
+            payloads: ["ab\nab\n"],
+            expectedText: "ab\nab\nab\ncd",
+            expectedCaret: 3
+        )
+    }
+
+    func testPuttingAnEmptyLineInsertsJustTheSeparator() async throws {
+        try await checkReplacement(
+            in: "ab\n\ncd",
+            keys: "jyyp",
+            range: NSRange(location: 3, length: 0),
+            payloads: ["\r"],
+            expectedText: "ab\n\n\ncd",
+            expectedCaret: 4
+        )
+    }
+
+    func testLinewisePutSplitsLeadingBreaksAndTabsBeforeText() async throws {
+        try await checkReplacement(
+            in: "ab\n\n\tcat",
+            keys: "j2yyp",
+            range: NSRange(location: 3, length: 0),
+            payloads: ["\r", "\r", "\t", "cat"],
+            expectedText: "ab\n\n\n\tcat\n\tcat",
+            expectedCaret: 4
+        )
+    }
+
     func testPutAfterInsertsTheYankAfterTheWholeGrapheme() async throws {
         try await checkReplacement(
             in: "(cat)😀",
             keys: "yiw$p",
             range: NSRange(location: 7, length: 0),
-            replacement: "cat",
+            payloads: ["cat"],
             expectedText: "(cat)😀cat",
             expectedCaret: 9
         )
@@ -1108,7 +1152,7 @@ final class ReplacementTests: XCTestCase {
             in: "(cat)!",
             keys: "yiw$2P",
             range: NSRange(location: 5, length: 0),
-            replacement: "catcat",
+            payloads: ["catcat"],
             expectedText: "(cat)catcat!",
             expectedCaret: 10
         )
@@ -1121,7 +1165,7 @@ final class ReplacementTests: XCTestCase {
             in: "ab\r\ncd ef",
             keys: "y2wp",
             range: NSRange(location: 2, length: 0),
-            replacement: "b\r\ncd ",
+            payloads: ["b\r\ncd "],
             expectedText: "abb\r\ncd \r\ncd ef",
             expectedCaret: 2
         )
@@ -1132,7 +1176,7 @@ final class ReplacementTests: XCTestCase {
             in: "abc!",
             keys: "2r😀",
             range: NSRange(location: 1, length: 2),
-            replacement: "😀😀",
+            payloads: ["😀😀"],
             expectedText: "a😀😀!",
             expectedCaret: 3
         )
@@ -1145,7 +1189,7 @@ final class ReplacementTests: XCTestCase {
             in: "one\r\ntwo",
             keys: "vjrx",
             range: NSRange(location: 1, length: 6),
-            replacement: "xx\r\nxx",
+            payloads: ["xx\r\nxx"],
             expectedText: "oxx\r\nxxo",
             expectedCaret: 1
         )
@@ -1158,7 +1202,7 @@ final class ReplacementTests: XCTestCase {
             in: "abc",
             keys: "rb",
             range: NSRange(location: 1, length: 1),
-            replacement: "b",
+            payloads: ["b"],
             expectedText: "abc",
             expectedCaret: 1
         )
@@ -1168,55 +1212,71 @@ final class ReplacementTests: XCTestCase {
         in original: String,
         keys: String,
         range: NSRange,
-        replacement: String,
+        payloads: [String],
         expectedText: String,
         expectedCaret: Int
     ) async throws {
         let field = SnapshotProbeField()
-        var text = original
+
+        // Let AppKit interpret the events. Splicing their payloads into a
+        // string would hide dropped text after a leading newline or tab.
+        let editor = NSTextView(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 200)
+        )
+        editor.isRichText = false
+        editor.string = original
+
         // Escape moves the insertion point back to UTF-16 offset 1.
-        var selection = NSRange(location: 2, length: 0)
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
         var posts: [CGEventType] = []
 
-        field.onReadSnapshot = {
-            .available(text: text, selection: selection)
+        func snapshot() -> FieldSnapshotOutcome {
+            .available(text: editor.string, selection: editor.selectedRange())
         }
+
+        field.onReadSnapshot = snapshot
         field.onSetSelection = { start, length in
-            selection = NSRange(location: Int(start), length: Int(length))
-            return .finished(
-                readback: .available(text: text, selection: selection)
+            editor.setSelectedRange(
+                NSRange(location: Int(start), length: Int(length))
             )
+            return .finished(readback: snapshot())
         }
 
         let controller = FieldSessionController { event, pid in
             XCTAssertEqual(pid, getpid())
-            XCTAssertEqual(event.flags.rawValue, 0)
+
+            let index = posts.count / 2
+            guard index < payloads.count else {
+                return XCTFail("Unexpected extra replacement event")
+            }
+
+            let expected = payloads[index]
+            let flags: CGEventFlags = expected == "\t" ? .maskAlternate : []
+            XCTAssertEqual(event.flags, flags)
             XCTAssertEqual(
                 event.getIntegerValueField(.eventSourceUserData),
                 manualEventMarker
             )
+            if posts.isEmpty { XCTAssertEqual(editor.selectedRange(), range) }
             posts.append(event.type)
 
             var count = 0
             var units = [UInt16](
                 repeating: 0,
-                count: replacement.utf16.count + 1
+                count: expected.utf16.count + 1
             )
             event.keyboardGetUnicodeString(
                 maxStringLength: units.count,
                 actualStringLength: &count,
                 unicodeString: &units
             )
-            let payload = units.prefix(count)
-            XCTAssertEqual(Array(payload), Array(replacement.utf16))
+            XCTAssertEqual(Array(units.prefix(count)), Array(expected.utf16))
 
             guard event.type == .keyDown else { return }
-            XCTAssertEqual(selection, range)
-            text = (text as NSString).replacingCharacters(
-                in: selection,
-                with: String(decoding: payload, as: UTF16.self)
-            )
-            selection = NSRange(location: selection.location + count, length: 0)
+            guard let key = NSEvent(cgEvent: event) else {
+                return XCTFail("Could not convert replacement event")
+            }
+            editor.keyDown(with: key)
         }
         try controller.focusChanged(to: field)
         let event = try XCTUnwrap(CGEvent(source: nil))
@@ -1231,9 +1291,13 @@ final class ReplacementTests: XCTestCase {
             await waitForQueuedKeyWork()
         }
 
-        XCTAssertEqual(posts, [.keyDown, .keyUp])
-        XCTAssertEqual(text, expectedText)
-        XCTAssertEqual(selection, NSRange(location: expectedCaret, length: 0))
+        XCTAssertEqual(posts, payloads.flatMap { _ in [.keyDown, .keyUp] })
+        XCTAssertEqual(editor.string, expectedText)
+        XCTAssertEqual(
+            editor.selectedRange(),
+            NSRange(location: expectedCaret, length: 0)
+        )
+
         XCTAssertEqual(press(.character("i")), .consume)
         XCTAssertEqual(press(.character("x")), .passThrough)
     }
