@@ -27,6 +27,7 @@ use crate::field_session::protocol::VisualSelection;
 use crate::grapheme::{
     GraphemeError, Utf16Offset, logical_line_range, previous_line_end_before,
 };
+use crate::motion::line_edit::line_contents;
 
 const CRLF: [u16; 2] = [b'\r' as u16, b'\n' as u16];
 
@@ -71,7 +72,7 @@ pub(crate) enum CursorPolicy {
     AllowPastEnd,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MotionEndpoint {
     Inclusive,
     Exclusive,
@@ -114,6 +115,27 @@ fn is_blank(unit: u16) -> bool {
 }
 
 impl MotionRange {
+    /// Returns the range of text to save in the register. Start at the first
+    /// UTF-16 offset and stop just before the second.
+    ///
+    /// Characterwise motions include the last grapheme only for an inclusive
+    /// endpoint. Linewise motions include indentation and internal line breaks
+    /// but exclude the final line ending.
+    ///
+    /// For example, in `one\n|two`, both `yy` and `dd` save `two` (4..7),
+    /// even though `dd` removes `\ntwo` (3..7) from the field.
+    pub(crate) fn register_range(&self, text: &[u16]) -> Range<usize> {
+        match self.kind {
+            MotionRangeKind::Characterwise(endpoint) => characterwise_range(
+                text,
+                self.origin,
+                self.destination,
+                endpoint,
+            ),
+            MotionRangeKind::Linewise => line_contents(text, self),
+        }
+    }
+
     pub(crate) fn start(&self) -> Utf16Offset {
         self.origin.min(self.destination)
     }
@@ -269,6 +291,65 @@ mod tests {
             origin: Utf16Offset(origin),
             destination: Utf16Offset(destination),
             kind: MotionRangeKind::Linewise,
+        }
+    }
+
+    mod register_range {
+        use super::*;
+
+        #[test]
+        fn exclusive_ranges_omit_the_later_endpoint_in_both_directions() {
+            let text: Vec<_> = "one two".encode_utf16().collect();
+
+            for (from, to) in [(0, 4), (4, 0)] {
+                let range = motion_range(from, to, Exclusive);
+
+                assert_eq!(range.register_range(&text), 0..4);
+            }
+        }
+
+        #[test]
+        fn inclusive_ranges_capture_the_entire_last_grapheme() {
+            let text: Vec<_> = "xa👩‍💻z".encode_utf16().collect();
+
+            for (from, to) in [(1, 2), (2, 1)] {
+                let range = motion_range(from, to, Inclusive);
+
+                assert_eq!(range.register_range(&text), 1..7);
+            }
+        }
+
+        #[test]
+        fn equal_endpoints_can_capture_one_grapheme_or_nothing() {
+            let text: Vec<_> = "ae\u{301}z".encode_utf16().collect();
+            let inclusive = motion_range(1, 1, Inclusive);
+            let exclusive = motion_range(1, 1, Exclusive);
+
+            assert_eq!(inclusive.register_range(&text), 1..3);
+            assert_eq!(exclusive.register_range(&text), 1..1);
+        }
+
+        #[test]
+        fn linewise_ranges_keep_indentation_and_only_internal_line_breaks() {
+            for (input, start, end, expected) in [
+                ("one\ntwo", 5, 5, 4..7),
+                ("a\n  one\r\ntwo\r\nz", 5, 10, 2..12),
+                ("one\rtwo\rthree", 5, 5, 4..7),
+                ("one\n\nthree", 4, 4, 4..4),
+                ("one\r\n", 5, 5, 5..5),
+            ] {
+                let text: Vec<_> = input.encode_utf16().collect();
+
+                for (from, to) in [(start, end), (end, start)] {
+                    let range = build_line_motion_range(from, to);
+
+                    assert_eq!(
+                        range.register_range(&text),
+                        expected,
+                        "{input:?} from {from} to {to}"
+                    );
+                }
+            }
         }
     }
 

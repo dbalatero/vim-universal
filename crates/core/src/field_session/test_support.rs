@@ -193,11 +193,15 @@ impl FakeField {
             PlatformRequest::ReadFieldSnapshot {
                 session_id,
                 operation_id,
-            } => session.handle_snapshot_reply(FieldSnapshotReply {
-                session_id,
-                operation_id,
-                result: Ok(self.snapshot()),
-            }),
+            } => {
+                let reply = FieldSnapshotReply {
+                    session_id,
+                    operation_id,
+                    result: Ok(Self::snapshot_of(&self.text, &self.selection)),
+                };
+
+                session.handle_snapshot_reply(reply, &mut self.registers)
+            }
             PlatformRequest::SetSelection {
                 session_id,
                 operation_id,

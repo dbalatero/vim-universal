@@ -49,8 +49,6 @@ pub enum UnsupportedCommand {
     FirstLine,
     LastLine,
     Put,
-    Yank,
-    YankLine,
 }
 
 impl UnsupportedCommand {
@@ -59,8 +57,6 @@ impl UnsupportedCommand {
             Self::FirstLine => "gg",
             Self::LastLine => "G",
             Self::Put => "p",
-            Self::Yank => "y",
-            Self::YankLine => "yy",
         }
     }
 }
@@ -75,8 +71,6 @@ mod tests {
             (UnsupportedCommand::FirstLine, "gg"),
             (UnsupportedCommand::LastLine, "G"),
             (UnsupportedCommand::Put, "p"),
-            (UnsupportedCommand::Yank, "y"),
-            (UnsupportedCommand::YankLine, "yy"),
         ] {
             let warning = UserFacingWarning::UnsupportedCommand { command };
             let notice = UserFacingNotice::Warning(warning);

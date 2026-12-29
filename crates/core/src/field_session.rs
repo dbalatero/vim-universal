@@ -288,6 +288,7 @@ impl FieldSession {
     pub fn handle_snapshot_reply(
         &mut self,
         reply: FieldSnapshotReply<'_>,
+        registers: &mut Registers,
     ) -> FieldSessionUpdate {
         if self.is_retired()
             || !self
@@ -307,7 +308,7 @@ impl FieldSession {
 
         match purpose {
             FieldOperationPurpose::ExecuteCommand(command) => {
-                self.handle_command_snapshot(command, reply)
+                self.handle_command_snapshot(command, reply, registers)
             }
             FieldOperationPurpose::EnterNormalMode => {
                 self.handle_normal_entry_snapshot(reply)
@@ -416,6 +417,7 @@ impl FieldSession {
         &mut self,
         command: VimCommand,
         reply: FieldSnapshotReply<'_>,
+        registers: &mut Registers,
     ) -> FieldSessionUpdate {
         match reply.result {
             Ok(snapshot) => {
@@ -523,6 +525,9 @@ impl FieldSession {
                                 .handle_replacement(
                                     &snapshot, range, *ch, target,
                                 ),
+                            VimOperator::Yank => {
+                                self.handle_yank(&snapshot, range, registers)
+                            }
                         };
                     }
                     VimCommand::HistoryStep(_)
@@ -1076,6 +1081,42 @@ impl FieldSession {
         id
     }
 
+    fn handle_yank(
+        &mut self,
+        snapshot: &FieldSnapshot<'_>,
+        range: MotionRange,
+        registers: &mut Registers,
+    ) -> FieldSessionUpdate {
+        let text = snapshot.text();
+        let range = range.normalize_for_operator(text);
+        let caret = range.start();
+        let style = RegisterStyle::from(&range.kind);
+
+        let value = RegisterValue {
+            text: text[range.register_range(text)].to_vec(),
+            style,
+        };
+
+        registers.write(
+            RegisterTarget::Default,
+            RegisterOperation::Yank,
+            value,
+        );
+
+        if caret.0 == snapshot.selection().start() {
+            // Already in the right spot, so we can return early
+            return self.finish_operation();
+        }
+
+        let request =
+            self.request_selection_change(Mode::Normal, caret, 0, text);
+
+        FieldSessionUpdate {
+            requests: vec![request],
+            ..self.empty_update()
+        }
+    }
+
     fn handle_replacement(
         &mut self,
         snapshot: &FieldSnapshot<'_>,
@@ -1169,8 +1210,8 @@ impl FieldSession {
         let (mode, operation) = match operator {
             VimOperator::Change => (Mode::Insert, RegisterOperation::Change),
             VimOperator::Delete => (Mode::Normal, RegisterOperation::Delete),
-            VimOperator::Replace(_) => {
-                unreachable!("replacement bypasses deletion handling")
+            VimOperator::Replace(_) | VimOperator::Yank => {
+                unreachable!("only change and delete use deletion handling")
             }
         };
 
@@ -1258,8 +1299,8 @@ impl FieldSession {
             MotionRangeKind::Linewise => match operator {
                 VimOperator::Change => plan_line_change(text, &range),
                 VimOperator::Delete => plan_line_deletion(text, &range),
-                VimOperator::Replace(_) => {
-                    unreachable!("replacement bypasses deletion planning")
+                VimOperator::Replace(_) | VimOperator::Yank => {
+                    unreachable!("only change and delete use deletion planning")
                 }
             },
         }
@@ -1525,6 +1566,7 @@ mod tests {
     use crate::field_session::protocol::CompositionState;
     use crate::key::Modifiers;
     use crate::motion::FindLanding;
+    use crate::registers::ClipboardMode;
 
     mod normal_entry_flow {
         use super::*;
@@ -1556,12 +1598,14 @@ mod tests {
         }
 
         fn awaiting_entry_caret(text: &[u16]) -> FieldSession {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = awaiting_entry_snapshot();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(text, 2, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
             assert!(matches!(
                 update.requests.as_slice(),
                 [PlatformRequest::SetSelection {
@@ -1727,14 +1771,16 @@ mod tests {
                     true,
                 ),
             ] {
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = awaiting_entry_snapshot();
 
+                let reply = FieldSnapshotReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                    result: Err(failure),
+                };
                 let update =
-                    session.handle_snapshot_reply(FieldSnapshotReply {
-                        session_id: FieldSessionId(1),
-                        operation_id: OperationId(0),
-                        result: Err(failure),
-                    });
+                    session.handle_snapshot_reply(reply, &mut registers);
 
                 assert_insert_update(&update, Some(expected));
                 assert_eq!(session.is_retired(), retired);
@@ -1762,14 +1808,16 @@ mod tests {
 
         #[test]
         fn selection_end_inside_grapheme_retires_without_entering_normal() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = awaiting_entry_snapshot();
             let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
 
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 1).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_insert_update(
                 &update,
@@ -1879,6 +1927,7 @@ mod tests {
             let text: Vec<u16> = "abc".encode_utf16().collect();
 
             for awaiting_caret in [false, true] {
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = if awaiting_caret {
                     awaiting_entry_caret(&text)
                 } else {
@@ -1917,7 +1966,8 @@ mod tests {
                         operation_id: OperationId(0),
                         result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
                     };
-                    let planned = session.handle_snapshot_reply(reply);
+                    let planned =
+                        session.handle_snapshot_reply(reply, &mut registers);
 
                     assert!(matches!(
                         planned.requests.as_slice(),
@@ -1972,17 +2022,19 @@ mod tests {
         #[test]
         fn wrong_session_and_operation_replies_cannot_advance_entry() {
             let text: Vec<u16> = "abc".encode_utf16().collect();
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = awaiting_entry_snapshot();
             for (session_id, operation_id) in [
                 (FieldSessionId(99), OperationId(0)),
                 (FieldSessionId(1), OperationId(99)),
             ] {
+                let reply = FieldSnapshotReply {
+                    session_id,
+                    operation_id,
+                    result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
+                };
                 let update =
-                    session.handle_snapshot_reply(FieldSnapshotReply {
-                        session_id,
-                        operation_id,
-                        result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
-                    });
+                    session.handle_snapshot_reply(reply, &mut registers);
 
                 assert_insert_update(&update, None);
                 assert_eq!(
@@ -1991,16 +2043,19 @@ mod tests {
                 );
             }
 
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 2, 0).unwrap()),
-            });
-            let duplicate = session.handle_snapshot_reply(FieldSnapshotReply {
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            let duplicate =
+                session.handle_snapshot_reply(reply, &mut registers);
             assert_insert_update(&duplicate, None);
 
             for (session_id, operation_id) in [
@@ -2164,20 +2219,49 @@ mod tests {
         }
 
         #[test]
+        fn yank_requests_a_snapshot_only_after_the_target_is_complete() {
+            for (prefix, last) in [
+                ("y", 'w'),
+                ("yi", 'w'),
+                ("yi", '"'),
+                ("yf", 'x'),
+                ("2y3t", 'x'),
+                ("y", 'y'),
+                ("2y", 'y'),
+            ] {
+                let mut session = normal_session();
+                let mut pending = String::new();
+
+                for (id, key) in prefix.chars().enumerate() {
+                    pending.push(key);
+                    let response = press_char(&mut session, id as u64, key);
+
+                    assert_eq!(response.update.ui_state.pending_input, pending);
+                    assert_eq!(response.update.ui_state.notice, None);
+                    assert!(response.update.requests.is_empty());
+                }
+
+                let response =
+                    press_char(&mut session, prefix.len() as u64, last);
+
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert!(response.update.ui_state.pending_input.is_empty());
+                assert_eq!(response.update.ui_state.notice, None);
+                assert!(matches!(
+                    response.update.requests.as_slice(),
+                    [PlatformRequest::ReadFieldSnapshot { .. }]
+                ));
+            }
+        }
+
+        #[test]
         fn only_complete_known_unimplemented_commands_show_a_warning() {
             for (prefix, last, command) in [
                 ("", 'p', UnsupportedCommand::Put),
                 ("3", 'p', UnsupportedCommand::Put),
                 ("", 'G', UnsupportedCommand::LastLine),
                 ("g", 'g', UnsupportedCommand::FirstLine),
-                ("y", 'w', UnsupportedCommand::Yank),
-                ("yi", 'w', UnsupportedCommand::Yank),
-                ("yi", '"', UnsupportedCommand::Yank),
-                ("yf", 'x', UnsupportedCommand::Yank),
-                ("2y3t", 'x', UnsupportedCommand::Yank),
-                ("y", 'y', UnsupportedCommand::YankLine),
                 ("3g", 'g', UnsupportedCommand::FirstLine),
-                ("2y", 'y', UnsupportedCommand::YankLine),
             ] {
                 let mut session = normal_session();
                 let mut pending = String::new();
@@ -2207,15 +2291,17 @@ mod tests {
 
         #[test]
         fn warning_survives_stale_replies_until_the_next_user_key() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
             let warning = press_char(&mut session, 1, 'p').update.ui_state;
             assert!(warning.notice.is_some());
 
-            let stale = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: session.id,
                 operation_id: OperationId(99),
                 result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            });
+            };
+            let stale = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(stale.ui_state, warning);
             assert_eq!(session.ui_state(), warning);
@@ -2276,11 +2362,37 @@ mod tests {
         }
 
         #[test]
+        fn queued_yank_waits_for_a_fresh_snapshot_before_processing_put() {
+            let mut session = normal_session();
+            let mut field = FakeField::from_marked_text("|one two");
+            let motion = field.type_char(&mut session, 1, 'w');
+            let [snapshot] = motion.update.requests.try_into().unwrap();
+
+            for (id, key) in [(2, 'y'), (3, 'y'), (4, 'p')] {
+                let queued = field.type_char(&mut session, id, key);
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+            }
+
+            let completed =
+                finish_word_motion(&mut session, &mut field, snapshot);
+
+            assert_eq!(completed.ui_state.notice, None);
+            assert!(matches!(
+                completed.requests.as_slice(),
+                [
+                    PlatformRequest::DiscardInputs { .. },
+                    PlatformRequest::DiscardInputs { .. },
+                    PlatformRequest::ReadFieldSnapshot { .. }
+                ]
+            ));
+            assert_eq!(session.queued_inputs.len(), 1);
+            assert_eq!(session.queued_inputs[0].id, InputId(4));
+        }
+
+        #[test]
         fn only_the_last_queued_command_can_warn() {
             for (keys, pending, warning) in [
                 ("gg", "", Some(UnsupportedCommand::FirstLine)),
-                ("yw", "", Some(UnsupportedCommand::Yank)),
-                ("yyp", "", Some(UnsupportedCommand::Put)),
                 ("pf", "f", None),
                 ("pi", "", None),
                 ("p?", "", None),
@@ -3548,6 +3660,7 @@ mod tests {
             #[test]
             fn failed_exit_snapshot_keeps_visual_mode_and_allows_retry() {
                 let mut field = FakeField::from_marked_text("a|bc");
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = enter_visual(&mut field);
                 let visual = session.ui_state().mode;
 
@@ -3561,12 +3674,13 @@ mod tests {
                 else {
                     panic!("expected a fresh snapshot on Escape");
                 };
+                let reply = FieldSnapshotReply {
+                    session_id: *session_id,
+                    operation_id: *operation_id,
+                    result: Err(FieldSnapshotFailure::AcquisitionFailed),
+                };
                 let failed =
-                    session.handle_snapshot_reply(FieldSnapshotReply {
-                        session_id: *session_id,
-                        operation_id: *operation_id,
-                        result: Err(FieldSnapshotFailure::AcquisitionFailed),
-                    });
+                    session.handle_snapshot_reply(reply, &mut registers);
 
                 assert_eq!(
                     failed.failure,
@@ -3820,6 +3934,7 @@ mod tests {
 
         #[test]
         fn failed_command_snapshot_discards_queued_motion_and_allows_retry() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
             let first = press_char(&mut session, 1, 'w');
             let [
@@ -3837,11 +3952,12 @@ mod tests {
             assert_eq!(queued.decision, KeyHandlingDecision::Defer);
             assert!(queued.update.requests.is_empty());
 
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: *session_id,
                 operation_id: *operation_id,
                 result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -4177,6 +4293,7 @@ mod tests {
 
         #[test]
         fn failed_entry_snapshot_resumes_input_after_queue_overflow() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             let escape = KeyInput {
                 key: Key::Escape,
@@ -4204,11 +4321,12 @@ mod tests {
                 Some(FieldSessionFailure::QueueOverflowFailure)
             );
 
-            let failed = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: *session_id,
                 operation_id: *operation_id,
                 result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            });
+            };
+            let failed = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 failed.failure,
@@ -4471,6 +4589,7 @@ mod tests {
 
         #[test]
         fn target_loss_discards_queued_input_on_retirement() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
             let first = press_char(&mut session, 1, 'w');
             let [
@@ -4485,11 +4604,12 @@ mod tests {
             let queued = press_char(&mut session, 2, 'w');
             assert_eq!(queued.decision, KeyHandlingDecision::Defer);
 
-            let retired = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: *session_id,
                 operation_id: *operation_id,
                 result: Err(FieldSnapshotFailure::TargetUnavailable),
-            });
+            };
+            let retired = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 retired.failure,
@@ -4500,11 +4620,12 @@ mod tests {
             assert!(session.queued_inputs.is_empty());
 
             let text: Vec<u16> = "one two".encode_utf16().collect();
-            let late = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: *session_id,
                 operation_id: *operation_id,
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            let late = session.handle_snapshot_reply(reply, &mut registers);
             assert!(late.requests.is_empty());
             assert_eq!(late.failure, None);
             assert_eq!(
@@ -4968,16 +5089,18 @@ mod tests {
 
         #[test]
         fn invalid_normal_entry_discards_input_queued_after_escape() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let (mut session, session_id, operation_id) =
                 awaiting_entry_snapshot_with_queued_x();
 
             // The host reports a caret inside a grapheme cluster.
             let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id,
                 operation_id,
                 result: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -4989,14 +5112,16 @@ mod tests {
 
         #[test]
         fn failed_entry_snapshot_discards_queued_input_and_allows_retry() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let (mut session, session_id, operation_id) =
                 awaiting_entry_snapshot_with_queued_x();
 
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id,
                 operation_id,
                 result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -5297,6 +5422,106 @@ mod tests {
                     ..
                 }]
             ));
+        }
+
+        mod yank {
+            use super::*;
+            use RegisterStyle::{Characterwise, Linewise};
+
+            fn check(
+                keys: &str,
+                before: &str,
+                after: &str,
+                saved: &str,
+                style: RegisterStyle,
+            ) {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text(before);
+                let mut requests = Vec::new();
+
+                for (id, key) in (1..).zip(keys.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    requests.extend(response.update.requests);
+                }
+
+                let [snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]: [_;
+                    1] = requests.try_into().unwrap()
+                else {
+                    panic!("expected a snapshot for {keys}");
+                };
+                let update = field.fulfill(&mut session, snapshot);
+
+                assert_eq!(update.failure, None, "{keys}");
+                assert_unnamed_register(&field, saved, style);
+
+                if before == after {
+                    assert!(update.requests.is_empty(), "{keys}");
+                } else {
+                    let [
+                        caret @ PlatformRequest::SetSelection {
+                            length: 0, ..
+                        },
+                    ]: [_; 1] = update.requests.try_into().unwrap()
+                    else {
+                        panic!("expected a caret correction for {keys}");
+                    };
+
+                    let finished = field.fulfill(&mut session, caret);
+
+                    assert_eq!(finished.failure, None, "{keys}");
+                    assert!(finished.requests.is_empty(), "{keys}");
+                }
+
+                assert_eq!(field.marked_text(), after, "{keys}");
+                assert_eq!(session.ui_state().mode, Mode::Normal, "{keys}");
+                assert!(session.execution.pending_request().is_none());
+            }
+
+            #[test]
+            fn characterwise_yanks_land_on_the_first_yanked_grapheme() {
+                for (keys, before, after, saved) in [
+                    ("yw", "|one two", "|one two", "one "),
+                    ("yb", "one |two", "|one two", "one "),
+                    ("yiw", "one t|wo three", "one |two three", "two"),
+                    ("yl", "a|e\u{301}z", "a|e\u{301}z", "e\u{301}"),
+                ] {
+                    check(keys, before, after, saved, Characterwise);
+                }
+            }
+
+            #[test]
+            fn linewise_yanks_preserve_the_column_when_possible() {
+                for (keys, before, after, saved) in [
+                    ("yy", "o|ne two", "o|ne two", "one two"),
+                    ("yj", "a|b\ncd", "a|b\ncd", "ab\ncd"),
+                    ("yk", "hi\nabcd|e", "h|i\nabcde", "hi\nabcde"),
+                    ("yk", "one\nt|wo", "o|ne\ntwo", "one\ntwo"),
+                ] {
+                    check(keys, before, after, saved, Linewise);
+                }
+            }
+
+            #[test]
+            fn counted_yanks_preserve_style_across_line_breaks() {
+                let words = "|one two\nthree four\nfive";
+                let lines = "  a|b\r\ncd\r\nef";
+
+                check(
+                    "4yw",
+                    words,
+                    words,
+                    "one two\nthree four",
+                    Characterwise,
+                );
+                check("2yy", lines, lines, "  ab\r\ncd", Linewise);
+            }
+
+            #[test]
+            fn empty_yanks_save_an_empty_value_with_the_correct_style() {
+                check("y0", "|one", "|one", "", Characterwise);
+                check("yy", "one\n|\nthree", "one\n|\nthree", "", Linewise);
+            }
         }
 
         mod replacement {
@@ -7143,16 +7368,18 @@ mod tests {
                 (FieldSessionId(2), OperationId(0)),
                 (FieldSessionId(1), OperationId(99)),
             ] {
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = normal_session();
                 begin_find(&mut session, 1);
 
+                let reply = FieldSnapshotReply {
+                    session_id,
+                    operation_id,
+                    // If incorrectly accepted, this retires the session.
+                    result: Err(FieldSnapshotFailure::TargetUnavailable),
+                };
                 let update =
-                    session.handle_snapshot_reply(FieldSnapshotReply {
-                        session_id,
-                        operation_id,
-                        // If incorrectly accepted, this retires the session.
-                        result: Err(FieldSnapshotFailure::TargetUnavailable),
-                    });
+                    session.handle_snapshot_reply(reply, &mut registers);
 
                 assert_unchanged_update(&update);
                 assert!(!session.is_retired());
@@ -7179,14 +7406,16 @@ mod tests {
                 (FieldSessionId(2), OperationId(1)),
                 (FieldSessionId(1), OperationId(99)),
             ] {
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = normal_session();
                 begin_find(&mut session, 1);
                 let text: Vec<u16> = "hello".encode_utf16().collect();
-                session.handle_snapshot_reply(FieldSnapshotReply {
+                let reply = FieldSnapshotReply {
                     session_id: FieldSessionId(1),
                     operation_id: OperationId(0),
                     result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-                });
+                };
+                session.handle_snapshot_reply(reply, &mut registers);
                 let update = session.handle_selection_change_reply(
                     SelectionChangeReply {
                         session_id,
@@ -7210,6 +7439,7 @@ mod tests {
 
         #[test]
         fn duplicate_success_replies_cannot_repeat_or_complete_new_work() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
             begin_find(&mut session, 1);
             let text: Vec<u16> = "hello".encode_utf16().collect();
@@ -7225,9 +7455,10 @@ mod tests {
                     readback: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
                 },
             };
-            session.handle_snapshot_reply(snapshot_reply());
+            session.handle_snapshot_reply(snapshot_reply(), &mut registers);
             assert_unchanged_update(
-                &session.handle_snapshot_reply(snapshot_reply()),
+                &session
+                    .handle_snapshot_reply(snapshot_reply(), &mut registers),
             );
             assert!(matches!(
                 session.execution.pending_request(),
@@ -7244,7 +7475,8 @@ mod tests {
 
             begin_find(&mut session, 3);
             assert_unchanged_update(
-                &session.handle_snapshot_reply(snapshot_reply()),
+                &session
+                    .handle_snapshot_reply(snapshot_reply(), &mut registers),
             );
             assert!(matches!(
                 session.execution.pending_request(),
@@ -7253,11 +7485,12 @@ mod tests {
                     ..
                 })
             ));
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(2),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
             assert_unchanged_update(
                 &session.handle_selection_change_reply(caret_reply()),
             );
@@ -7375,19 +7608,21 @@ mod tests {
             let text: Vec<u16> = "e\u{301} hello".encode_utf16().collect();
             // A selection fails before planning; a caret inside é fails during planning.
             for (start, length) in [(0, 2), (1, 0)] {
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = normal_session();
                 begin_find(&mut session, 1);
                 let queued = press_char(&mut session, 3, 'w');
                 assert_eq!(queued.decision, KeyHandlingDecision::Defer);
 
+                let reply = FieldSnapshotReply {
+                    session_id: FieldSessionId(1),
+                    operation_id: OperationId(0),
+                    result: Ok(
+                        FieldSnapshot::new(&text, start, length).unwrap()
+                    ),
+                };
                 let retired =
-                    session.handle_snapshot_reply(FieldSnapshotReply {
-                        session_id: FieldSessionId(1),
-                        operation_id: OperationId(0),
-                        result: Ok(
-                            FieldSnapshot::new(&text, start, length).unwrap()
-                        ),
-                    });
+                    session.handle_snapshot_reply(reply, &mut registers);
 
                 assert_eq!(
                     retired.failure,
@@ -7400,6 +7635,7 @@ mod tests {
 
         #[test]
         fn invalidated_session_ignores_matching_snapshot_reply() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
             begin_find(&mut session, 1);
             session.retire();
@@ -7407,11 +7643,12 @@ mod tests {
             assert!(matches!(session.execution, FieldExecutionState::Idle));
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert!(update.requests.is_empty());
             assert_eq!(update.failure, None);
@@ -7424,6 +7661,7 @@ mod tests {
         #[test]
         fn insufficient_matches_finish_normally_and_next_find_uses_fresh_snapshot()
          {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
             session.handle_input_key(
                 InputId(1),
@@ -7433,11 +7671,12 @@ mod tests {
 
             begin_find(&mut session, 2);
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_unchanged_update(&update);
             assert!(matches!(session.execution, FieldExecutionState::Idle));
@@ -7603,6 +7842,7 @@ mod tests {
 
         #[test]
         fn retires_when_selection_readback_is_unavailable() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -7617,11 +7857,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
 
             let queued = session.handle_input_key(
                 InputId(3),
@@ -7659,6 +7900,7 @@ mod tests {
             ];
 
             for (name, observed_text, start, length) in cases {
+                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = FieldSession::new(FieldSessionId(1));
                 session.mode = Mode::Normal;
                 session.handle_input_key(
@@ -7674,13 +7916,14 @@ mod tests {
 
                 let planning_text: Vec<u16> = "hello".encode_utf16().collect();
 
-                session.handle_snapshot_reply(FieldSnapshotReply {
+                let reply = FieldSnapshotReply {
                     session_id: FieldSessionId(1),
                     operation_id: OperationId(0),
                     result: Ok(
                         FieldSnapshot::new(&planning_text, 0, 0).unwrap()
                     ),
-                });
+                };
+                session.handle_snapshot_reply(reply, &mut registers);
 
                 let queued = session.handle_input_key(
                     InputId(3),
@@ -7736,6 +7979,7 @@ mod tests {
 
         #[test]
         fn ignores_matching_caret_completion_after_retirement() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -7750,11 +7994,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
             assert!(matches!(
                 session.execution.pending_request(),
                 Some(PendingFieldRequest::SelectionChange {
@@ -7786,6 +8031,7 @@ mod tests {
 
         #[test]
         fn unresolved_preserves_selection_change_until_verified_completion() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -7800,11 +8046,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
 
             let update =
                 session.handle_selection_change_reply(SelectionChangeReply {
@@ -7844,6 +8091,7 @@ mod tests {
 
         #[test]
         fn accepts_verified_selection_change() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
@@ -7859,11 +8107,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
 
             assert!(matches!(
                 session.execution.pending_request(),
@@ -7890,6 +8139,7 @@ mod tests {
 
         #[test]
         fn refused_before_change_works() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
@@ -7905,11 +8155,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
 
             let update =
                 session.handle_selection_change_reply(SelectionChangeReply {
@@ -7950,6 +8201,7 @@ mod tests {
 
         #[test]
         fn finishes_without_movement_when_find_has_no_match() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -7964,11 +8216,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert!(update.requests.is_empty());
             assert_eq!(update.failure, None);
@@ -7980,6 +8233,7 @@ mod tests {
 
         #[test]
         fn retires_on_nonempty_selection_before_planning() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -7994,11 +8248,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 2).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -8012,6 +8267,7 @@ mod tests {
 
         #[test]
         fn retires_when_caret_splits_a_grapheme() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -8026,11 +8282,12 @@ mod tests {
             );
 
             let text: Vec<u16> = "e\u{301} hello".encode_utf16().collect();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 1, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -8044,6 +8301,7 @@ mod tests {
 
         #[test]
         fn retires_unavailable_target_and_passes_through_new_keys() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -8057,11 +8315,12 @@ mod tests {
                 supported_field_facts(),
             );
 
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Err(FieldSnapshotFailure::TargetUnavailable),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -8086,6 +8345,7 @@ mod tests {
 
         #[test]
         fn reports_snapshot_acquisition_failure_and_ignores_duplicate() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -8099,11 +8359,12 @@ mod tests {
                 supported_field_facts(),
             );
 
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(
                 update.failure,
@@ -8114,11 +8375,13 @@ mod tests {
             assert_eq!(update.ui_state.pending_input, "");
             assert!(matches!(session.execution, FieldExecutionState::Idle));
 
-            let duplicate = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Err(FieldSnapshotFailure::AcquisitionFailed),
-            });
+            };
+            let duplicate =
+                session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(duplicate.failure, None);
             assert!(duplicate.requests.is_empty());
@@ -8127,6 +8390,7 @@ mod tests {
 
         #[test]
         fn ignores_wrong_kind_replies_with_matching_ids() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -8156,16 +8420,18 @@ mod tests {
             ));
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(1),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
             assert!(update.requests.is_empty());
             assert!(matches!(
                 session.execution.pending_request(),
@@ -8181,6 +8447,7 @@ mod tests {
 
         #[test]
         fn requests_selection_change_for_matching_snapshot() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
@@ -8197,11 +8464,12 @@ mod tests {
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: session.id,
                 operation_id: OperationId(0),
                 result: Ok(snapshot),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert_eq!(update.ui_state.mode, Mode::Normal);
             assert_eq!(update.ui_state.pending_input, "");
@@ -8228,6 +8496,7 @@ mod tests {
 
         #[test]
         fn ignores_reply_for_another_operation() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
 
@@ -8245,11 +8514,12 @@ mod tests {
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, 0, 0).unwrap();
 
-            let update = session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: session.id,
                 operation_id: OperationId(99),
                 result: Ok(snapshot),
-            });
+            };
+            let update = session.handle_snapshot_reply(reply, &mut registers);
 
             assert!(update.requests.is_empty());
             assert_eq!(update.ui_state.mode, Mode::Normal);
@@ -8331,6 +8601,7 @@ mod tests {
 
         #[test]
         fn defers_busy_input_without_replacing_pending_operation() {
+            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = FieldSession::new(FieldSessionId(1));
             session.mode = Mode::Normal;
             session.handle_input_key(
@@ -8376,11 +8647,12 @@ mod tests {
             ));
 
             let text: Vec<u16> = "hello".encode_utf16().collect();
-            session.handle_snapshot_reply(FieldSnapshotReply {
+            let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
                 result: Ok(FieldSnapshot::new(&text, 0, 0).unwrap()),
-            });
+            };
+            session.handle_snapshot_reply(reply, &mut registers);
             let response = session.handle_input_key(
                 InputId(4),
                 char_input('f'),

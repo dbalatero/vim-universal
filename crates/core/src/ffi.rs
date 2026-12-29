@@ -684,8 +684,8 @@ pub unsafe extern "C" fn vu_session_reply_to_snapshot(
         let reply = unsafe { reply.decode()? };
 
         let update = session_registry()
-            .with_session(handle, |session| {
-                session.handle_snapshot_reply(reply)
+            .with_session_and_registers(handle, |session, registers| {
+                session.handle_snapshot_reply(reply, registers)
             })
             .map_err(session_registry_error_status)?;
 
