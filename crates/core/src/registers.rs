@@ -12,6 +12,35 @@ pub(crate) struct RegisterValue {
     pub style: RegisterStyle,
 }
 
+const CR: u16 = b'\r' as u16;
+const LF: u16 = b'\n' as u16;
+
+impl RegisterValue {
+    pub(crate) fn into_single_line(self) -> Self {
+        let mut units = self.text.into_iter().peekable();
+
+        let mut single_line: Vec<u16> = Vec::new();
+
+        while let Some(unit) = units.next() {
+            if unit == CR && units.peek() == Some(&LF) {
+                // consume the next \n, so we don't convert \r\n into two spaces
+                units.next();
+            }
+
+            if unit == CR || unit == LF {
+                single_line.push(u16::from(b' '));
+            } else {
+                single_line.push(unit);
+            }
+        }
+
+        Self {
+            text: single_line,
+            style: RegisterStyle::Characterwise,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardMode {
     Independent,
@@ -109,6 +138,44 @@ mod tests {
         RegisterValue {
             text: text.encode_utf16().collect(),
             style,
+        }
+    }
+
+    mod into_single_line {
+        use super::*;
+
+        #[test]
+        fn replaces_each_line_break_with_one_space() {
+            for (input, expected) in [
+                ("one\ntwo", "one two"),
+                ("one\rtwo", "one two"),
+                ("one\r\ntwo", "one two"),
+                ("one\n\ntwo", "one  two"),
+                ("\r\none\r\r\ntwo\n", " one  two "),
+            ] {
+                for style in [Linewise, Characterwise] {
+                    let original = value(input, style);
+
+                    let flattened = original.into_single_line();
+
+                    assert_eq!(
+                        flattened,
+                        value(expected, Characterwise),
+                        "{style:?} {input:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn converts_linewise_text_without_adding_a_separator() {
+            for input in ["", "cat", "  e\u{301}\t\u{1F600} "] {
+                let original = value(input, Linewise);
+
+                let flattened = original.into_single_line();
+
+                assert_eq!(flattened, value(input, Characterwise));
+            }
         }
     }
 

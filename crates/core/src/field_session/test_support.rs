@@ -13,6 +13,7 @@ struct HistoryEntry {
 // A plain-text fake adapter. It executes requests and reports its own
 // modeled field state, rather than echoing a verification verdict.
 pub(super) struct FakeField {
+    pub(super) facts: FieldInputFacts,
     pub(super) text: Vec<u16>,
     pub(super) registers: Registers,
     selection: Range<usize>,
@@ -40,6 +41,7 @@ impl FakeField {
         text.extend(after.encode_utf16());
 
         Self {
+            facts: supported_field_facts(),
             text,
             registers: Registers::new(ClipboardMode::Independent),
             selection,
@@ -119,7 +121,8 @@ impl FakeField {
         id: u64,
         key: char,
     ) -> KeyResponse {
-        let response = press_char(session, id, key);
+        let response =
+            session.handle_input_key(InputId(id), char_input(key), self.facts);
         match response.decision {
             KeyHandlingDecision::Defer => {
                 self.retained.push((InputId(id), key))

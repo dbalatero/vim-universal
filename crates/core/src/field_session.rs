@@ -63,6 +63,8 @@ pub struct FieldSession {
     /// When we move with j/k, we want to remember what column the user started
     /// from so we can target that column if it exists on each line.
     preferred_column: Option<PreferredColumn>,
+
+    is_multiline: bool,
 }
 
 enum FieldSessionLifecycle {
@@ -84,6 +86,8 @@ impl FieldSession {
             lifecycle: FieldSessionLifecycle::Active,
             queued_inputs: VecDeque::new(),
             preferred_column: None,
+            // This gets actually set in handle_input_key().
+            is_multiline: false,
         }
     }
 
@@ -154,6 +158,7 @@ impl FieldSession {
         facts: FieldInputFacts,
     ) -> KeyResponse {
         self.notice = None;
+        self.is_multiline = facts.is_multiline;
 
         if self.is_retired() {
             // If this session is retired, we should passthru keys to the OS
@@ -1158,6 +1163,15 @@ impl FieldSession {
             registers.put_source(RegisterTarget::Default)
         else {
             return self.finish_operation();
+        };
+
+        // A newline can submit a single-line field. Flatten embedded breaks
+        // and put characterwise so we don't add a separator. Only this copy
+        // changes, preserving the original register for multiline fields.
+        let value = if self.is_multiline {
+            value
+        } else {
+            value.into_single_line()
         };
 
         match value.style {
@@ -5922,9 +5936,8 @@ mod tests {
                 assert!(session.execution.pending_request().is_none());
             }
 
-            fn run_keys(keys: &str, before: &str) -> FakeField {
+            fn run_keys(keys: &str, mut field: FakeField) -> FakeField {
                 let mut session = normal_session();
-                let mut field = FakeField::from_marked_text(before);
 
                 for (id, key) in (1..).zip(keys.chars()) {
                     let response = field.type_char(&mut session, id, key);
@@ -5950,7 +5963,8 @@ mod tests {
 
             #[test]
             fn repeated_puts_reuse_the_yank_but_clear_the_count() {
-                let field = run_keys("yl2pP", "a|bc");
+                let field =
+                    run_keys("yl2pP", FakeField::from_marked_text("a|bc"));
 
                 assert_eq!(field.marked_text(), "abb|bbc");
                 assert_unnamed_register(
@@ -5960,11 +5974,79 @@ mod tests {
                 );
             }
 
+            fn single_line_field(before: &str) -> FakeField {
+                let mut field = FakeField::from_marked_text(before);
+                field.facts.is_multiline = false;
+                field
+            }
+
+            mod single_line {
+                use super::*;
+
+                #[test]
+                fn puts_a_deleted_line_back_into_the_empty_field() {
+                    let field = run_keys("ddp", single_line_field("|hello"));
+
+                    assert_eq!(field.marked_text(), "hell|o");
+                    assert_unnamed_register(
+                        &field,
+                        "hello",
+                        RegisterStyle::Linewise,
+                    );
+                }
+
+                #[test]
+                fn puts_linewise_yanks_at_the_caret_without_separators() {
+                    for (keys, after) in [
+                        ("yyp", "abab|cc"),
+                        ("yyP", "aab|cbc"),
+                        ("yy2p", "ababcab|cc"),
+                        ("yy2P", "aabcab|cbc"),
+                    ] {
+                        let field = run_keys(keys, single_line_field("a|bc"));
+
+                        assert_eq!(field.marked_text(), after, "{keys}");
+                        assert_unnamed_register(
+                            &field,
+                            "abc",
+                            RegisterStyle::Linewise,
+                        );
+                    }
+                }
+
+                #[test]
+                fn flattening_a_put_preserves_the_yank_for_another_field() {
+                    for (keys, style, after) in [
+                        ("2yy", RegisterStyle::Linewise, "xy\n|a\r\nb"),
+                        ("vjy", RegisterStyle::Characterwise, "x|a\r\nby"),
+                    ] {
+                        let source = run_keys(
+                            keys,
+                            FakeField::from_marked_text("|a\r\nb"),
+                        );
+                        let mut single = single_line_field("|xy");
+                        single.registers = source.registers;
+
+                        let single = run_keys("2p", single);
+
+                        assert_eq!(single.marked_text(), "xa ba |by", "{keys}");
+                        assert_unnamed_register(&single, "a\r\nb", style);
+
+                        let mut multi = FakeField::from_marked_text("|xy");
+                        multi.registers = single.registers;
+                        let multi = run_keys("p", multi);
+
+                        assert_eq!(multi.marked_text(), after, "{keys}");
+                    }
+                }
+            }
+
             mod linewise {
                 use super::*;
 
                 fn check(keys: &str, before: &str, saved: &str, after: &str) {
-                    let field = run_keys(keys, before);
+                    let field =
+                        run_keys(keys, FakeField::from_marked_text(before));
 
                     assert_eq!(
                         field.marked_text(),
@@ -6004,8 +6086,20 @@ mod tests {
 
                 #[test]
                 fn put_queued_during_dd_uses_the_verified_deletion() {
+                    check_queued_put(
+                        FakeField::from_marked_text("|one\ntwo"),
+                        "|two",
+                        "two\n|one",
+                    );
+                    check_queued_put(single_line_field("|one"), "|", "on|e");
+                }
+
+                fn check_queued_put(
+                    mut field: FakeField,
+                    after_delete: &str,
+                    after_put: &str,
+                ) {
                     let mut session = normal_session();
-                    let mut field = FakeField::from_marked_text("|one\ntwo");
                     field.type_char(&mut session, 1, 'd');
                     let delete = field.type_char(&mut session, 2, 'd');
                     let [snapshot] = delete.update.requests.try_into().unwrap();
@@ -6026,7 +6120,7 @@ mod tests {
                         deleted.requests.try_into().unwrap();
                     assert!(field.execute(&mut session, discard).is_none());
                     assert!(field.retained.is_empty());
-                    assert_eq!(field.marked_text(), "|two");
+                    assert_eq!(field.marked_text(), after_delete);
 
                     let planned = field.fulfill(&mut session, snapshot);
                     let [edit] = planned.requests.try_into().unwrap();
@@ -6035,7 +6129,7 @@ mod tests {
                     let finished = field.fulfill(&mut session, caret);
 
                     assert_unchanged_update(&finished);
-                    assert_eq!(field.marked_text(), "two\n|one");
+                    assert_eq!(field.marked_text(), after_put);
                     assert_unnamed_register(
                         &field,
                         "one",
