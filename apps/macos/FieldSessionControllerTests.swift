@@ -243,7 +243,10 @@ final class FieldSessionControllerTests: XCTestCase {
         let posted = try XCTUnwrap(posts.first)
         XCTAssertEqual(posted.pid, getpid())
         XCTAssertEqual(posted.event.type, .keyDown)
-        XCTAssertEqual(posted.event.getIntegerValueField(.keyboardEventKeycode), 7)
+        XCTAssertEqual(
+            posted.event.getIntegerValueField(.keyboardEventKeycode),
+            7
+        )
         XCTAssertEqual(posted.event.timestamp, 123_456)
     }
 
@@ -264,12 +267,20 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         var decision: KeyHandlingDecision?
 
-        let posts = try await postsAfterDeferredX(switchFocus: false) { controller in
-            decision = controller.handleKey(.character("y"), targetPID: getpid(), event: y)
+        let posts = try await postsAfterDeferredX(switchFocus: false) {
+            controller in
+            decision = controller.handleKey(
+                .character("y"),
+                targetPID: getpid(),
+                event: y
+            )
         }
 
         XCTAssertEqual(decision, .deferInput)
-        XCTAssertEqual(posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) }, [7, 16])
+        XCTAssertEqual(
+            posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) },
+            [7, 16]
+        )
     }
 
     func testUnfocusedFieldRefusesXDeliveryAndDiscardsQueuedY() async throws {
@@ -280,10 +291,16 @@ final class FieldSessionControllerTests: XCTestCase {
         let facts = try XCTUnwrap(adapter.readInputFacts())
         let session = try FieldSession()
         let original = FieldSessionController.FocusedField(
-            adapter: adapter, session: session, facts: facts, processID: getpid()
+            adapter: adapter,
+            session: session,
+            facts: facts,
+            processID: getpid()
         )
         var field = BridgeTestField(text: "one two")
-        _ = try field.finishMotion(session.submitKey(.escape, facts: facts), in: session)
+        _ = try field.finishMotion(
+            session.submitKey(.escape, facts: facts),
+            in: session
+        )
         let w = try session.submitKey(.character("w"), facts: facts)
         _ = try session.submitKey(.character("i"), facts: facts)
         let x = try session.submitKey(.character("x"), facts: facts)
@@ -294,11 +311,18 @@ final class FieldSessionControllerTests: XCTestCase {
         original.retainedEvents[y.inputId] = try XCTUnwrap(CGEvent(source: nil))
 
         try controller.focusChanged(to: SnapshotProbeField())
-        let update = try await controller.fulfillPlatformRequests(in: delivery, for: original)
+        let update = try await controller.fulfillPlatformRequests(
+            in: delivery,
+            for: original
+        )
 
         guard update.requests.count == 1,
             case .discardInputs(_, let discarded) = update.requests[0]
-        else { return XCTFail("Expected Rust to discard queued y after x was refused") }
+        else {
+            return XCTFail(
+                "Expected Rust to discard queued y after x was refused"
+            )
+        }
         XCTAssertEqual(discarded, [y.inputId])
         XCTAssertTrue(original.retainedEvents.isEmpty)
     }
@@ -309,7 +333,10 @@ final class FieldSessionControllerTests: XCTestCase {
             CGEvent(keyboardEventSource: nil, virtualKey: 16, keyDown: true)
         )
 
-        let posts = try await postsAfterDeferredX(switchFocus: false, queuedY: y) { controller in
+        let posts = try await postsAfterDeferredX(
+            switchFocus: false,
+            queuedY: y
+        ) { controller in
             do {
                 try controller.focusChanged(to: nextField)
             } catch {
@@ -317,7 +344,10 @@ final class FieldSessionControllerTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) }, [7])
+        XCTAssertEqual(
+            posts.map { $0.event.getIntegerValueField(.keyboardEventKeycode) },
+            [7]
+        )
         XCTAssertEqual(posts.map(\.pid), [getpid()])
     }
 
@@ -414,14 +444,22 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         try await waitForCaret(at: 0, in: editor)
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("f"),
+                targetPID: getpid(),
+                event: event
+            ),
             .consume
         )
 
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("i"),
+                targetPID: getpid(),
+                event: event
+            ),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
@@ -518,7 +556,11 @@ final class FieldSessionControllerTests: XCTestCase {
         try controller.focusChanged(to: AXFieldAdapter(second.element))
 
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("f"),
+                targetPID: getpid(),
+                event: event
+            ),
             .passThrough
         )
     }
@@ -601,7 +643,11 @@ final class FieldSessionControllerTests: XCTestCase {
         await waitForQueuedKeyWork()
         XCTAssertEqual(first.editor.selectedRange(), caret)
         XCTAssertEqual(
-            controller.handleKey(.character("x"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("x"),
+                targetPID: getpid(),
+                event: event
+            ),
             .passThrough
         )
     }
@@ -841,18 +887,27 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(editor.string, "one two")
     }
 
-    func testDeleteWordPostsOneBackspaceAndCompletesInNormalMode() async throws {
+    func testDeleteWordPostsOneBackspaceAndCompletesInNormalMode() async throws
+    {
         let (element, editor) = try await testAXField(
-            "one two", multiline: true, selection: NSRange(location: 1, length: 0)
+            "one two",
+            multiline: true,
+            selection: NSRange(location: 1, length: 0)
         )
         var posts: [CGEventType] = []
         let controller = FieldSessionController { event, pid in
             XCTAssertEqual(pid, getpid())
-            XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), 51)
+            XCTAssertEqual(
+                event.getIntegerValueField(.keyboardEventKeycode),
+                51
+            )
             XCTAssertEqual(event.flags.rawValue, 0)
             posts.append(event.type)
             if event.type == .keyDown {
-                XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 4))
+                XCTAssertEqual(
+                    editor.selectedRange(),
+                    NSRange(location: 0, length: 4)
+                )
                 editor.deleteBackward(nil)
             }
         }
@@ -943,10 +998,13 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(press(.character("i")), .consume)
     }
 
-    func testDeleteWordWithCollapsedSelectionSkipsBackspaceAndRetiresSession() async throws {
+    func testDeleteWordWithCollapsedSelectionSkipsBackspaceAndRetiresSession()
+        async throws
+    {
         let field = SnapshotProbeField()
         let snapshot = FieldSnapshotOutcome.available(
-            text: "one two", selection: NSRange(location: 0, length: 0)
+            text: "one two",
+            selection: NSRange(location: 0, length: 0)
         )
         var selectionAttempts = 0
         var selectionReads = 0
@@ -1016,19 +1074,31 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         try await waitForCaret(at: 0, in: editor)
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: fieldPID, event: event),
+            controller.handleKey(
+                .character("f"),
+                targetPID: fieldPID,
+                event: event
+            ),
             .consume
         )
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: otherPID, event: event),
+            controller.handleKey(
+                .character("i"),
+                targetPID: otherPID,
+                event: event
+            ),
             .passThrough
         )
         await waitForQueuedKeyWork()
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: fieldPID, event: event),
+            controller.handleKey(
+                .character("i"),
+                targetPID: fieldPID,
+                event: event
+            ),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
@@ -1068,21 +1138,37 @@ final class FieldSessionControllerTests: XCTestCase {
         try await waitForCaret(at: 0, in: editor)
 
         XCTAssertEqual(
-            controller.handleKey(.character("f"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("f"),
+                targetPID: getpid(),
+                event: event
+            ),
             .consume
         )
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("i"),
+                targetPID: getpid(),
+                event: event
+            ),
             .consume
         )
         try await waitForCaret(at: 3, in: editor)
 
         XCTAssertEqual(
-            controller.handleKey(.character("i"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("i"),
+                targetPID: getpid(),
+                event: event
+            ),
             .consume
         )
         XCTAssertEqual(
-            controller.handleKey(.character("x"), targetPID: getpid(), event: event),
+            controller.handleKey(
+                .character("x"),
+                targetPID: getpid(),
+                event: event
+            ),
             .passThrough
         )
         editor.insertText("x", replacementRange: editor.selectedRange())
@@ -1360,7 +1446,8 @@ private final class SnapshotProbeField: FieldAdapter {
             canReadTextAndSelection: true,
             canSetSelection: true,
             isPassword: false,
-            composition: .inactive
+            composition: .inactive,
+            isMultiline: true,
         )
     }
 

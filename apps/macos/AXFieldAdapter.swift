@@ -261,7 +261,8 @@ public final class AXFieldAdapter: FieldAdapter {
                 canReadTextAndSelection: false,
                 canSetSelection: false,
                 isPassword: true,
-                composition: .unknown
+                composition: .unknown,
+                isMultiline: false,
             )
         }
 
@@ -301,7 +302,8 @@ public final class AXFieldAdapter: FieldAdapter {
             canReadTextAndSelection: canReadTextAndSelection,
             canSetSelection: settable.boolValue,
             isPassword: false,
-            composition: readComposition()
+            composition: readComposition(),
+            isMultiline: Self.role(of: element) == kAXTextAreaRole,
         )
     }
 

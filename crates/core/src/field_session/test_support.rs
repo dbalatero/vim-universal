@@ -320,6 +320,7 @@ pub(super) fn supported_field_facts() -> FieldInputFacts {
         can_set_selection: true,
         is_password: false,
         composition: CompositionState::Inactive,
+        is_multiline: true,
     }
 }
 

@@ -25,17 +25,20 @@ public struct FieldInputFacts {
     public let canSetSelection: Bool
     public let isPassword: Bool
     public let composition: CompositionState
+    public let isMultiline: Bool
 
     public init(
         canReadTextAndSelection: Bool,
         canSetSelection: Bool,
         isPassword: Bool,
-        composition: CompositionState
+        composition: CompositionState,
+        isMultiline: Bool
     ) {
         self.canReadTextAndSelection = canReadTextAndSelection
         self.canSetSelection = canSetSelection
         self.isPassword = isPassword
         self.composition = composition
+        self.isMultiline = isMultiline
     }
 }
 
@@ -46,6 +49,7 @@ extension FieldInputFacts {
             can_set_selection: canSetSelection ? 1 : 0,
             is_password: isPassword ? 1 : 0,
             composition: composition.ffiState(),
+            is_multiline: isMultiline ? 1 : 0,
         )
     }
 }

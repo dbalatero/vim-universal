@@ -412,6 +412,7 @@ typedef struct {
   uint32_t can_set_selection;
   uint32_t is_password;
   uint32_t composition;
+  uint32_t is_multiline;
 } VUFieldInputFacts;
 
 /**
