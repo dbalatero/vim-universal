@@ -13,6 +13,7 @@ use protocol::{
     SelectionChangeReply, UiState,
 };
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
@@ -1189,9 +1190,28 @@ impl FieldSession {
             OperatorTarget::Selection => start,
         };
 
-        let expected_text =
-            [&text[..start], replacement_text.as_slice(), &text[end..]]
-                .concat();
+        self.request_replacement(
+            text,
+            start..end,
+            replacement_text,
+            caret_after_replacement,
+        )
+    }
+
+    fn request_replacement(
+        &mut self,
+        text: &[u16],
+        range: Range<usize>,
+        replacement_text: Vec<u16>,
+        caret_after_replacement: usize,
+    ) -> FieldSessionUpdate {
+        let expected_caret = range.start + replacement_text.len();
+        let expected_text = [
+            &text[..range.start],
+            replacement_text.as_slice(),
+            &text[range.end..],
+        ]
+        .concat();
 
         let operation_id = self.allocate_operation_id();
 
@@ -1208,8 +1228,8 @@ impl FieldSession {
         let request = PlatformRequest::ReplaceRange {
             session_id: self.id,
             operation_id,
-            start: range.start(),
-            length: selected.len() as u64,
+            start: Utf16Offset(range.start as u64),
+            length: range.len() as u64,
             replacement: replacement_text,
         };
 
