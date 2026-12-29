@@ -1097,9 +1097,10 @@ impl FieldSession {
         let text = snapshot.text();
         let caret = range.start();
         let style = RegisterStyle::from(&range.kind);
+        let saved = range.register_range(text);
 
         let value = RegisterValue {
-            text: text[range.register_range(text)].to_vec(),
+            text: text[saved.clone()].to_vec(),
             style,
         };
 
@@ -1109,19 +1110,31 @@ impl FieldSession {
             value,
         );
 
-        if self.mode == Mode::Normal && caret.0 == snapshot.selection().start()
+        let mut update = if self.mode == Mode::Normal
+            && caret.0 == snapshot.selection().start()
         {
-            // Already in the right spot, so we can return early
-            return self.finish_operation();
+            self.finish_operation()
+        } else {
+            let request =
+                self.request_selection_change(Mode::Normal, caret, 0, text);
+
+            FieldSessionUpdate {
+                requests: vec![request],
+                ..self.empty_update()
+            }
+        };
+
+        // The range belongs to this snapshot, before any queued edits.
+        if !saved.is_empty() {
+            let highlight = PlatformRequest::HighlightRange {
+                session_id: self.id,
+                start: Utf16Offset(saved.start as u64),
+                length: saved.len() as u64,
+            };
+            update.requests.insert(0, highlight);
         }
 
-        let request =
-            self.request_selection_change(Mode::Normal, caret, 0, text);
-
-        FieldSessionUpdate {
-            requests: vec![request],
-            ..self.empty_update()
-        }
+        update
     }
 
     fn handle_replacement(
@@ -2162,6 +2175,39 @@ mod tests {
                     style,
                 }))
             );
+        }
+
+        fn check_yank_highlight(
+            session: &mut FieldSession,
+            field: &mut FakeField,
+            update: &mut FieldSessionUpdate,
+            saved: &str,
+        ) {
+            if saved.is_empty() {
+                return;
+            }
+
+            let highlight = update.requests.remove(0);
+            let PlatformRequest::HighlightRange {
+                session_id,
+                start,
+                length,
+            } = &highlight
+            else {
+                panic!("expected highlight before any other requests");
+            };
+
+            assert_eq!(*session_id, session.id);
+            let start = start.as_usize();
+            let end = start + *length as usize;
+            assert_eq!(
+                &field.text[start..end],
+                saved.encode_utf16().collect::<Vec<_>>()
+            );
+
+            let before = field.marked_text();
+            assert!(field.execute(session, highlight).is_none());
+            assert_eq!(field.marked_text(), before);
         }
 
         fn begin_find(session: &mut FieldSession, first_input: u64) {
@@ -3519,9 +3565,15 @@ mod tests {
 
                     let yank = field.type_char(&mut session, id, 'y');
                     assert_eq!(yank.decision, KeyHandlingDecision::Consume);
-                    let plan =
+                    let mut plan =
                         fulfill_one(&mut session, &mut field, yank.update);
 
+                    check_yank_highlight(
+                        &mut session,
+                        &mut field,
+                        &mut plan,
+                        saved,
+                    );
                     assert_unnamed_register(
                         &field,
                         saved,
@@ -5516,9 +5568,15 @@ mod tests {
                 else {
                     panic!("expected a snapshot for {keys}");
                 };
-                let update = field.fulfill(&mut session, snapshot);
+                let mut update = field.fulfill(&mut session, snapshot);
 
                 assert_eq!(update.failure, None, "{keys}");
+                check_yank_highlight(
+                    &mut session,
+                    &mut field,
+                    &mut update,
+                    saved,
+                );
                 assert_unnamed_register(&field, saved, style);
 
                 if before == after {

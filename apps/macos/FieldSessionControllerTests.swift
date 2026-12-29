@@ -6,6 +6,42 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
+    func testYankHighlightLeavesTheNativeSelectionAlone() async throws {
+        let field = SnapshotProbeField()
+        let session = try FieldSession()
+        let facts = try XCTUnwrap(field.readInputFacts())
+        var text = BridgeTestField(text: "one two")
+        _ = try text.finishMotion(
+            session.submitKey(.escape, facts: facts),
+            in: session
+        )
+        field.onReadSnapshot = {
+            .available(
+                text: "one two",
+                selection: NSRange(location: 0, length: 0)
+            )
+        }
+        let controller = FieldSessionController()
+        let focused = FieldSessionController.FocusedField(
+            adapter: field,
+            session: session,
+            facts: facts,
+            processID: getpid()
+        )
+
+        _ = try session.submitKey(.character("y"), facts: facts)
+        let motion = try session.submitKey(.character("w"), facts: facts)
+        let result = try await controller.fulfillPlatformRequests(
+            in: motion.update,
+            for: focused
+        )
+
+        XCTAssertNil(result.failure)
+        guard case .highlightRange(_, 0, 4)? = result.requests.first else {
+            return XCTFail("Expected a highlight over the first word and space")
+        }
+    }
+
     func testEscapeEntersNormalAfterStaleSelectionReadback() async throws {
         let field = SnapshotProbeField()
         let original = FieldSnapshotOutcome.available(

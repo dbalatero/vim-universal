@@ -450,6 +450,10 @@ public final class FieldSessionController {
                             outcome: snapshot
                         )
                     )
+                case .highlightRange(let sessionId, let start, let length):
+                    log.debug(
+                        "HighlightRange session=\(sessionId) utf16Start=\(start) utf16Length=\(length)"
+                    )
                 case .setSelection(
                     let sessionId,
                     let operationId,
