@@ -1,5 +1,12 @@
 # Planning journal
 
+## 2026-12-29 — Track multiline Slack selection offsets separately
+
+Filed [VIM-49](https://linear.app/vim-universal/issue/VIM-49) in the backlog.
+After Shift-Return and text insertion, Slack reported caret offset 17 for
+18 UTF-16 units of text. The ticket covers translating selection offsets in
+Swift. Native newline delivery remains part of the linewise put work.
+
 ## 2026-12-14 — Reconcile Milestone 2 after the Slack fixes
 
 Marked VIM-43, VIM-44, VIM-28 and VIM-31 Done in Linear. VIM-40 remains
