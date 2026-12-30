@@ -42,6 +42,7 @@ Take one small step at a time. Give me room to propose an approach, explain unfa
 - Maintain a concise, living TODO checklist for the current PR in the chat. Update it as we complete steps or change scope, and identify the next small step. Preserve it across context compaction.
 - Separate current-PR work from follow-up PRs so the checklist does not silently expand to the whole ticket. Mark implementation and verification separately; do not mark work done based only on an acknowledgment like "ok".
 - Keep this checklist in conversation unless I ask for a file or ticket update. Show the full current-PR checklist each time an item is checked off and whenever I ask for it.
+- When you mention line numbers, always include the filename like `filename.rs:1234`.
 
 # Iterating on Vim motions
 
