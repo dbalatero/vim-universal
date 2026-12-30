@@ -1178,6 +1178,18 @@ final class FieldSessionControllerTests: XCTestCase {
 
 @MainActor
 final class ReplacementTests: XCTestCase {
+    func testSingleLinePutPostsOnlyTextAndKeepsTheSessionActive() async throws {
+        try await checkReplacement(
+            in: "abc",
+            isMultiline: false,
+            keys: "yyp",
+            range: NSRange(location: 2, length: 0),
+            payloads: ["abc"],
+            expectedText: "ababcc",
+            expectedCaret: 4
+        )
+    }
+
     func testLinewisePutAtEOFLandsAfterIndentation() async throws {
         try await checkReplacement(
             in: "  cat",
@@ -1296,6 +1308,7 @@ final class ReplacementTests: XCTestCase {
 
     private func checkReplacement(
         in original: String,
+        isMultiline: Bool = true,
         keys: String,
         range: NSRange,
         payloads: [String],
@@ -1303,6 +1316,7 @@ final class ReplacementTests: XCTestCase {
         expectedCaret: Int
     ) async throws {
         let field = SnapshotProbeField()
+        field.isMultiline = isMultiline
 
         // Let AppKit interpret the events. Splicing their payloads into a
         // string would hide dropped text after a leading newline or tab.
@@ -1436,6 +1450,7 @@ final class ReplacementTests: XCTestCase {
 }
 
 private final class SnapshotProbeField: FieldAdapter {
+    var isMultiline = true
     var onReadSnapshot: () -> FieldSnapshotOutcome = { .acquisitionFailed }
     var onSetSelection: ((UInt64, UInt64) -> SelectionChangeOutcome)?
 
@@ -1447,7 +1462,7 @@ private final class SnapshotProbeField: FieldAdapter {
             canSetSelection: true,
             isPassword: false,
             composition: .inactive,
-            isMultiline: true,
+            isMultiline: isMultiline,
         )
     }
 
