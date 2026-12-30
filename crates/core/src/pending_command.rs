@@ -184,7 +184,9 @@ impl PendingCommand {
                             (None, Mode::Normal) => {
                                 *self = Self::new();
                                 VimParseResult::Complete(
-                                    VimCommand::EnterInsertMode,
+                                    VimCommand::EnterInsertMode(
+                                        InsertPlacement::Here,
+                                    ),
                                 )
                             }
                             _ => self.await_inner_text_object(),
@@ -567,10 +569,15 @@ pub(crate) enum PutPlacement {
     Selection { preserve_register: bool },
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InsertPlacement {
+    Here, // i
+}
+
 /// A complete Vim editing intent.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum VimCommand {
-    EnterInsertMode,
+    EnterInsertMode(InsertPlacement),
     EnterVisualMode,
     ExitVisualMode,
 
@@ -1254,7 +1261,9 @@ mod tests {
 
             assert!(matches!(
                 result,
-                VimParseResult::Complete(VimCommand::EnterInsertMode)
+                VimParseResult::Complete(VimCommand::EnterInsertMode(
+                    InsertPlacement::Here
+                ))
             ));
             assert!(pending.display_text().is_empty());
         }

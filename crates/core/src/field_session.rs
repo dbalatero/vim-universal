@@ -32,8 +32,8 @@ use crate::motion::{
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    OperatorTarget, PendingCommand, PutPlacement, VimCommand, VimMotion,
-    VimOperator, VimParseResult,
+    InsertPlacement, OperatorTarget, PendingCommand, PutPlacement, VimCommand,
+    VimMotion, VimOperator, VimParseResult,
 };
 use crate::registers::{
     PutSource, RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue,
@@ -550,7 +550,7 @@ impl FieldSession {
                         };
                     }
                     VimCommand::HistoryStep(_)
-                    | VimCommand::EnterInsertMode
+                    | VimCommand::EnterInsertMode(_)
                     | VimCommand::EnterVisualMode
                     | VimCommand::Put { .. }
                     | VimCommand::ExitVisualMode => {
@@ -1053,7 +1053,9 @@ impl FieldSession {
 
         if matches!(
             parsed,
-            VimParseResult::Complete(VimCommand::EnterInsertMode)
+            VimParseResult::Complete(VimCommand::EnterInsertMode(
+                InsertPlacement::Here
+            ))
         ) {
             self.mode = Mode::Insert;
         }
@@ -1066,7 +1068,9 @@ impl FieldSession {
         };
 
         let platform_requests = match parsed {
-            VimParseResult::Complete(VimCommand::EnterInsertMode) => Vec::new(),
+            VimParseResult::Complete(VimCommand::EnterInsertMode(
+                InsertPlacement::Here,
+            )) => Vec::new(),
             VimParseResult::Complete(
                 command @ (VimCommand::Move(_)
                 | VimCommand::ExtendSelection(_)
@@ -1738,7 +1742,7 @@ impl FieldSession {
                 ..
             } => motion,
             VimCommand::HistoryStep(_)
-            | VimCommand::EnterInsertMode
+            | VimCommand::EnterInsertMode(_)
             | VimCommand::EnterVisualMode
             | VimCommand::Put { .. }
             | VimCommand::ExitVisualMode => {
