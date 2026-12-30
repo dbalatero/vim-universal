@@ -2,6 +2,7 @@ use super::protocol::CompositionState;
 use super::*;
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Modifiers;
+use crate::registers::ClipboardMode;
 use std::ops::Range;
 
 struct HistoryEntry {
@@ -13,6 +14,7 @@ struct HistoryEntry {
 // modeled field state, rather than echoing a verification verdict.
 pub(super) struct FakeField {
     pub(super) text: Vec<u16>,
+    pub(super) registers: Registers,
     selection: Range<usize>,
     undo_history: Vec<HistoryEntry>,
     redo_history: Vec<HistoryEntry>,
@@ -39,6 +41,7 @@ impl FakeField {
 
         Self {
             text,
+            registers: Registers::new(ClipboardMode::Independent),
             selection,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
@@ -84,12 +87,30 @@ impl FakeField {
     }
 
     pub(super) fn snapshot(&self) -> FieldSnapshot<'_> {
-        FieldSnapshot::new(
-            &self.text,
-            self.selection.start as u64,
-            self.selection.len() as u64,
-        )
-        .expect("valid fake field selection")
+        Self::snapshot_of(&self.text, &self.selection)
+    }
+
+    fn snapshot_of<'text>(
+        text: &'text [u16],
+        selection: &Range<usize>,
+    ) -> FieldSnapshot<'text> {
+        FieldSnapshot::new(text, selection.start as u64, selection.len() as u64)
+            .expect("valid fake field selection")
+    }
+
+    pub(super) fn reply_to_deletion(
+        &mut self,
+        session: &mut FieldSession,
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+    ) -> FieldSessionUpdate {
+        let reply = DeletionReply {
+            session_id,
+            operation_id,
+            readback: Ok(Self::snapshot_of(&self.text, &self.selection)),
+        };
+
+        session.handle_deletion_reply(reply, &mut self.registers)
     }
 
     pub(super) fn type_char(
@@ -209,11 +230,7 @@ impl FakeField {
                 self.selection = start..start + length;
                 self.replace_selection(&[]);
 
-                session.handle_deletion_reply(DeletionReply {
-                    session_id,
-                    operation_id,
-                    readback: Ok(self.snapshot()),
-                })
+                self.reply_to_deletion(session, session_id, operation_id)
             }
             PlatformRequest::ReplaceRange {
                 session_id,

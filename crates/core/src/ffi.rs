@@ -769,8 +769,8 @@ pub unsafe extern "C" fn vu_session_reply_to_deletion(
         };
 
         let update = session_registry()
-            .with_session(handle, |session| {
-                session.handle_deletion_reply(reply)
+            .with_session_and_registers(handle, |session, registers| {
+                session.handle_deletion_reply(reply, registers)
             })
             .map_err(session_registry_error_status)?;
         Ok(VUOwnedSessionUpdate::from_update(update))

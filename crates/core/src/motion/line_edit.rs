@@ -3,18 +3,13 @@
 use icu_segmenter::GraphemeClusterSegmenter;
 
 use super::{
-    CRLF, CursorPolicy, LineMotionError, MotionRange, MotionRangeKind, is_blank,
+    CRLF, CursorPolicy, DeletionPlan, LineMotionError, MotionRange,
+    MotionRangeKind, is_blank,
 };
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{
     Utf16Offset, logical_line_range, previous_line_end_before,
 };
-
-pub(crate) struct LineDeletion {
-    /// Half-open UTF-16 range in the original snapshot.
-    pub(crate) range: std::ops::Range<usize>,
-    pub(crate) caret_after_deletion: Utf16Offset,
-}
 
 fn next_line_start(text: &[u16], line_end: usize) -> usize {
     line_end
@@ -81,7 +76,7 @@ fn line_contents(text: &[u16], motion: &MotionRange) -> std::ops::Range<usize> {
 pub(crate) fn plan_line_change(
     text: &[u16],
     motion: &MotionRange,
-) -> LineDeletion {
+) -> DeletionPlan {
     let lines = line_contents(text, motion);
     let first_line = &text[logical_line_range(text, lines.start)];
     let indent_len = first_line
@@ -98,9 +93,10 @@ pub(crate) fn plan_line_change(
         .unwrap_or(0);
     let start = lines.start + indent_end;
 
-    LineDeletion {
-        range: start..lines.end,
-        caret_after_deletion: Utf16Offset(start as u64),
+    DeletionPlan {
+        delete_range: start..lines.end,
+        register_range: lines,
+        caret_after_deletion: Some(Utf16Offset(start as u64)),
     }
 }
 
@@ -108,7 +104,7 @@ pub(crate) fn plan_line_change(
 pub(crate) fn plan_line_deletion(
     text: &[u16],
     motion: &MotionRange,
-) -> LineDeletion {
+) -> DeletionPlan {
     let line = line_contents(text, motion);
     let last_end = line.end;
     let origin = motion.origin.as_usize();
@@ -131,9 +127,10 @@ pub(crate) fn plan_line_deletion(
                 CursorPolicy::OnCharacter,
             );
 
-        return LineDeletion {
-            range: line.start..next_start,
-            caret_after_deletion: Utf16Offset(caret as u64),
+        return DeletionPlan {
+            delete_range: line.start..next_start,
+            register_range: line,
+            caret_after_deletion: Some(Utf16Offset(caret as u64)),
         };
     }
 
@@ -146,16 +143,18 @@ pub(crate) fn plan_line_deletion(
                 CursorPolicy::OnCharacter,
             );
 
-        return LineDeletion {
-            range: previous_end..text.len(),
-            caret_after_deletion: Utf16Offset(caret as u64),
+        return DeletionPlan {
+            delete_range: previous_end..text.len(),
+            register_range: line,
+            caret_after_deletion: Some(Utf16Offset(caret as u64)),
         };
     }
 
     // Deleting every line leaves an empty field.
-    LineDeletion {
-        range: 0..text.len(),
-        caret_after_deletion: Utf16Offset(0),
+    DeletionPlan {
+        delete_range: 0..text.len(),
+        register_range: line,
+        caret_after_deletion: Some(Utf16Offset(0)),
     }
 }
 
@@ -204,13 +203,13 @@ mod tests {
 
     #[test]
     fn line_change_preserves_indentation_and_the_last_line_ending() {
-        for (input, origin, count, range) in [
-            (" \ta\r\n  b\r\nc", 2, 2, 2..8),
-            ("  😀", 2, 1, 2..4),
-            ("  a\n😀", 2, u32::MAX, 2..6),
-            (" \t", 0, 1, 2..2),
-            ("one\n\nthree", 4, 1, 4..4),
-            (" \u{301}x", 0, 1, 0..3),
+        for (input, origin, count, deleted, saved) in [
+            (" \ta\r\n  b\r\nc", 2, 2, 2..8, 0..8),
+            ("  😀", 2, 1, 2..4, 0..4),
+            ("  a\n😀", 2, u32::MAX, 2..6, 0..6),
+            (" \t", 0, 1, 2..2, 0..2),
+            ("one\n\nthree", 4, 1, 4..4, 4..4),
+            (" \u{301}x", 0, 1, 0..3, 0..3),
         ] {
             let text: Vec<_> = input.encode_utf16().collect();
             let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
@@ -221,9 +220,10 @@ mod tests {
 
             assert_eq!(
                 plan.caret_after_deletion,
-                Utf16Offset(range.start as u64)
+                Some(Utf16Offset(deleted.start as u64))
             );
-            assert_eq!(plan.range, range, "{input:?}");
+            assert_eq!(plan.delete_range, deleted, "{input:?}");
+            assert_eq!(plan.register_range, saved, "{input:?}");
         }
     }
 
@@ -232,19 +232,19 @@ mod tests {
 
         #[test]
         fn deletes_one_logical_line_and_preserves_the_grapheme_column() {
-            for (input, origin, deleted, caret) in [
-                ("one\ntwo\nthree", 5, 4..8, 5),
-                ("one\ntwo", 5, 3..7, 1),
-                ("one\r\ntwo\r\nthree", 6, 5..10, 6),
-                ("one\r\ntwo", 6, 3..8, 1),
-                ("one\rtwo", 2, 0..4, 2),
-                ("long\nx", 3, 0..5, 0),
-                ("😀x\na😀z", 2, 0..4, 1),
-                ("abc\ne\u{301}x", 1, 0..4, 2),
-                ("one\n\nthree", 4, 4..5, 4),
-                ("one\n", 4, 3..4, 0),
-                ("one", 1, 0..3, 0),
-                ("", 0, 0..0, 0),
+            for (input, origin, deleted, saved, caret) in [
+                ("one\ntwo\nthree", 5, 4..8, 4..7, 5),
+                ("one\ntwo", 5, 3..7, 4..7, 1),
+                ("one\r\ntwo\r\nthree", 6, 5..10, 5..8, 6),
+                ("one\r\ntwo", 6, 3..8, 5..8, 1),
+                ("one\rtwo", 2, 0..4, 0..3, 2),
+                ("long\nx", 3, 0..5, 0..4, 0),
+                ("😀x\na😀z", 2, 0..4, 0..3, 1),
+                ("abc\ne\u{301}x", 1, 0..4, 0..3, 2),
+                ("one\n\nthree", 4, 4..5, 4..4, 4),
+                ("one\n", 4, 3..4, 4..4, 0),
+                ("one", 1, 0..3, 0..3, 0),
+                ("", 0, 0..0, 0..0, 0),
             ] {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
@@ -253,10 +253,11 @@ mod tests {
                     current_lines_range(&snapshot, 1).unwrap().unwrap();
                 let plan = plan_line_deletion(&text, &motion);
 
-                assert_eq!(plan.range, deleted, "{input:?}");
+                assert_eq!(plan.delete_range, deleted, "{input:?}");
+                assert_eq!(plan.register_range, saved, "{input:?}");
                 assert_eq!(
                     plan.caret_after_deletion,
-                    Utf16Offset(caret),
+                    Some(Utf16Offset(caret)),
                     "{input:?}"
                 );
             }
@@ -264,12 +265,12 @@ mod tests {
 
         #[test]
         fn counted_deletion_keeps_the_original_column_and_stops_at_eof() {
-            for (input, origin, count, deleted, caret) in [
-                ("one\ntwo\nthree\nfour", 5, 2, 4..14, 5),
-                ("one\r\ntwo\r\n\r\nfour", 6, 2, 5..12, 6),
-                ("one\ntwo\nthree", 5, 2, 3..13, 1),
-                ("one\ntwo\nthree", 5, u32::MAX, 3..13, 1),
-                ("one\ntwo\n", 1, u32::MAX, 0..8, 0),
+            for (input, origin, count, deleted, saved, caret) in [
+                ("one\ntwo\nthree\nfour", 5, 2, 4..14, 4..13, 5),
+                ("one\r\ntwo\r\n\r\nfour", 6, 2, 5..12, 5..10, 6),
+                ("one\ntwo\nthree", 5, 2, 3..13, 4..13, 1),
+                ("one\ntwo\nthree", 5, u32::MAX, 3..13, 4..13, 1),
+                ("one\ntwo\n", 1, u32::MAX, 0..8, 0..8, 0),
             ] {
                 let text: Vec<_> = input.encode_utf16().collect();
                 let snapshot = FieldSnapshot::new(&text, origin, 0).unwrap();
@@ -278,10 +279,11 @@ mod tests {
                     current_lines_range(&snapshot, count).unwrap().unwrap();
                 let plan = plan_line_deletion(&text, &motion);
 
-                assert_eq!(plan.range, deleted, "{input:?}");
+                assert_eq!(plan.delete_range, deleted, "{input:?}");
+                assert_eq!(plan.register_range, saved, "{input:?}");
                 assert_eq!(
                     plan.caret_after_deletion,
-                    Utf16Offset(caret),
+                    Some(Utf16Offset(caret)),
                     "{input:?}"
                 );
             }

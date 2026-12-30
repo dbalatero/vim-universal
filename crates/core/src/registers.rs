@@ -1,3 +1,5 @@
+use crate::motion::MotionRangeKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegisterStyle {
     Characterwise,
@@ -40,6 +42,15 @@ pub(crate) struct ClipboardWrite {
 pub(crate) enum PutSource {
     Local(RegisterValue),
     SystemClipboard,
+}
+
+impl From<&MotionRangeKind> for RegisterStyle {
+    fn from(kind: &MotionRangeKind) -> Self {
+        match kind {
+            MotionRangeKind::Characterwise(_) => Self::Characterwise,
+            MotionRangeKind::Linewise => Self::Linewise,
+        }
+    }
 }
 
 impl Registers {
