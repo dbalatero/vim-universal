@@ -536,6 +536,7 @@ pub struct VUFieldInputFacts {
     pub can_set_selection: u32,
     pub is_password: u32,
     pub composition: u32,
+    pub is_multiline: u32,
 }
 
 fn decode_abi_bool(value: u32) -> Result<bool, ()> {
@@ -567,6 +568,8 @@ impl VUFieldInputFacts {
                 VU_COMPOSITION_UNKNOWN => CompositionState::Unknown,
                 _ => return Err(VU_STATUS_INVALID_FIELD_INPUT_FACTS),
             },
+            is_multiline: decode_abi_bool(self.is_multiline)
+                .map_err(|_| VU_STATUS_INVALID_FIELD_INPUT_FACTS)?,
         };
 
         Ok(facts)
@@ -1431,18 +1434,28 @@ mod tests {
                 can_set_selection: 1,
                 is_password: 0,
                 composition: VU_COMPOSITION_INACTIVE,
+                is_multiline: 1,
             });
             cases.push(VUFieldInputFacts {
                 can_read_text_and_selection: 1,
                 can_set_selection: invalid,
                 is_password: 0,
                 composition: VU_COMPOSITION_INACTIVE,
+                is_multiline: 1,
             });
             cases.push(VUFieldInputFacts {
                 can_read_text_and_selection: 1,
                 can_set_selection: 1,
                 is_password: invalid,
                 composition: VU_COMPOSITION_INACTIVE,
+                is_multiline: 1,
+            });
+            cases.push(VUFieldInputFacts {
+                can_read_text_and_selection: 1,
+                can_set_selection: 1,
+                is_password: 0,
+                composition: VU_COMPOSITION_INACTIVE,
+                is_multiline: invalid,
             });
         }
         for invalid in [3, u32::MAX] {
@@ -1451,6 +1464,7 @@ mod tests {
                 can_set_selection: 1,
                 is_password: 0,
                 composition: invalid,
+                is_multiline: 1,
             });
         }
         cases
@@ -1694,7 +1708,7 @@ mod tests {
 
         #[test]
         fn preserves_each_boolean_and_all_composition_states() {
-            for bits in 0_u32..8 {
+            for bits in 0_u32..16 {
                 for (raw_composition, composition) in [
                     (VU_COMPOSITION_INACTIVE, CompositionState::Inactive),
                     (VU_COMPOSITION_ACTIVE, CompositionState::Active),
@@ -1705,6 +1719,7 @@ mod tests {
                         can_set_selection: (bits >> 1) & 1,
                         is_password: (bits >> 2) & 1,
                         composition: raw_composition,
+                        is_multiline: (bits >> 3) & 1,
                     };
 
                     let decoded = raw.decode();
@@ -1716,6 +1731,7 @@ mod tests {
                             can_set_selection: bits & 2 != 0,
                             is_password: bits & 4 != 0,
                             composition,
+                            is_multiline: bits & 8 != 0,
                         })
                     );
                 }
@@ -1746,6 +1762,7 @@ mod tests {
                 can_set_selection: 1,
                 is_password: 0,
                 composition: VU_COMPOSITION_INACTIVE,
+                is_multiline: 1,
             }
         }
 

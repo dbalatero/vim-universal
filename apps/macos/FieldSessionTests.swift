@@ -4,13 +4,15 @@ import XCTest
 @testable import VimUniversalBridge
 
 private func supportedFieldFacts(
-    composition: CompositionState = .inactive
+    composition: CompositionState = .inactive,
+    isMultiline: Bool = true
 ) -> FieldInputFacts {
     FieldInputFacts(
         canReadTextAndSelection: true,
         canSetSelection: true,
         isPassword: false,
-        composition: composition
+        composition: composition,
+        isMultiline: isMultiline,
     )
 }
 
@@ -64,6 +66,14 @@ struct BridgeTestField {
 }
 
 final class FieldSessionTests: XCTestCase {
+    func testMultilineCapabilityEncodesBothABIBooleanValues() {
+        let singleLine = supportedFieldFacts(isMultiline: false)
+        let multiline = supportedFieldFacts(isMultiline: true)
+
+        XCTAssertEqual(singleLine.ffiFacts().is_multiline, 0)
+        XCTAssertEqual(multiline.ffiFacts().is_multiline, 1)
+    }
+
     func testYankHighlightsTheUTF16RangeWithoutWaitingForAReply() throws {
         let session = try FieldSession()
         let facts = supportedFieldFacts()
@@ -759,11 +769,15 @@ final class FieldSessionTests: XCTestCase {
         line: UInt = #line
     ) {
         XCTAssertThrowsError(
-            try decodeUserFacingNotice(raw), file: file, line: line
+            try decodeUserFacingNotice(raw),
+            file: file,
+            line: line
         ) { error in
             guard case SessionError.invalidUserFacingNotice = error else {
                 return XCTFail(
-                    "Unexpected error: \(error)", file: file, line: line
+                    "Unexpected error: \(error)",
+                    file: file,
+                    line: line
                 )
             }
         }

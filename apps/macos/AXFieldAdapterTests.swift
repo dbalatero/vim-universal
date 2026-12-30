@@ -271,7 +271,27 @@ final class AXFieldAdapterTests: XCTestCase {
         XCTAssertTrue(facts.canReadTextAndSelection)
         XCTAssertTrue(facts.canSetSelection)
         XCTAssertFalse(facts.isPassword)
+        XCTAssertFalse(facts.isMultiline)
         XCTAssertEqual(facts.composition, .unknown)
+    }
+
+    func testEmptyTextAreaSupportsMultipleLines() async throws {
+        let field = try await testAXField("", multiline: true)
+        let adapter = AXFieldAdapter(field.element)
+
+        let facts = try XCTUnwrap(adapter.readInputFacts())
+
+        XCTAssertTrue(facts.isMultiline)
+    }
+
+    func testSecureTextFieldReportsSingleLine() async throws {
+        let field = try await testAXField("sample password", secure: true)
+        let adapter = AXFieldAdapter(field.element)
+
+        let facts = try XCTUnwrap(adapter.readInputFacts())
+
+        XCTAssertTrue(facts.isPassword)
+        XCTAssertFalse(facts.isMultiline)
     }
 
     func testSingleLineFieldReportsUnknownEvenWhileEditorHasMarkedText()

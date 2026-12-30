@@ -404,6 +404,9 @@ pub struct FieldInputFacts {
 
     /// What is the IME composition state of this field?
     pub composition: CompositionState,
+
+    /// Does this field support multiple lines of text?
+    pub is_multiline: bool,
 }
 
 impl FieldInputFacts {
@@ -461,6 +464,7 @@ mod tests {
                     can_set_selection: true,
                     is_password: false,
                     composition: CompositionState::Unknown,
+                    is_multiline: true,
                 };
 
                 assert!(facts.permits_normal_entry());
@@ -473,6 +477,7 @@ mod tests {
                     can_set_selection: true,
                     is_password: false,
                     composition: CompositionState::Active,
+                    is_multiline: true,
                 };
 
                 assert!(!facts.permits_normal_entry());
@@ -485,6 +490,7 @@ mod tests {
                     can_set_selection: true,
                     is_password: false,
                     composition: CompositionState::Inactive,
+                    is_multiline: true,
                 };
 
                 assert!(supported.permits_normal_entry());
