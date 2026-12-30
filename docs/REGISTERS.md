@@ -1,12 +1,13 @@
 # Registers, yank, and put
 
-Working draft. The first goal is to make `dw` save the deleted word. Start
-with `|one two`, type `dw`, then press Cmd-V in another field. With clipboard
-sharing enabled, you should get `"one "`, including the space.
+Build yank and put against the shared unnamed register first. With
+`ClipboardMode::Independent`, `yyp` should duplicate a line and `dwp` should
+put back the deleted word after the caret. Neither command needs the macOS
+clipboard. The register survives a change of focus between fields.
 
-Start with the operators we already have, `d`, `c`, and `x`. Get their register
-and clipboard behavior working before adding yank and put. Explicit register
-prefixes such as `"a` can wait.
+Verified deletes and changes already save text in Rust. The
+[PR checklist](#possible-pr-boundaries) covers local yank, local put, and
+system clipboard integration in that order.
 
 ## What does a user see?
 
@@ -23,6 +24,14 @@ Undo restores the document. It leaves the register alone. Redo also leaves
 it alone. Neither command should write to the clipboard. I checked the
 register contents after each step in clean Neovim.
 
+Once local yank and put work, try these sequences with the clipboard
+unchanged throughout. Each row starts with a fresh field.
+
+| Start | Keys | Field afterward | Unnamed register |
+| --- | --- | --- | --- |
+| `\|one two` | `dwp` | `tone\| wo` | Characterwise `"one "` |
+| `\|one` | `yyp` | `one\n\|one` | Linewise `"one"` |
+
 ## Two policies, one set of commands
 
 | Default operation | `Independent` | `UnnamedPlus` |
@@ -31,10 +40,15 @@ register contents after each step in clean Neovim.
 | Put | Read the local unnamed register | Read the current system clipboard |
 | Copy in another app | Leave the next put alone | Use the new clipboard on the next put |
 
-Start the app with `Registers::new(ClipboardMode::UnnamedPlus)` in
-`SessionRegistry::new()` once the Swift clipboard code is ready. Each test
-can choose its own mode. We can add a user preference later. With this
-default, even `x` replaces whatever the user copied, including rich text.
+The [app registry](../crates/core/src/ffi/session_registry.rs) currently
+selects `UnnamedPlus`, but the deletion handler discards the returned
+`ClipboardWrite`. Switch the app to `Independent` for the local yank and put
+milestones. That lets `p` read the saved value while clipboard access is
+still unimplemented. Tests can exercise either policy.
+
+Switch back to `UnnamedPlus` once Swift can publish and read text and Rust
+can recover the register style on put. With that default, even `x` replaces
+whatever the user copied, including rich text. A user preference can follow.
 
 ## What Rust remembers
 
@@ -48,9 +62,11 @@ enum ClipboardMode { Independent, UnnamedPlus }
 enum RegisterTarget { Default }
 enum RegisterOperation { Yank, Delete, Change }
 
-enum RegisterValue {
-    Characterwise(Vec<u16>),
-    Linewise(Vec<u16>),
+enum RegisterStyle { Characterwise, Linewise }
+
+struct RegisterValue {
+    text: Vec<u16>,
+    style: RegisterStyle,
 }
 
 struct ClipboardWrite {
@@ -93,20 +109,20 @@ three letters, `cat`, in the register. I checked both cases in clean Neovim.
 
 ### Can we capture the text in one place?
 
-Yes. Have the deletion planner return the range to remove, the range to save,
-and the caret destination. For characterwise edits, use the same range twice.
-The [line planners](../crates/core/src/motion/line_edit.rs) already compute
-`line_contents` before adjusting the range for the host. Keep that range for
-the register. Two examples explain why we need it.
+Yes. A [`DeletionPlan`](../crates/core/src/motion.rs) carries the range to
+remove, the range to save, and the caret destination. Characterwise edits use
+the same range twice. The [line planners](../crates/core/src/motion/line_edit.rs)
+keep the original line contents for the register and adjust the deletion
+range for the host.
 
 - In `one\n|two`, `dd` removes `\ntwo` but records linewise `two`. The
   leading newline belongs to the previous line.
 - For `cc` on `  |two`, our editor keeps the indentation so you can type
   there. It removes `"two"` and saves the whole line, `"  two"`.
 
-At the last step before requesting deletion, copy `text[plan.register_range]`
-once into the pending operation. All motions share that step. Only update the
-register after Swift confirms the edit.
+Just before requesting deletion, Rust copies `text[plan.register_range]` into
+a `PendingRegisterWrite`. All motions share that step. Rust updates the
+register after verifying Swift's readback of the text and caret.
 
 ## How explicit targets fit later
 
@@ -148,16 +164,22 @@ canceled. A prefix alone never requests a snapshot.
 
 ## Who requests clipboard access?
 
-`Registers` owns the clipboard policy. `FieldSession` owns the sequence of
-platform requests. Swift reads and writes the macOS pasteboard.
-`Registers::write` returns `Some(ClipboardWrite { text })` when the session
-should issue `PlatformRequest::WriteClipboard` and `None` for a local write.
+Use `Registers::put_source(RegisterTarget::Default)` from the first version
+of `p`. In `Independent`, `Some(PutSource::Local(value))` goes straight to
+put planning. An unset register returns `None` and leaves the field alone.
+An empty line is a valid linewise value.
 
-For plain `p`, `put_source(RegisterTarget::Default)` returns a local value,
-`None` for an unset local register, or `Some(PutSource::SystemClipboard)`.
-Only the last case triggers `PlatformRequest::ReadClipboard`. It works even
-if the user copied text before Vim Universal started. Both requests own their
-data so no register borrow survives a round trip through Swift.
+In the later clipboard milestone, `FieldSession` will issue two requests
+through the FFI. Swift will execute them against the macOS pasteboard.
+
+- When `Registers::write` returns `Some(ClipboardWrite { text })`, issue
+  `PlatformRequest::WriteClipboard`. A local write returns `None`.
+- When `put_source` returns `Some(PutSource::SystemClipboard)`, issue
+  `PlatformRequest::ReadClipboard`. Pass the resulting value to the same
+  put planner used for local text.
+
+Both requests own their data so no register borrow survives a round trip
+through Swift.
 
 ### What survives a trip through the clipboard?
 
@@ -215,8 +237,9 @@ our write.
 Start in Normal mode at `|one two`. The unnamed register and clipboard both
 contain `"old"`. We want `|two` in the field and `"one "` in the register,
 including the space. The example uses session 7 and illustrative operation IDs.
-Rust and Swift already handle the snapshot and deletion. Register capture
-and clipboard publication are proposed additions.
+Rust already captures the register value after verifying the edit. The
+`Independent` branch shows the local flow. Operation 43 illustrates one
+possible clipboard protocol for the later `UnnamedPlus` milestone.
 
 ```mermaid
 sequenceDiagram
@@ -238,15 +261,15 @@ sequenceDiagram
     H-->>S: "two", caret 0
     S->>F: replyToDeletion(7, 42, "two", caret 0)
     Note over F: Verify IDs, exact UTF-16 text and collapsed caret
-    F->>R: write(Default, Delete, Characterwise("one "))
-    alt UnnamedPlus
+    F->>R: write(Default, Delete, {text: "one ", style: Characterwise})
+    alt Independent
+        R-->>F: None
+    else UnnamedPlus (proposed)
         R-->>F: Some(ClipboardWrite("one "))
         F-->>S: WriteClipboard(7, 43, "one ")
         S->>H: Write plain text to the pasteboard
         H-->>S: Success
         S->>F: replyToClipboardWrite(7, 43, success)
-    else Independent
-        R-->>F: None
     end
     Note over F: No caret correction needed here
     F-->>S: Finish in Normal and drain queued keys
@@ -257,7 +280,7 @@ Rust copies UTF-16 units `0..4` out of the borrowed snapshot into the pending
 deletion. Swift receives just the deletion range and IDs. The previous
 register value remains available until Rust verifies the deletion.
 
-**Where do the registers enter the call?** The proposed change to
+**Where do the registers enter the call?**
 [`vu_session_reply_to_deletion`](../crates/core/src/ffi.rs) gives the handler
 two mutable references for this call, one to the current `FieldSession` and
 one to the shared `Registers`. Swift still sends only the observed result.
@@ -268,16 +291,16 @@ session_registry().with_session_and_registers(handle, |session, registers| {
 })
 ```
 
-On the verified path, `registers.write` updates the unnamed register and
-returns an optional clipboard write. For `Some`, the session allocates ID 43,
-replaces the pending deletion with a pending clipboard write, and returns an
-owned request. Swift can now access the pasteboard with the registry unlocked.
-For `None`, the session can finish immediately and the clipboard stays `"old"`.
+On the verified path, `registers.write` updates the unnamed register. In
+`Independent`, the session can finish immediately and the clipboard stays
+`"old"`. With the proposed clipboard reply, the session would issue request
+43 and release the registry lock before Swift accesses the pasteboard.
 
-**What if the user typed `dwp`?** Defer `p` while work is pending. In
-`UnnamedPlus`, a successful reply to 43 lets Rust process `p` and request
-the current clipboard. If nothing else copied text, the result is `tone| wo`.
-The characterwise put inserts `"one "` after the `t` and lands on the space.
+**What if the user typed `dwp`?** Keep `p` queued until the deletion finishes.
+In `Independent`, `p` reads `"one "` from the shared register, inserts it after
+the `t` in `|two`, and lands on the space in `tone| wo`. In the proposed
+`UnnamedPlus` flow, a successful reply to 43 lets `p` request the current
+clipboard. The result is the same if nothing else copied text.
 
 **What if something goes wrong?** Ignore stale or duplicate replies. A
 matching deletion reply with unexpected text or selection retires the session
@@ -291,11 +314,10 @@ The [Swift controller](../apps/macos/FieldSessionController.swift) creates
 a new field session when focus changes. A register stored in that session
 would disappear between Slack and TextEdit.
 
-**Proposal:** store one ordinary `Registers` next to the sessions in
+The app stores one `Registers` alongside the sessions in
 [`SessionRegistryState`](../crates/core/src/ffi/session_registry.rs).
-The app already has one registry. Borrow the session and registers together
-for the synchronous Rust calls that need both. Keep register policy in the
-portable core. No session stores a reference to the registry.
+`with_session_and_registers` borrows both for the synchronous Rust calls
+that need them. No session stores a reference to the registry.
 
 ```rust
 let SessionRegistryState { sessions, registers, .. } = &mut *state;
@@ -323,16 +345,18 @@ initial contents of shared registers.
 ## When does a write count?
 
 1. Parse the entire command. A prefix like `y` needs no field snapshot.
-2. Resolve the range against a fresh snapshot. For a yank, capture the value
-   immediately. Visual yank also returns to Normal and collapses the selection.
+2. Resolve the range against a fresh snapshot. A yank can save the text
+   locally without editing the field. Visual yank also returns to Normal
+   and collapses the selection. Yank highlighting can follow separately.
 3. For a delete or change, carry the candidate value in
    [`PendingFieldRequest::Deletion`](../crates/core/src/field_session/execution.rs).
    Record it once the matching reply verifies the edited text and host caret.
    A stale reply, refusal, or mismatch leaves the previous value intact.
-4. In the version shown above, wait for Swift's clipboard reply before continuing
-   to any caret correction. Keep queued input behind the operation so a fast
-   `p` sees the completed write. If publication fails, report it and keep the
-   verified edit and local value. Never replay the edit.
+4. In `Independent`, finish any caret correction and resume queued input.
+   A queued `p` can now see the new register value. In the proposed clipboard
+   protocol, wait for Swift's write reply before any caret correction.
+   If publication fails, report it and keep the verified edit and local
+   value. Never replay the edit.
 
 For put, resolve the source first, then acquire a fresh destination snapshot.
 Rust plans characterwise insertion after the current grapheme or linewise
@@ -360,20 +384,43 @@ registers. Delete history can wait.
 
 ## Possible PR boundaries
 
-**First milestone — delete a word and paste it with Cmd-V.**
+### Shared register storage
 
-1. Store a value in Rust. Test the two clipboard policies without macOS.
-2. Share the store across field sessions. Test switching fields.
-3. Connect existing deletes and changes. Verify `dw`, `x`, final-line `dd`,
-   indented `cc`, and failed edits with a fake field.
-4. Add clipboard writes through the FFI. Test with a fake clipboard first,
-   then verify `dw` followed by Cmd-V in another field.
+- [x] Store characterwise and linewise values and test both clipboard policies.
+- [x] Share registers across field sessions and isolate separate registries.
+- [x] Save text for `d`, `c`, and `x` after verified deletion. Cover stale
+  replies, failed edits, final-line `dd`, and indented `cc`.
 
-**Later milestones — yank and put.**
+### Local yank
 
-5. Add Normal and Visual yank using the same register code.
-6. Add clipboard reads with `p`. Verify `yyp`, `dwp`, external Cmd-C,
-   cross-field put, and native undo.
+- [ ] Switch the app registry to `ClipboardMode::Independent`.
+- [ ] Add `y{motion}`, `yy`, and counts. Verify text, style, and caret position.
+- [ ] Add Visual `y`. Verify selection collapse and return to Normal.
+- [ ] Add yank highlighting in a separate PR if needed.
+
+### Local put
+
+- [ ] Resolve `p` through `put_source` and insert characterwise text after the
+  current grapheme. Verify `dwp`, including a fast queued `p`.
+- [ ] Insert linewise text below the current line. Verify `yyp`, including
+  indentation, empty lines, and EOF.
+- [ ] Verify cross-field put, repeated puts, and one-step native undo.
+  Confirm that external Cmd-C leaves local puts unchanged.
+
+### System clipboard
+
+- [ ] Add clipboard writes through the FFI and Swift. Test failures with a
+  fake clipboard, then verify `dw` followed by Cmd-V in another field.
+- [ ] Read the current clipboard on `p`. Verify that an external Cmd-C wins.
+- [ ] Preserve register style across the round trip and decide how to
+  interpret plain text copied by other apps.
+- [ ] Verify `yyp` and `dwp` in `UnnamedPlus`, including queued input and
+  failed writes. Switch the app default back to `UnnamedPlus`.
+
+### Later
+
+- [ ] Add explicit register prefixes, named registers, and uppercase append.
+- [ ] Expose the clipboard policy as a user preference.
 
 See Neovim's [register rules](https://neovim.io/doc/user/change/#registers)
 and [clipboard option](https://neovim.io/doc/user/options/#clipboard-unnamedplus).
