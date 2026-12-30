@@ -457,9 +457,8 @@ impl FieldSession {
                 }
 
                 if let VimCommand::Put { placement, count } = command {
-                    return self.handle_put(
-                        &snapshot, origin, placement, count, registers,
-                    );
+                    return self
+                        .handle_put(&snapshot, placement, count, registers);
                 }
 
                 if command.is_vertical_motion()
@@ -1172,7 +1171,6 @@ impl FieldSession {
     fn handle_put(
         &mut self,
         snapshot: &FieldSnapshot<'_>,
-        origin: Utf16Offset,
         placement: PutPlacement,
         count: u32,
         registers: &Registers,
@@ -1200,8 +1198,7 @@ impl FieldSession {
                 &value.text,
             ),
             RegisterStyle::Linewise => self.handle_linewise_put(
-                snapshot.text(),
-                origin,
+                snapshot,
                 placement,
                 count,
                 &value.text,
@@ -1211,14 +1208,17 @@ impl FieldSession {
 
     fn handle_linewise_put(
         &mut self,
-        text: &[u16],
-        origin: Utf16Offset,
+        snapshot: &FieldSnapshot<'_>,
         placement: PutPlacement,
         count: u32,
         register_text: &[u16],
     ) -> FieldSessionUpdate {
         let newline: &[u16] = &[u16::from(b'\n')];
-        let line = logical_line_range(text, origin.as_usize());
+
+        let text = snapshot.text();
+        let selection = snapshot.selection();
+        let start = Utf16Offset(selection.start());
+        let line = logical_line_range(text, start.as_usize());
 
         let (insertion_offset, first_line_start, single_copy) = match placement
         {
@@ -1230,13 +1230,22 @@ impl FieldSession {
                 line.end + newline.len(),
                 [newline, register_text].concat(),
             ),
-            PutPlacement::Selection { .. } => return self.finish_operation(),
+            PutPlacement::Selection { .. } => (
+                start.as_usize(),
+                start.as_usize() + newline.len(),
+                [newline, register_text].concat(),
+            ),
         };
 
-        let Some(replacement_text) = repeat_put_text(&single_copy, count)
+        let Some(mut replacement_text) = repeat_put_text(&single_copy, count)
         else {
             return self.finish_operation();
         };
+
+        if matches!(placement, PutPlacement::Selection { .. }) {
+            // Need to add a newline here
+            replacement_text.extend_from_slice(newline);
+        }
 
         let mut cursor = GraphemeCursor::at(register_text, Utf16Offset(0))
             .expect("register contains valid UTF-16")
@@ -1254,12 +1263,12 @@ impl FieldSession {
         let caret_after_replacement =
             first_line_start + cursor.position().as_usize();
 
-        self.request_replacement(
-            text,
-            insertion_offset..insertion_offset,
+        self.request_put(
+            snapshot,
+            placement,
+            insertion_offset,
             replacement_text,
             caret_after_replacement,
-            None,
         )
     }
 
@@ -1323,15 +1332,34 @@ impl FieldSession {
             insertion_offset + last_grapheme_offset
         };
 
+        self.request_put(
+            snapshot,
+            placement,
+            insertion_offset,
+            replacement_text,
+            caret_after_replacement,
+        )
+    }
+
+    fn request_put(
+        &mut self,
+        snapshot: &FieldSnapshot<'_>,
+        placement: PutPlacement,
+        insertion_offset: usize,
+        replacement_text: Vec<u16>,
+        caret_after_replacement: usize,
+    ) -> FieldSessionUpdate {
+        let text = snapshot.text();
+        let selection = snapshot.selection();
         let range =
             insertion_offset..insertion_offset + selection.length() as usize;
 
         let register_write = match placement {
-            // visual `p` will delete the selection and insert the reg contents
-            // in one operation
+            // The displaced text takes its style from the Visual selection,
+            // even when the incoming register contains whole lines.
             PutPlacement::Selection {
                 preserve_register: false,
-            } => Some(PendingRegisterWrite {
+            } if !range.is_empty() => Some(PendingRegisterWrite {
                 target: RegisterTarget::Default,
                 operation: RegisterOperation::Delete,
                 value: RegisterValue {
@@ -6223,6 +6251,89 @@ mod tests {
 
             mod linewise {
                 use super::*;
+
+                mod visual {
+                    use super::*;
+
+                    #[test]
+                    fn surrounds_inserted_lines_even_at_line_boundaries() {
+                        for (keys, after, displaced) in [
+                            ("yyjvlp", "cat\na\n|cat\nd", "bc"),
+                            ("yyj0vlp", "cat\n\n|cat\ncd", "ab"),
+                            ("yyj$vhp", "cat\nab\n|cat\n", "cd"),
+                            ("yyj0v3lp", "cat\n\n|cat\n", "abcd"),
+                            ("yyjvl2p", "cat\na\n|cat\ncat\nd", "bc"),
+                        ] {
+                            let field =
+                                FakeField::from_marked_text("c|at\nabcd");
+
+                            let field = run_keys(keys, field);
+
+                            assert_eq!(field.marked_text(), after, "{keys}");
+                            assert_unnamed_register(
+                                &field,
+                                displaced,
+                                RegisterStyle::Characterwise,
+                            );
+                        }
+                    }
+
+                    #[test]
+                    fn lowercase_put_saves_the_displaced_line_break() {
+                        let field =
+                            FakeField::from_marked_text("c|at\nab\r\ncd");
+
+                        let field = run_keys("yyjvj0p", field);
+
+                        assert_eq!(field.marked_text(), "cat\na\n|cat\nd");
+                        assert_unnamed_register(
+                            &field,
+                            "b\r\nc",
+                            RegisterStyle::Characterwise,
+                        );
+                    }
+
+                    #[test]
+                    fn uppercase_put_preserves_the_linewise_yank() {
+                        check(
+                            "yyjlvhP",
+                            "c|at\nabcd",
+                            "cat",
+                            "cat\na\n|cat\nd",
+                        );
+                        check(
+                            "2yy2jvl2P",
+                            " | cat\ndog\nabcd",
+                            "  cat\ndog",
+                            "  cat\ndog\na\n  |cat\ndog\n  cat\ndog\nd",
+                        );
+                    }
+
+                    #[test]
+                    fn caret_stays_on_an_empty_or_blank_inserted_line() {
+                        check("yyjvlP", "|\nabcd", "", "\n\n|\ncd");
+                        check("yyjvlP", " |  \nabcd", "   ", "   \na\n  | \nd");
+                    }
+
+                    #[test]
+                    fn putting_on_an_empty_middle_line_saves_its_newline() {
+                        let field = FakeField::from_marked_text("c|at\n\nend");
+
+                        let field = run_keys("yyjvp", field);
+
+                        assert_eq!(field.marked_text(), "cat\n\n|cat\nend");
+                        assert_unnamed_register(
+                            &field,
+                            "\n",
+                            RegisterStyle::Characterwise,
+                        );
+                    }
+
+                    #[test]
+                    fn putting_at_empty_eof_preserves_the_yank() {
+                        check("yyjvp", "c|at\n", "cat", "cat\n\n|cat\n");
+                    }
+                }
 
                 fn check(keys: &str, before: &str, saved: &str, after: &str) {
                     let field =
