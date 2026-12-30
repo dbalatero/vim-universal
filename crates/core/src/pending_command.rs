@@ -272,11 +272,21 @@ impl PendingCommand {
                             UnsupportedCommand::LastLine,
                         )
                     }
-                    VimKey(Char('p'), Plain)
+                    VimKey(Char(ch @ ('p' | 'P')), Plain)
                         if self.pending_operator.is_none() =>
                     {
                         *self = Self::new();
-                        VimParseResult::Unimplemented(UnsupportedCommand::Put)
+
+                        let placement = if ch == 'p' {
+                            PutPlacement::After
+                        } else {
+                            PutPlacement::Before
+                        };
+
+                        VimParseResult::Complete(VimCommand::Put {
+                            placement,
+                            count,
+                        })
                     }
                     VimKey(Char('r'), Ctrl)
                         if self.pending_operator.is_none() =>
@@ -544,6 +554,12 @@ pub(crate) enum OperatorTarget {
     Selection,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PutPlacement {
+    Before,
+    After,
+}
+
 /// A complete Vim editing intent.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum VimCommand {
@@ -563,6 +579,11 @@ pub(crate) enum VimCommand {
     },
 
     HistoryStep(HistoryDirection),
+
+    Put {
+        placement: PutPlacement,
+        count: u32,
+    },
 }
 
 impl VimCommand {

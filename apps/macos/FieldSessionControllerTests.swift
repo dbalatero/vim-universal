@@ -457,7 +457,7 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(field.editor.string, "a😀b")
     }
 
-    func testUnsupportedPutShowsNoticeBelowNormalUntilNextKey() async throws {
+    func testUnsupportedGShowsNoticeBelowNormalUntilNextKey() async throws {
         let field = try await testAXField(
             "one two",
             multiline: true,
@@ -487,7 +487,7 @@ final class FieldSessionControllerTests: XCTestCase {
         )
         let normalFrame = panel.frame
 
-        await press(.character("p"))
+        await press(.character("G"))
 
         XCTAssertTrue(panel.isVisible)
         XCTAssertGreaterThan(panel.frame.height, normalFrame.height)
@@ -1092,6 +1092,41 @@ final class FieldSessionControllerTests: XCTestCase {
 
 @MainActor
 final class ReplacementTests: XCTestCase {
+    func testPutAfterInsertsTheYankAfterTheWholeGrapheme() async throws {
+        try await checkReplacement(
+            in: "(cat)😀",
+            keys: "yiw$p",
+            range: NSRange(location: 7, length: 0),
+            replacement: "cat",
+            expectedText: "(cat)😀cat",
+            expectedCaret: 9
+        )
+    }
+
+    func testCountedPutBeforeInsertsBothCopiesInOneEventPair() async throws {
+        try await checkReplacement(
+            in: "(cat)!",
+            keys: "yiw$2P",
+            range: NSRange(location: 5, length: 0),
+            replacement: "catcat",
+            expectedText: "(cat)catcat!",
+            expectedCaret: 10
+        )
+    }
+
+    func testMultilinePutPreservesCRLFAndLandsOnTheFirstInsertedCharacter()
+        async throws
+    {
+        try await checkReplacement(
+            in: "ab\r\ncd ef",
+            keys: "y2wp",
+            range: NSRange(location: 2, length: 0),
+            replacement: "b\r\ncd ",
+            expectedText: "abb\r\ncd \r\ncd ef",
+            expectedCaret: 2
+        )
+    }
+
     func testCountedEmojiReplacementLandsOnTheLastEmoji() async throws {
         try await checkReplacement(
             in: "abc!",

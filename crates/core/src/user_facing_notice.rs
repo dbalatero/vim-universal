@@ -48,7 +48,6 @@ impl UserFacingWarning {
 pub enum UnsupportedCommand {
     FirstLine,
     LastLine,
-    Put,
 }
 
 impl UnsupportedCommand {
@@ -56,7 +55,6 @@ impl UnsupportedCommand {
         match self {
             Self::FirstLine => "gg",
             Self::LastLine => "G",
-            Self::Put => "p",
         }
     }
 }
@@ -70,7 +68,6 @@ mod tests {
         for (command, keys) in [
             (UnsupportedCommand::FirstLine, "gg"),
             (UnsupportedCommand::LastLine, "G"),
-            (UnsupportedCommand::Put, "p"),
         ] {
             let warning = UserFacingWarning::UnsupportedCommand { command };
             let notice = UserFacingNotice::Warning(warning);
