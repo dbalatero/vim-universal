@@ -5,14 +5,18 @@ use std::{
 
 use crate::{
     ffi::VUSessionHandle,
-    field_session::FieldSession,
-    field_session::protocol::{FieldSessionId, UiState},
+    field_session::{
+        FieldSession,
+        protocol::{FieldSessionId, UiState},
+    },
+    registers::{ClipboardMode, Registers},
 };
 
 static SESSION_REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
 
 pub(super) fn session_registry() -> &'static SessionRegistry {
-    SESSION_REGISTRY.get_or_init(SessionRegistry::new)
+    SESSION_REGISTRY
+        .get_or_init(|| SessionRegistry::new(ClipboardMode::UnnamedPlus))
 }
 
 pub(super) struct SessionRegistry {
@@ -22,6 +26,7 @@ pub(super) struct SessionRegistry {
 struct SessionRegistryState {
     next_handle: VUSessionHandle,
     sessions: HashMap<VUSessionHandle, FieldSession>,
+    registers: Registers,
 }
 
 pub(super) enum SessionRegistryError {
@@ -36,10 +41,11 @@ pub(super) struct CreatedSession {
 }
 
 impl SessionRegistry {
-    fn new() -> Self {
+    fn new(clipboard_mode: ClipboardMode) -> Self {
         let state = SessionRegistryState {
             next_handle: 1,
             sessions: HashMap::new(),
+            registers: Registers::new(clipboard_mode),
         };
 
         Self {
@@ -87,25 +93,39 @@ impl SessionRegistry {
             .ok_or(SessionRegistryError::InvalidHandle)
     }
 
-    /// Runs one synchronous operation while holding the registry lock.
-    /// The result cannot borrow the session. Do not reenter this registry from
-    /// the closure: its mutex remains locked until the closure returns.
     pub(super) fn with_session<T>(
         &self,
         handle: VUSessionHandle,
         operation: impl FnOnce(&mut FieldSession) -> T,
     ) -> Result<T, SessionRegistryError> {
-        let mut state = self
+        self.with_session_and_registers(handle, |session, _| operation(session))
+    }
+
+    /// Runs one synchronous operation while holding the registry lock.
+    /// The result cannot borrow the session. Do not reenter this registry from
+    /// the closure: its mutex remains locked until the closure returns.
+    pub(super) fn with_session_and_registers<T>(
+        &self,
+        handle: VUSessionHandle,
+        operation: impl FnOnce(&mut FieldSession, &mut Registers) -> T,
+    ) -> Result<T, SessionRegistryError> {
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| SessionRegistryError::LockPoisoned)?;
+
+        // We need to borrow the underlying struct mutably in order to access
+        // the fields.
+        let state = &mut *guard;
 
         let session = state
             .sessions
             .get_mut(&handle)
             .ok_or(SessionRegistryError::InvalidHandle)?;
 
-        Ok(operation(session))
+        let registers = &mut state.registers;
+
+        Ok(operation(session, registers))
     }
 }
 
@@ -114,9 +134,90 @@ mod tests {
     use super::*;
     use crate::field_session::protocol::Mode;
 
+    mod registers {
+        use super::*;
+        use crate::registers::{
+            PutSource, RegisterOperation, RegisterStyle, RegisterTarget,
+            RegisterValue,
+        };
+
+        fn save_delete(
+            registry: &SessionRegistry,
+            handle: VUSessionHandle,
+            text: &str,
+        ) -> RegisterValue {
+            let value = RegisterValue {
+                text: text.encode_utf16().collect(),
+                style: RegisterStyle::Characterwise,
+            };
+
+            registry
+                .with_session_and_registers(handle, |_, registers| {
+                    registers.write(
+                        RegisterTarget::Default,
+                        RegisterOperation::Delete,
+                        value.clone(),
+                    )
+                })
+                .ok()
+                .expect("write through a live session");
+
+            value
+        }
+
+        fn put_source(
+            registry: &SessionRegistry,
+            handle: VUSessionHandle,
+        ) -> Option<PutSource> {
+            registry
+                .with_session_and_registers(handle, |_, registers| {
+                    registers.put_source(RegisterTarget::Default)
+                })
+                .ok()
+                .expect("read through a live session")
+        }
+
+        #[test]
+        fn a_new_session_can_put_text_after_the_writer_is_released() {
+            let registry = SessionRegistry::new(ClipboardMode::Independent);
+            let first = registry.create().ok().expect("create first session");
+            let saved = save_delete(&registry, first.handle, "one ");
+
+            assert!(registry.release(first.handle).is_ok());
+            let next = registry.create().ok().expect("create next session");
+
+            assert_eq!(
+                put_source(&registry, next.handle),
+                Some(PutSource::Local(saved))
+            );
+        }
+
+        #[test]
+        fn registries_keep_their_unnamed_registers_separate() {
+            let a = SessionRegistry::new(ClipboardMode::Independent);
+            let b = SessionRegistry::new(ClipboardMode::Independent);
+            let first = a.create().ok().expect("create session in A");
+            let second = b.create().ok().expect("create session in B");
+
+            let one = save_delete(&a, first.handle, "one ");
+            assert_eq!(put_source(&b, second.handle), None);
+
+            let two = save_delete(&b, second.handle, "two ");
+
+            assert_eq!(
+                put_source(&a, first.handle),
+                Some(PutSource::Local(one))
+            );
+            assert_eq!(
+                put_source(&b, second.handle),
+                Some(PutSource::Local(two))
+            );
+        }
+    }
+
     #[test]
     fn creates_distinct_nonzero_handles_for_insert_sessions() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(ClipboardMode::Independent);
         let first = registry.create().ok().expect("create first session");
         let second = registry.create().ok().expect("create second session");
 
@@ -136,7 +237,7 @@ mod tests {
 
     #[test]
     fn releasing_one_session_preserves_another_and_does_not_reuse_handle() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(ClipboardMode::Independent);
         let first =
             registry.create().ok().expect("create first session").handle;
         let second = registry
@@ -164,7 +265,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_and_unknown_handles_without_removing_live_sessions() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(ClipboardMode::Independent);
         let live = registry.create().ok().expect("create session").handle;
 
         for handle in [0, u64::MAX] {
@@ -178,7 +279,7 @@ mod tests {
 
     #[test]
     fn exhaustion_does_not_wrap_or_remove_existing_sessions() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(ClipboardMode::Independent);
         registry.state.lock().unwrap().next_handle = u64::MAX - 1;
         let last = registry
             .create()
@@ -208,7 +309,7 @@ mod tests {
 
     #[test]
     fn poisoned_registry_rejects_creation_and_release() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(ClipboardMode::Independent);
         let live = registry.create().ok().expect("create session").handle;
 
         let panic = std::panic::catch_unwind(|| {
