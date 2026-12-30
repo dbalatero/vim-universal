@@ -806,8 +806,8 @@ pub unsafe extern "C" fn vu_session_reply_to_replacement(
         // SAFETY: The session finishes using the borrowed text in this call.
         let reply = unsafe { reply.decode()? };
         let update = session_registry()
-            .with_session(handle, |session| {
-                session.handle_replacement_reply(reply)
+            .with_session_and_registers(handle, |session, registers| {
+                session.handle_replacement_reply(reply, registers)
             })
             .map_err(session_registry_error_status)?;
 

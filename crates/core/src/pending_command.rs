@@ -208,6 +208,28 @@ impl PendingCommand {
                             motion: LineMotion::Right,
                         })
                     }
+                    VimKey(Char(ch @ ('p' | 'P')), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        *self = Self::new();
+
+                        let placement = match (mode, ch) {
+                            (Mode::Normal, 'p') => PutPlacement::After,
+                            (Mode::Normal, 'P') => PutPlacement::Before,
+                            (Mode::Visual(_), 'p') => PutPlacement::Selection {
+                                preserve_register: false,
+                            },
+                            (Mode::Visual(_), 'P') => PutPlacement::Selection {
+                                preserve_register: true,
+                            },
+                            (_, _) => unreachable!("can't get here"),
+                        };
+
+                        VimParseResult::Complete(VimCommand::Put {
+                            placement,
+                            count,
+                        })
+                    }
                     VimKey(Char('r'), Plain)
                         if self.pending_operator.is_none() =>
                     {
@@ -271,22 +293,6 @@ impl PendingCommand {
                         VimParseResult::Unimplemented(
                             UnsupportedCommand::LastLine,
                         )
-                    }
-                    VimKey(Char(ch @ ('p' | 'P')), Plain)
-                        if self.pending_operator.is_none() =>
-                    {
-                        *self = Self::new();
-
-                        let placement = if ch == 'p' {
-                            PutPlacement::After
-                        } else {
-                            PutPlacement::Before
-                        };
-
-                        VimParseResult::Complete(VimCommand::Put {
-                            placement,
-                            count,
-                        })
                     }
                     VimKey(Char('r'), Ctrl)
                         if self.pending_operator.is_none() =>
@@ -558,6 +564,7 @@ pub(crate) enum OperatorTarget {
 pub(crate) enum PutPlacement {
     Before,
     After,
+    Selection { preserve_register: bool },
 }
 
 /// A complete Vim editing intent.

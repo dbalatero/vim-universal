@@ -1245,6 +1245,28 @@ final class ReplacementTests: XCTestCase {
         )
     }
 
+    func testVisualPutLeavesDisplacedTextForTheNextPut() async throws {
+        try await checkReplacement(
+            in: "(cat)xy",
+            keys: "yiw$vhpp",
+            range: NSRange(location: 5, length: 2),
+            payloads: ["cat", "xy"],
+            expectedText: "(cat)catxy",
+            expectedCaret: 9
+        )
+    }
+
+    func testVisualUppercasePutKeepsTheYankForTheNextPut() async throws {
+        try await checkReplacement(
+            in: "(cat)xy",
+            keys: "yiw$vhPp",
+            range: NSRange(location: 5, length: 2),
+            payloads: ["cat", "cat"],
+            expectedText: "(cat)catcat",
+            expectedCaret: 10
+        )
+    }
+
     func testCountedPutBeforeInsertsBothCopiesInOneEventPair() async throws {
         try await checkReplacement(
             in: "(cat)!",

@@ -457,8 +457,9 @@ impl FieldSession {
                 }
 
                 if let VimCommand::Put { placement, count } = command {
-                    return self
-                        .handle_put(text, origin, placement, count, registers);
+                    return self.handle_put(
+                        &snapshot, origin, placement, count, registers,
+                    );
                 }
 
                 if command.is_vertical_motion()
@@ -720,12 +721,14 @@ impl FieldSession {
     pub fn handle_replacement_reply(
         &mut self,
         reply: ReplacementReply<'_>,
+        registers: &mut Registers,
     ) -> FieldSessionUpdate {
         let Some(PendingFieldRequest::Replacement {
             operation_id,
             expected_text,
             expected_caret,
             caret_after_replacement,
+            ..
         }) = self.execution.pending_request()
         else {
             return self.empty_update();
@@ -743,21 +746,36 @@ impl FieldSession {
             {
                 self.mode = Mode::Normal;
 
-                if caret_after_replacement != expected_caret {
-                    let request = self.request_selection_change(
+                let correction = (caret_after_replacement != expected_caret)
+                    .then_some(*caret_after_replacement);
+
+                let next = correction.map(|target| {
+                    self.prepare_selection_change(
                         self.mode,
-                        *caret_after_replacement,
+                        target,
                         0,
                         snapshot.text(),
-                    );
+                    )
+                });
 
-                    return FieldSessionUpdate {
-                        requests: vec![request],
-                        ..self.empty_update()
+                return self.complete_request(next, |previous| {
+                    let PendingFieldRequest::Replacement {
+                        register_write, ..
+                    } = previous
+                    else {
+                        unreachable!(
+                            "verified replacement must still be pending"
+                        );
                     };
-                }
 
-                return self.finish_operation();
+                    if let Some(register_write) = register_write {
+                        registers.write(
+                            register_write.target,
+                            register_write.operation,
+                            register_write.value,
+                        );
+                    }
+                });
             }
             Ok(_) => FieldSessionFailure::ReplacementReadbackMismatch,
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -1153,7 +1171,7 @@ impl FieldSession {
 
     fn handle_put(
         &mut self,
-        text: &[u16],
+        snapshot: &FieldSnapshot<'_>,
         origin: Utf16Offset,
         placement: PutPlacement,
         count: u32,
@@ -1176,14 +1194,13 @@ impl FieldSession {
 
         match value.style {
             RegisterStyle::Characterwise => self.handle_characterwise_put(
-                text,
-                origin,
+                snapshot,
                 placement,
                 count,
                 &value.text,
             ),
             RegisterStyle::Linewise => self.handle_linewise_put(
-                text,
+                snapshot.text(),
                 origin,
                 placement,
                 count,
@@ -1213,6 +1230,7 @@ impl FieldSession {
                 line.end + newline.len(),
                 [newline, register_text].concat(),
             ),
+            PutPlacement::Selection { .. } => return self.finish_operation(),
         };
 
         let Some(replacement_text) = repeat_put_text(&single_copy, count)
@@ -1241,22 +1259,27 @@ impl FieldSession {
             insertion_offset..insertion_offset,
             replacement_text,
             caret_after_replacement,
+            None,
         )
     }
 
     fn handle_characterwise_put(
         &mut self,
-        text: &[u16],
-        origin: Utf16Offset,
+        snapshot: &FieldSnapshot<'_>,
         placement: PutPlacement,
         count: u32,
         register_text: &[u16],
     ) -> FieldSessionUpdate {
+        let text = snapshot.text();
+
         if register_text.is_empty() {
             return self.finish_operation();
         }
 
-        let Ok(cursor) = GraphemeCursor::at(text, origin) else {
+        let selection = snapshot.selection();
+        let start = Utf16Offset(selection.start());
+
+        let Ok(cursor) = GraphemeCursor::at(text, start) else {
             return FieldSessionUpdate {
                 failure: Some(FieldSessionFailure::InvalidPlanningContext),
                 ..self.retire()
@@ -1300,11 +1323,31 @@ impl FieldSession {
             insertion_offset + last_grapheme_offset
         };
 
+        let range =
+            insertion_offset..insertion_offset + selection.length() as usize;
+
+        let register_write = match placement {
+            // visual `p` will delete the selection and insert the reg contents
+            // in one operation
+            PutPlacement::Selection {
+                preserve_register: false,
+            } => Some(PendingRegisterWrite {
+                target: RegisterTarget::Default,
+                operation: RegisterOperation::Delete,
+                value: RegisterValue {
+                    text: text[range.clone()].to_vec(),
+                    style: RegisterStyle::Characterwise,
+                },
+            }),
+            _ => None,
+        };
+
         self.request_replacement(
             text,
-            insertion_offset..insertion_offset,
+            range,
             replacement_text,
             caret_after_replacement,
+            register_write,
         )
     }
 
@@ -1365,6 +1408,7 @@ impl FieldSession {
             start..end,
             replacement_text,
             caret_after_replacement,
+            None,
         )
     }
 
@@ -1374,6 +1418,7 @@ impl FieldSession {
         range: Range<usize>,
         replacement_text: Vec<u16>,
         caret_after_replacement: usize,
+        register_write: Option<PendingRegisterWrite>,
     ) -> FieldSessionUpdate {
         let expected_caret = range.start + replacement_text.len();
         let expected_text = [
@@ -1393,6 +1438,7 @@ impl FieldSession {
                 caret_after_replacement: Utf16Offset(
                     caret_after_replacement as u64,
                 ),
+                register_write,
             });
 
         let request = PlatformRequest::ReplaceRange {
@@ -3902,19 +3948,17 @@ mod tests {
             }
 
             #[test]
-            fn unsupported_visual_keys_cannot_replace_selected_text() {
+            fn unsupported_visual_undo_leaves_selection_unchanged() {
                 let mut field = FakeField::from_marked_text("a|bc");
                 let mut session = enter_visual(&mut field);
                 let visual = session.ui_state();
 
-                for (id, key) in [(2, 'p'), (3, 'P'), (4, 'u')] {
-                    let response = field.type_char(&mut session, id, key);
+                let response = field.type_char(&mut session, 2, 'u');
 
-                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
-                    assert_eq!(response.update.ui_state, visual);
-                    assert!(response.update.requests.is_empty());
-                    assert_eq!(field.marked_text(), "a|b|c");
-                }
+                assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                assert_eq!(response.update.ui_state, visual);
+                assert!(response.update.requests.is_empty());
+                assert_eq!(field.marked_text(), "a|b|c");
             }
 
             fn check_queued_visual_exit(key: Key) {
@@ -5855,12 +5899,7 @@ mod tests {
         mod put {
             use super::*;
 
-            fn plan(
-                before: &str,
-                keys: &str,
-                saved: Option<&str>,
-            ) -> (FieldSession, FakeField, FieldSessionUpdate) {
-                let mut session = normal_session();
+            fn field_with_yank(before: &str, saved: Option<&str>) -> FakeField {
                 let mut field = FakeField::from_marked_text(before);
                 if let Some(text) = saved {
                     field.registers.write(
@@ -5872,6 +5911,16 @@ mod tests {
                         },
                     );
                 }
+                field
+            }
+
+            fn plan(
+                before: &str,
+                keys: &str,
+                saved: Option<&str>,
+            ) -> (FieldSession, FakeField, FieldSessionUpdate) {
+                let mut session = normal_session();
+                let mut field = field_with_yank(before, saved);
 
                 let mut prefix = String::new();
                 let mut keys = keys.chars();
@@ -5972,6 +6021,137 @@ mod tests {
                     "b",
                     RegisterStyle::Characterwise,
                 );
+            }
+
+            mod visual {
+                use super::*;
+                use RegisterStyle::Characterwise;
+
+                #[test]
+                fn only_lowercase_put_saves_the_selection() {
+                    for (keys, before, after, saved) in [
+                        ("vlp", "a|bcd", "aca|td", "bc"),
+                        ("vhP", "ab|cd", "aca|td", "cat"),
+                        ("vh2p", "ab|cd", "acatca|td", "bc"),
+                        ("vl2P", "a|bcd", "acatca|td", "cat"),
+                        ("vj0p", "a|b\r\ncd", "aca|td", "b\r\nc"),
+                        ("vj0P", "a|b\ncd", "aca|td", "cat"),
+                    ] {
+                        let field = field_with_yank(before, Some("cat"));
+
+                        let field = run_keys(keys, field);
+
+                        assert_eq!(
+                            field.marked_text(),
+                            after,
+                            "{keys} on {before:?}"
+                        );
+                        assert_unnamed_register(&field, saved, Characterwise);
+                    }
+                }
+
+                #[test]
+                fn caret_tracks_the_inserted_graphemes() {
+                    for (keys, before, source, after, saved) in [
+                        ("vp", "a|😀d", "e\u{301}", "a|e\u{301}d", "😀"),
+                        ("vlP", "a|bcd", "x\ny", "a|x\nyd", "x\ny"),
+                        ("vlp", "a|bcd", "bc", "ab|cd", "bc"),
+                    ] {
+                        let field = field_with_yank(before, Some(source));
+
+                        let field = run_keys(keys, field);
+
+                        assert_eq!(
+                            field.marked_text(),
+                            after,
+                            "{keys} on {before:?}"
+                        );
+                        assert_unnamed_register(&field, saved, Characterwise);
+                    }
+                }
+
+                fn pending_put() -> (FieldSession, FakeField, PlatformRequest) {
+                    let mut field = field_with_yank("a|bc|d", Some("cat"));
+                    let mut session = normal_session();
+                    session.mode = test_support::visual_mode(1, 2);
+
+                    let put = field.type_char(&mut session, 1, 'p');
+                    let [snapshot] = put.update.requests.try_into().unwrap();
+                    let planned = field.fulfill(&mut session, snapshot);
+                    let [edit] = planned.requests.try_into().unwrap();
+
+                    assert_eq!(
+                        planned.ui_state.mode,
+                        test_support::visual_mode(1, 2)
+                    );
+                    assert_unnamed_register(&field, "cat", Characterwise);
+                    (session, field, edit)
+                }
+
+                #[test]
+                fn queued_put_reads_the_displaced_text() {
+                    let (mut session, mut field, edit) = pending_put();
+                    let queued = field.type_char(&mut session, 2, 'p');
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                    let edited = field.fulfill(&mut session, edit);
+
+                    assert_eq!(edited.ui_state.mode, Mode::Normal);
+                    assert_unnamed_register(&field, "bc", Characterwise);
+                    let [caret] = edited.requests.try_into().unwrap();
+                    let corrected = field.fulfill(&mut session, caret);
+                    assert_eq!(field.marked_text(), "aca|td");
+
+                    let [discard, snapshot] =
+                        corrected.requests.try_into().unwrap();
+                    assert!(field.execute(&mut session, discard).is_none());
+                    let planned = field.fulfill(&mut session, snapshot);
+                    let [edit] = planned.requests.try_into().unwrap();
+                    let inserted = field.fulfill(&mut session, edit);
+                    let [caret] = inserted.requests.try_into().unwrap();
+                    let finished = field.fulfill(&mut session, caret);
+
+                    assert_unchanged_update(&finished);
+                    assert_eq!(field.marked_text(), "acatb|cd");
+                    assert_unnamed_register(&field, "bc", Characterwise);
+                }
+
+                #[test]
+                fn stale_or_unverified_replies_preserve_the_yank() {
+                    let (mut session, mut field, edit) = pending_put();
+                    let PlatformRequest::ReplaceRange {
+                        session_id,
+                        operation_id,
+                        ..
+                    } = edit
+                    else {
+                        panic!("expected a Visual replacement");
+                    };
+
+                    let stale = field.reply_to_replacement(
+                        &mut session,
+                        session_id,
+                        OperationId(operation_id.0 + 1),
+                    );
+
+                    assert_eq!(stale.failure, None);
+                    assert!(stale.requests.is_empty());
+                    assert_unnamed_register(&field, "cat", Characterwise);
+
+                    // The host reports the original selection unchanged.
+                    let failed = field.reply_to_replacement(
+                        &mut session,
+                        session_id,
+                        operation_id,
+                    );
+
+                    assert_eq!(
+                        failed.failure,
+                        Some(FieldSessionFailure::ReplacementReadbackMismatch)
+                    );
+                    assert!(session.is_retired());
+                    assert_unnamed_register(&field, "cat", Characterwise);
+                }
             }
 
             fn single_line_field(before: &str) -> FakeField {
@@ -6378,11 +6558,7 @@ mod tests {
                     (session_id, OperationId(operation_id.0 + 1)),
                 ] {
                     let stale =
-                        session.handle_replacement_reply(ReplacementReply {
-                            session_id: id,
-                            operation_id: op,
-                            readback: Ok(field.snapshot()),
-                        });
+                        field.reply_to_replacement(&mut session, id, op);
                     assert_unchanged_update(&stale);
                 }
 
@@ -6399,12 +6575,11 @@ mod tests {
                     panic!("expected only the Vim caret correction");
                 };
 
-                let duplicate =
-                    session.handle_replacement_reply(ReplacementReply {
-                        session_id,
-                        operation_id,
-                        readback: Ok(field.snapshot()),
-                    });
+                let duplicate = field.reply_to_replacement(
+                    &mut session,
+                    session_id,
+                    operation_id,
+                );
                 assert_unchanged_update(&duplicate);
 
                 let finished = field.fulfill(&mut session, caret);
@@ -6455,12 +6630,14 @@ mod tests {
                         Err(error) => Err(error),
                     };
 
-                    let update =
-                        session.handle_replacement_reply(ReplacementReply {
+                    let update = session.handle_replacement_reply(
+                        ReplacementReply {
                             session_id,
                             operation_id,
                             readback,
-                        });
+                        },
+                        &mut field.registers,
+                    );
 
                     assert_eq!(update.failure, Some(failure));
                     assert!(session.is_retired());
