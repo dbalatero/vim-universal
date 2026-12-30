@@ -1001,6 +1001,7 @@ const VU_REQUEST_DELIVER_INPUTS: u32 = 3;
 const VU_REQUEST_DELETE_RANGE: u32 = 4;
 const VU_REQUEST_HISTORY_STEP: u32 = 5;
 const VU_REQUEST_REPLACE_RANGE: u32 = 6;
+const VU_REQUEST_HIGHLIGHT_RANGE: u32 = 7;
 
 const VU_HISTORY_DIRECTION_UNDO: u32 = 1;
 const VU_HISTORY_DIRECTION_REDO: u32 = 2;
@@ -1013,14 +1014,14 @@ pub struct VUPlatformRequest {
     pub history_direction: u32,
     pub session_id: u64,
 
-    // Not used for DISCARD_INPUTS
+    // Unused for DISCARD_INPUTS and HIGHLIGHT_RANGE.
     pub operation_id: u64,
 
     // Used for DISCARD_INPUTS, DELIVER_INPUTS
     pub input_ids: *const u64,
     pub input_ids_len: usize,
 
-    // Original UTF-16 range for SET_SELECTION, DELETE_RANGE and REPLACE_RANGE.
+    // Original UTF-16 range for selection, edit and highlight requests.
     pub range_start: u64,
     pub range_length: u64,
 
@@ -1056,6 +1057,17 @@ impl VUPlatformRequest {
                 request_type: VU_REQUEST_READ_FIELD_SNAPSHOT,
                 session_id: session_id.0,
                 operation_id: operation_id.0,
+                ..Self::default()
+            },
+            PlatformRequest::HighlightRange {
+                session_id,
+                start,
+                length,
+            } => VUPlatformRequest {
+                request_type: VU_REQUEST_HIGHLIGHT_RANGE,
+                session_id: session_id.0,
+                range_start: start.0,
+                range_length: length,
                 ..Self::default()
             },
             PlatformRequest::SetSelection {
@@ -1262,6 +1274,25 @@ pub unsafe extern "C" fn vu_owned_session_update_free(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_exports_only_the_session_and_utf16_range() {
+        let request = PlatformRequest::HighlightRange {
+            session_id: FieldSessionId(7),
+            start: crate::grapheme::Utf16Offset(3),
+            length: 5,
+        };
+
+        let raw = VUPlatformRequest::from_request(request);
+
+        assert_eq!(raw.request_type, VU_REQUEST_HIGHLIGHT_RANGE);
+        assert_eq!(raw.session_id, 7);
+        assert_eq!(raw.range_start, 3);
+        assert_eq!(raw.range_length, 5);
+        assert_eq!(raw.operation_id, 0);
+        assert!(raw.replacement.is_null());
+        assert_eq!(raw.replacement_len, 0);
+    }
 
     #[test]
     fn set_selection_exports_the_utf16_range_and_request_ids() {

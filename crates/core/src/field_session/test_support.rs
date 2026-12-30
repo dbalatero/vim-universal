@@ -255,6 +255,10 @@ impl FakeField {
                     readback: Ok(self.snapshot()),
                 })
             }
+            PlatformRequest::HighlightRange { session_id, .. } => {
+                assert_eq!(session_id, session.id);
+                return None;
+            }
             PlatformRequest::DiscardInputs {
                 session_id,
                 input_ids,

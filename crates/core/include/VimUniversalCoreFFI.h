@@ -91,6 +91,8 @@ typedef struct {
 #define VU_REQUEST_DELETE_RANGE 4U
 #define VU_REQUEST_HISTORY_STEP 5U
 #define VU_REQUEST_REPLACE_RANGE 6U
+// Visual feedback only. No selection change or reply.
+#define VU_REQUEST_HIGHLIGHT_RANGE 7U
 
 #define VU_HISTORY_DIRECTION_UNDO 1U
 #define VU_HISTORY_DIRECTION_REDO 2U
@@ -104,7 +106,7 @@ typedef struct {
   // Field session ID the request belongs to
   uint64_t session_id;
 
-  // Echo this ID in the reply. Zero for DISCARD_INPUTS.
+  // Echo this ID in the reply. Zero for DISCARD_INPUTS and HIGHLIGHT_RANGE.
   uint64_t operation_id;
 
   // Ordered input IDs for DISCARD_INPUTS and DELIVER_INPUTS.
@@ -112,7 +114,8 @@ typedef struct {
   const uint64_t *input_ids;
   size_t input_ids_len;
 
-  // Original UTF-16 range for SET_SELECTION, DELETE_RANGE and REPLACE_RANGE.
+  // Original UTF-16 range for SET_SELECTION, DELETE_RANGE, REPLACE_RANGE
+  // and HIGHLIGHT_RANGE.
   // Zero for other requests.
   // SET_SELECTION with length zero places the caret at range_start.
   uint64_t range_start;

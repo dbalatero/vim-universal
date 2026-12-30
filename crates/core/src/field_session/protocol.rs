@@ -210,6 +210,12 @@ pub(crate) enum PlatformRequest {
         session_id: FieldSessionId,
         operation_id: OperationId,
     },
+    /// Highlight a UTF-16 range without changing the selection or replying.
+    HighlightRange {
+        session_id: FieldSessionId,
+        start: Utf16Offset,
+        length: u64,
+    },
     /// Set a UTF-16 range. A zero length places the caret at `start`.
     SetSelection {
         session_id: FieldSessionId,

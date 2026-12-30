@@ -64,6 +64,55 @@ struct BridgeTestField {
 }
 
 final class FieldSessionTests: XCTestCase {
+    func testYankHighlightsTheUTF16RangeWithoutWaitingForAReply() throws {
+        let session = try FieldSession()
+        let facts = supportedFieldFacts()
+        var field = BridgeTestField(text: "a😀b", caret: 3)
+        _ = try field.finishMotion(
+            session.submitKey(.escape, facts: facts),
+            in: session
+        )
+
+        _ = try session.submitKey(.character("y"), facts: facts)
+        let motion = try session.submitKey(.character("l"), facts: facts)
+        guard
+            case .readFieldSnapshot(let sessionId, let operationId)? =
+                motion.update.requests.first
+        else { return XCTFail("Expected a snapshot request") }
+
+        let update = try session.replyToSnapshot(
+            sessionId: sessionId,
+            operationId: operationId,
+            outcome: .available(
+                text: field.text,
+                selection: NSRange(location: field.caret, length: 0)
+            )
+        )
+
+        XCTAssertEqual(update.requests.count, 1)
+        guard case .highlightRange(let target, 1, 2)? = update.requests.first
+        else { return XCTFail("Expected a highlight over the emoji") }
+        XCTAssertEqual(target, sessionId)
+
+        let next = try session.submitKey(.character("w"), facts: facts)
+        XCTAssertEqual(next.decision, .consume)
+        XCTAssertEqual(next.update.requests.count, 1)
+    }
+
+    func testHighlightRangeDecodesSessionAndUTF16Range() throws {
+        var raw = VUPlatformRequest()
+        raw.request_type = VU_REQUEST_HIGHLIGHT_RANGE
+        raw.session_id = 7
+        raw.range_start = 3
+        raw.range_length = 5
+
+        let request = try PlatformRequest(raw)
+
+        guard case .highlightRange(7, 3, 5) = request else {
+            return XCTFail("Expected a highlight for session 7 at 3..<8")
+        }
+    }
+
     func testReplaceRangeCopiesUTF16BeforeReleasingTheUpdate() throws {
         let expected = Array("😀\0e\u{301}\r\n".utf16)
         var units = expected
@@ -371,6 +420,7 @@ final class FieldSessionTests: XCTestCase {
         var caret = 1
 
         enum UnexpectedRequest: Error {
+            case highlightRange
             case deleteRange
             case replaceRange
             case discardInputs
@@ -407,6 +457,8 @@ final class FieldSessionTests: XCTestCase {
                         )
                     )
                 )
+            case .highlightRange:
+                throw UnexpectedRequest.highlightRange
             case .deleteRange:
                 throw UnexpectedRequest.deleteRange
             case .replaceRange:

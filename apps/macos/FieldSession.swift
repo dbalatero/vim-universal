@@ -211,6 +211,11 @@ public enum HistoryDirection {
 
 public enum PlatformRequest {
     case readFieldSnapshot(sessionId: UInt64, operationId: UInt64)
+    case highlightRange(
+        sessionId: UInt64,
+        utf16Start: UInt64,
+        utf16Length: UInt64
+    )
     case setSelection(
         sessionId: UInt64,
         operationId: UInt64,
@@ -257,6 +262,12 @@ extension PlatformRequest {
             self = .readFieldSnapshot(
                 sessionId: raw.session_id,
                 operationId: raw.operation_id
+            )
+        case VU_REQUEST_HIGHLIGHT_RANGE:
+            self = .highlightRange(
+                sessionId: raw.session_id,
+                utf16Start: raw.range_start,
+                utf16Length: raw.range_length
             )
         case VU_REQUEST_SET_SELECTION:
             self = .setSelection(
