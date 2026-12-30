@@ -1212,6 +1212,17 @@ final class ReplacementTests: XCTestCase {
         )
     }
 
+    func testCountedVisualPutSeparatesTheInsertedLines() async throws {
+        try await checkReplacement(
+            in: "cat\nabcd",
+            keys: "yyjvl2p",
+            range: NSRange(location: 5, length: 2),
+            payloads: ["\r", "cat\ncat\n"],
+            expectedText: "cat\na\ncat\ncat\nd",
+            expectedCaret: 6
+        )
+    }
+
     func testPuttingAnEmptyLineInsertsJustTheSeparator() async throws {
         try await checkReplacement(
             in: "ab\n\ncd",
