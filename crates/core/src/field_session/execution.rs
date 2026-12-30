@@ -62,8 +62,32 @@ pub(super) enum FieldExecutionState {
 }
 
 impl FieldExecutionState {
+    /// Returns ownership of the previous pending request, or `None` if idle.
+    ///
+    /// Passing `Some(request)` installs the next request and preserves any
+    /// input suspension. Passing `None` returns to idle and clears suspension.
+    pub(super) fn transition_to(
+        &mut self,
+        next: Option<PendingFieldRequest>,
+    ) -> Option<PendingFieldRequest> {
+        let new_state = match next {
+            None => Self::Idle,
+            Some(request) => Self::InFlight(InFlightOperation {
+                request,
+                input_suspended: self.is_input_suspended(),
+            }),
+        };
+
+        let previous = std::mem::replace(self, new_state);
+
+        match previous {
+            FieldExecutionState::Idle => None,
+            FieldExecutionState::InFlight(operation) => Some(operation.request),
+        }
+    }
+
     pub(super) fn reset(&mut self) {
-        *self = Self::Idle;
+        self.transition_to(None);
     }
 
     pub(super) fn pending_request(&self) -> Option<&PendingFieldRequest> {
@@ -74,15 +98,7 @@ impl FieldExecutionState {
     }
 
     pub(super) fn set_pending_request(&mut self, request: PendingFieldRequest) {
-        match self {
-            Self::Idle => {
-                *self = Self::InFlight(InFlightOperation {
-                    request,
-                    input_suspended: false,
-                });
-            }
-            Self::InFlight(operation) => operation.request = request,
-        }
+        self.transition_to(Some(request));
     }
 
     pub(super) fn operation_id(&self) -> Option<OperationId> {
@@ -103,5 +119,62 @@ impl FieldExecutionState {
             Self::Idle => false,
             Self::InFlight(operation) => operation.input_suspended,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returns_previous_request_and_preserves_suspension_until_idle() {
+        let mut state = FieldExecutionState::Idle;
+        let snapshot = PendingFieldRequest::Snapshot {
+            operation_id: OperationId(1),
+            purpose: FieldOperationPurpose::EnterNormalMode,
+        };
+        let selection = PendingFieldRequest::SelectionChange {
+            operation_id: OperationId(2),
+            mode_after_selection: Mode::Normal,
+            expected_start: Utf16Offset(0),
+            expected_length: 0,
+            planning_text: "one".encode_utf16().collect(),
+        };
+
+        assert!(state.transition_to(None).is_none());
+        assert!(state.pending_request().is_none());
+
+        assert!(state.transition_to(Some(snapshot)).is_none());
+        assert_eq!(state.operation_id(), Some(OperationId(1)));
+        assert!(!state.is_input_suspended());
+
+        let FieldExecutionState::InFlight(operation) = &mut state else {
+            panic!("expected a pending snapshot");
+        };
+        operation.suspend_input();
+
+        let previous = state.transition_to(Some(selection));
+
+        assert_eq!(state.operation_id(), Some(OperationId(2)));
+        assert!(state.is_input_suspended());
+        assert!(matches!(
+            previous,
+            Some(PendingFieldRequest::Snapshot {
+                operation_id: OperationId(1),
+                ..
+            })
+        ));
+
+        let previous = state.transition_to(None);
+
+        assert!(state.pending_request().is_none());
+        assert!(!state.is_input_suspended());
+        assert!(matches!(
+            previous,
+            Some(PendingFieldRequest::SelectionChange {
+                operation_id: OperationId(2),
+                ..
+            })
+        ));
     }
 }
