@@ -1,13 +1,11 @@
 # Registers, yank, and put
 
-Build yank and put against the shared unnamed register first. With
-`ClipboardMode::Independent`, `yyp` should duplicate a line and `dwp` should
-put back the deleted word after the caret. Neither command needs the macOS
-clipboard. The register survives a change of focus between fields.
+Normal and Visual modes share the unnamed register across fields. Yank,
+delete, change, and put work locally. The app uses `ClipboardMode::Independent`,
+so Cmd-C and Cmd-V still use the macOS clipboard separately.
 
-Verified deletes and changes already save text in Rust. The
-[PR checklist](#possible-pr-boundaries) covers local yank, local put, and
-system clipboard integration in that order.
+The [PR checklist](#possible-pr-boundaries) tracks the remaining verification,
+yank highlighting, and system clipboard integration.
 
 ## What does a user see?
 
@@ -24,29 +22,29 @@ Undo restores the document. It leaves the register alone. Redo also leaves
 it alone. Neither command should write to the clipboard. I checked the
 register contents after each step in clean Neovim.
 
-Once local yank and put work, try these sequences with the clipboard
-unchanged throughout. Each row starts with a fresh field.
+Each row starts with a fresh multiline field in Normal mode. The system
+clipboard stays unchanged throughout.
 
 | Start | Keys | Field afterward | Unnamed register |
 | --- | --- | --- | --- |
 | `\|one two` | `dwp` | `tone\| wo` | Characterwise `"one "` |
 | `\|one` | `yyp` | `one\n\|one` | Linewise `"one"` |
+| `c\|at\nabcd` | `yyjvlp` | `cat\na\n\|cat\nd` | Characterwise `"bc"` |
+| `c\|at\nabcd` | `yyjvlP` | `cat\na\n\|cat\nd` | Linewise `"cat"` |
 
 ## Two policies, one set of commands
 
-| Default operation | `Independent` | `UnnamedPlus` |
+| Default operation | `Independent` (current) | `UnnamedPlus` (planned) |
 | --- | --- | --- |
 | Yank, delete, change | Record locally | Record locally and publish plain text |
 | Put | Read the local unnamed register | Read the current system clipboard |
 | Copy in another app | Leave the next put alone | Use the new clipboard on the next put |
 
-The [app registry](../crates/core/src/ffi/session_registry.rs) currently
-selects `UnnamedPlus`, but the deletion handler discards the returned
-`ClipboardWrite`. Switch the app to `Independent` for the local yank and put
-milestones. That lets `p` read the saved value while clipboard access is
-still unimplemented. Tests can exercise either policy.
+The [app registry](../crates/core/src/ffi/session_registry.rs) selects
+`Independent`. Rust tests cover both policies at the register level.
+The platform requests for clipboard access are still pending.
 
-Switch back to `UnnamedPlus` once Swift can publish and read text and Rust
+Switch to `UnnamedPlus` once Swift can publish and read text and Rust
 can recover the register style on put. With that default, even `x` replaces
 whatever the user copied, including rich text. A user preference can follow.
 
@@ -91,8 +89,10 @@ impl Registers {
 ```
 
 - `y{motion}`, `yy`, and Visual `y` record a yank. `d` and `x` record a delete.
-  `c` records a change. This includes their Visual forms. `r` and `p` leave
-  the register alone.
+  `c` records a change. This includes their Visual forms.
+- `r`, Normal `p` and `P`, and Visual `P` leave the register alone. Visual
+  `p` saves the displaced text as a characterwise delete. An empty selection
+  at EOF displaces nothing, so the register stays intact.
 - A characterwise value contains the exact selected UTF-16 units. It can span
   lines. A linewise value includes indentation and internal line breaks and
   excludes the final separator. One empty line is distinct from an unset register.
@@ -106,6 +106,15 @@ three letters, `cat`, in the register. I checked both cases in clean Neovim.
 | --- | --- | --- |
 | Characterwise | `tca\|two` | On the last inserted character |
 | Linewise | `two\n\|cat` | On the first nonblank character of the new line |
+
+Normal `P` inserts before the caret or above the current line. In Visual
+mode, both commands replace the selection. A linewise source puts the
+inserted lines between two line breaks. A count repeats the lines with
+one separator between copies.
+
+For a single-line destination, Rust converts a copy to characterwise text.
+Each CR, LF, or CRLF becomes one space. The conversion leaves the source
+register intact. Visual `p` can still overwrite it after the edit succeeds.
 
 ### Can we capture the text in one place?
 
@@ -164,8 +173,8 @@ canceled. A prefix alone never requests a snapshot.
 
 ## Who requests clipboard access?
 
-Use `Registers::put_source(RegisterTarget::Default)` from the first version
-of `p`. In `Independent`, `Some(PutSource::Local(value))` goes straight to
+Both `p` and `P` call `Registers::put_source(RegisterTarget::Default)`.
+In `Independent`, `Some(PutSource::Local(value))` goes straight to
 put planning. An unset register returns `None` and leaves the field alone.
 An empty line is a valid linewise value.
 
@@ -197,8 +206,8 @@ text copied by other apps.
 
 ### External Copy wins in UnnamedPlus
 
-Every plain `p` in `UnnamedPlus` requests the current clipboard text from
-Swift. Rust waits for that read before planning the put. In `Independent`,
+In `UnnamedPlus`, each `p` or `P` will request the current clipboard text
+from Swift. Rust waits for that read before planning the put. In `Independent`,
 the same command uses the local value and skips the clipboard entirely.
 
 For example, start with `|one two`, run `dw`, then copy `cat` in another
@@ -331,11 +340,10 @@ process-wide handle table. This design adds no second lock or background thread.
 Return owned requests and release the lock before Swift performs any host work.
 
 **Isolation in tests.** Share one register store across the app. For Rust
-tests, use a helper in the test module that creates a fresh
-`SessionRegistry::new()` and a session handle for each test. The registry
-tests already create their own registries. A cross-field test can delete in
-session A, release A, and create B in that same registry. B should see the
-saved value. A fresh registry should be empty.
+tests, create a fresh `SessionRegistry::new(ClipboardMode::Independent)`
+per test. The registry tests save a value in session A, release A, and
+create B in the same registry. B can read the saved value. A separate
+registry starts empty.
 
 Tests that call `FieldSession` directly can pass a local `Registers`.
 Tests that go through the exported C functions still use the process-wide
@@ -347,10 +355,11 @@ initial contents of shared registers.
 1. Parse the entire command. A prefix like `y` needs no field snapshot.
 2. Resolve the range against a fresh snapshot. A yank can save the text
    locally without editing the field. Visual yank also returns to Normal
-   and collapses the selection. Yank highlighting can follow separately.
+   and collapses the selection. Swift logs the requested highlight range.
 3. For a delete or change, carry the candidate value in
    [`PendingFieldRequest::Deletion`](../crates/core/src/field_session/execution.rs).
-   Record it once the matching reply verifies the edited text and host caret.
+   Visual `p` carries the displaced text in `PendingFieldRequest::Replacement`.
+   Record the value once the matching reply verifies the edited text and host caret.
    A stale reply, refusal, or mismatch leaves the previous value intact.
 4. In `Independent`, finish any caret correction and resume queued input.
    A queued `p` can now see the new register value. In the proposed clipboard
@@ -358,12 +367,12 @@ initial contents of shared registers.
    If publication fails, report it and keep the verified edit and local
    value. Never replay the edit.
 
-For put, resolve the source first, then acquire a fresh destination snapshot.
-Rust plans characterwise insertion after the current grapheme or linewise
-insertion below the current line. The host must verify a **collapsed** insertion
-point. Today's Swift `replaceRange` requires a nonempty selection. Reuse Unicode
-event delivery, with a separate insertion precondition and verified readback.
-Rust owns final caret placement. Test empty fields, EOF, CRLF, and one-step undo.
+For local puts, [Rust](../crates/core/src/field_session.rs) resolves the
+register when the destination snapshot arrives. Both put styles use
+`request_put` to plan the range and any pending register write.
+[Swift](../apps/macos/FieldSessionController.swift) verifies the requested
+insertion point or selection, posts Unicode events, and reports the result.
+Rust verifies the edit before correcting the caret or processing queued input.
 
 ## Decisions to revisit
 
@@ -393,29 +402,46 @@ registers. Delete history can wait.
 
 ### Local yank
 
-- [ ] Switch the app registry to `ClipboardMode::Independent`.
-- [ ] Add `y{motion}`, `yy`, and counts. Verify text, style, and caret position.
-- [ ] Add Visual `y`. Verify selection collapse and return to Normal.
-- [ ] Add yank highlighting in a separate PR if needed.
+- [x] Switch the app registry to `ClipboardMode::Independent`.
+- [x] Add `y{motion}`, `yy`, and counts. Verify text, style, and caret position.
+- [x] Add Visual `y`. Verify selection collapse and return to Normal.
+- [x] Send the yank range through the FFI and log it in Swift.
+- [ ] Draw a temporary highlight over the yanked text without changing the
+  native selection.
 
 ### Local put
 
-- [ ] Resolve `p` through `put_source` and insert characterwise text after the
-  current grapheme. Verify `dwp`, including a fast queued `p`.
-- [ ] Insert linewise text below the current line. Verify `yyp`, including
-  indentation, empty lines, and EOF.
-- [ ] Verify cross-field put, repeated puts, and one-step native undo.
-  Confirm that external Cmd-C leaves local puts unchanged.
+- [x] Resolve `p` and `P` through `put_source`. Insert characterwise text
+  after or before the current grapheme and handle counts.
+- [x] Put whole lines below or above the current line. Cover indentation,
+  empty lines, and EOF.
+- [x] Adapt puts to single-line fields while preserving the source register.
+- [x] Replace Visual selections with characterwise or linewise text.
+  Verify counts, both directions, and caret placement.
+- [x] Save displaced text only after a verified Visual `p`. Preserve the
+  register on Visual `P`, an empty selection at EOF, or a failed replacement.
+- [x] Verify cross-field and repeated puts, including a queued `p` after
+  `dd` and after Visual `p`.
+- [x] Verify one-step native undo and redo for standalone puts in AppKit,
+  including replacements delivered as several events.
+- [ ] Verify a fast `dwp` with `p` queued before deletion completes.
+- [ ] Confirm that external Cmd-C leaves local puts unchanged in `Independent`.
+- [ ] Keep undo steps separate when `dd` empties the field. AppKit can
+  group the following `p` with the deletion, so one undo reverses both.
 
 ### System clipboard
 
 - [ ] Add clipboard writes through the FFI and Swift. Test failures with a
   fake clipboard, then verify `dw` followed by Cmd-V in another field.
-- [ ] Read the current clipboard on `p`. Verify that an external Cmd-C wins.
+- [ ] Read the current clipboard on `p` and `P`. Verify that an external
+  Cmd-C wins and an unreadable or non-text clipboard leaves the field alone.
 - [ ] Preserve register style across the round trip and decide how to
   interpret plain text copied by other apps.
-- [ ] Verify `yyp` and `dwp` in `UnnamedPlus`, including queued input and
-  failed writes. Switch the app default back to `UnnamedPlus`.
+- [ ] Verify that Visual `p` publishes displaced text after a successful
+  replacement and Visual `P` preserves the clipboard.
+- [ ] Decide how to order writes and reads across queued input, failed
+  writes, and focus changes. Verify `yyp` and `dwp` in `UnnamedPlus`.
+- [ ] Switch the app default to `UnnamedPlus`.
 
 ### Later
 
