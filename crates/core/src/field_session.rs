@@ -1160,7 +1160,85 @@ impl FieldSession {
             return self.finish_operation();
         };
 
-        if value.style == RegisterStyle::Linewise || value.text.is_empty() {
+        match value.style {
+            RegisterStyle::Characterwise => self.handle_characterwise_put(
+                text,
+                origin,
+                placement,
+                count,
+                &value.text,
+            ),
+            RegisterStyle::Linewise => self.handle_linewise_put(
+                text,
+                origin,
+                placement,
+                count,
+                &value.text,
+            ),
+        }
+    }
+
+    fn handle_linewise_put(
+        &mut self,
+        text: &[u16],
+        origin: Utf16Offset,
+        placement: PutPlacement,
+        count: u32,
+        register_text: &[u16],
+    ) -> FieldSessionUpdate {
+        let newline: &[u16] = &[u16::from(b'\n')];
+        let line = logical_line_range(text, origin.as_usize());
+
+        let (insertion_offset, first_line_start, single_copy) = match placement
+        {
+            PutPlacement::Before => {
+                (line.start, line.start, [register_text, newline].concat())
+            }
+            PutPlacement::After => (
+                line.end,
+                line.end + newline.len(),
+                [newline, register_text].concat(),
+            ),
+        };
+
+        let Some(replacement_text) = repeat_put_text(&single_copy, count)
+        else {
+            return self.finish_operation();
+        };
+
+        let mut cursor = GraphemeCursor::at(register_text, Utf16Offset(0))
+            .expect("register contains valid UTF-16")
+            .current_line_only();
+
+        while cursor.is_on_blank() {
+            cursor.advance();
+        }
+
+        // Whitespace-only lines land on the last char
+        if cursor.is_at_end_of_line() {
+            cursor.retreat();
+        }
+
+        let caret_after_replacement =
+            first_line_start + cursor.position().as_usize();
+
+        self.request_replacement(
+            text,
+            insertion_offset..insertion_offset,
+            replacement_text,
+            caret_after_replacement,
+        )
+    }
+
+    fn handle_characterwise_put(
+        &mut self,
+        text: &[u16],
+        origin: Utf16Offset,
+        placement: PutPlacement,
+        count: u32,
+        register_text: &[u16],
+    ) -> FieldSessionUpdate {
+        if register_text.is_empty() {
             return self.finish_operation();
         }
 
@@ -1179,14 +1257,10 @@ impl FieldSession {
 
         let insertion_offset = cursor.position().as_usize();
 
-        // Prevent someone from running something like 9999999999p, and generating
-        // gigabytes of pasted text
-        const MAX_PUT_UNITS: usize = 1_000_000;
-        if count > 1 && value.text.len() > MAX_PUT_UNITS / count as usize {
+        let Some(replacement_text) = repeat_put_text(register_text, count)
+        else {
             return self.finish_operation();
-        }
-
-        let replacement_text = value.text.repeat(count as usize);
+        };
 
         // Vim has differing behavior for where the cursor ends up, based on
         // new lines.
@@ -1660,6 +1734,18 @@ impl FieldSession {
             _ => TextObjectSearch::At(origin),
         }
     }
+}
+
+fn repeat_put_text(single_copy: &[u16], count: u32) -> Option<Vec<u16>> {
+    // Limit repeated puts so a large count can't allocate gigabytes of text.
+    const MAX_PUT_UNITS: usize = 1_000_000;
+    let count = count as usize;
+
+    if count > 1 && single_copy.len() > MAX_PUT_UNITS / count {
+        return None;
+    }
+
+    Some(single_copy.repeat(count))
 }
 
 fn is_nonblank_at(text: &[u16], position: Utf16Offset) -> bool {
@@ -5836,27 +5922,35 @@ mod tests {
                 assert!(session.execution.pending_request().is_none());
             }
 
-            #[test]
-            fn repeated_puts_reuse_the_yank_but_clear_the_count() {
+            fn run_keys(keys: &str, before: &str) -> FakeField {
                 let mut session = normal_session();
-                let mut field = FakeField::from_marked_text("a|bc");
+                let mut field = FakeField::from_marked_text(before);
 
-                for (id, key) in (1..).zip("yl2pP".chars()) {
+                for (id, key) in (1..).zip(keys.chars()) {
                     let response = field.type_char(&mut session, id, key);
                     assert_eq!(response.decision, KeyHandlingDecision::Consume);
-                    let mut update = response.update;
+                    assert_eq!(response.update.failure, None);
 
-                    while !update.requests.is_empty() {
-                        let [request] = update.requests.try_into().unwrap();
-                        let Some(reply) = field.execute(&mut session, request)
-                        else {
-                            break;
-                        };
-
-                        assert_eq!(reply.failure, None);
-                        update = reply;
+                    let mut requests = VecDeque::from(response.update.requests);
+                    while let Some(request) = requests.pop_front() {
+                        if let Some(reply) =
+                            field.execute(&mut session, request)
+                        {
+                            assert_eq!(reply.failure, None, "{keys}");
+                            requests.extend(reply.requests);
+                        }
                     }
                 }
+
+                assert_eq!(session.ui_state().mode, Mode::Normal);
+                assert!(session.ui_state().pending_input.is_empty());
+                assert!(session.execution.pending_request().is_none());
+                field
+            }
+
+            #[test]
+            fn repeated_puts_reuse_the_yank_but_clear_the_count() {
+                let field = run_keys("yl2pP", "a|bc");
 
                 assert_eq!(field.marked_text(), "abb|bbc");
                 assert_unnamed_register(
@@ -5864,7 +5958,130 @@ mod tests {
                     "b",
                     RegisterStyle::Characterwise,
                 );
-                assert!(session.execution.pending_request().is_none());
+            }
+
+            mod linewise {
+                use super::*;
+
+                fn check(keys: &str, before: &str, saved: &str, after: &str) {
+                    let field = run_keys(keys, before);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{keys} on {before:?}"
+                    );
+                    assert_unnamed_register(
+                        &field,
+                        saved,
+                        RegisterStyle::Linewise,
+                    );
+                }
+
+                #[test]
+                fn puts_above_or_below_and_skips_indentation() {
+                    check("yyp", "  c|at", "  cat", "  cat\n  |cat");
+                    check(
+                        "yyP",
+                        "\t  |cat\ntwo",
+                        "\t  cat",
+                        "\t  |cat\n\t  cat\ntwo",
+                    );
+                    check(
+                        "yyjp",
+                        "o|ne\ntwo\nend",
+                        "one",
+                        "one\ntwo\n|one\nend",
+                    );
+                }
+
+                #[test]
+                fn puts_a_deleted_line_without_duplicating_its_separator() {
+                    check("ddp", "|one\ntwo", "one", "two\n|one");
+                    check("ddP", "one\nt|wo", "two", "|two\none");
+                    check("ddp", "|one", "one", "\n|one");
+                }
+
+                #[test]
+                fn put_queued_during_dd_uses_the_verified_deletion() {
+                    let mut session = normal_session();
+                    let mut field = FakeField::from_marked_text("|one\ntwo");
+                    field.type_char(&mut session, 1, 'd');
+                    let delete = field.type_char(&mut session, 2, 'd');
+                    let [snapshot] = delete.update.requests.try_into().unwrap();
+                    let planned = field.fulfill(&mut session, snapshot);
+                    let [deletion] = planned.requests.try_into().unwrap();
+
+                    let put = field.type_char(&mut session, 3, 'p');
+
+                    assert_eq!(put.decision, KeyHandlingDecision::Defer);
+                    assert!(put.update.requests.is_empty());
+                    assert_eq!(
+                        field.registers.put_source(RegisterTarget::Default),
+                        None
+                    );
+
+                    let deleted = field.fulfill(&mut session, deletion);
+                    let [discard, snapshot] =
+                        deleted.requests.try_into().unwrap();
+                    assert!(field.execute(&mut session, discard).is_none());
+                    assert!(field.retained.is_empty());
+                    assert_eq!(field.marked_text(), "|two");
+
+                    let planned = field.fulfill(&mut session, snapshot);
+                    let [edit] = planned.requests.try_into().unwrap();
+                    let inserted = field.fulfill(&mut session, edit);
+                    let [caret] = inserted.requests.try_into().unwrap();
+                    let finished = field.fulfill(&mut session, caret);
+
+                    assert_unchanged_update(&finished);
+                    assert_eq!(field.marked_text(), "two\n|one");
+                    assert_unnamed_register(
+                        &field,
+                        "one",
+                        RegisterStyle::Linewise,
+                    );
+                }
+
+                #[test]
+                fn counted_put_lands_on_the_first_line_of_the_first_copy() {
+                    check("yy2P", "c|at", "cat", "|cat\ncat\ncat");
+                    check(
+                        "2yy2p",
+                        "|  a\nb\nc",
+                        "  a\nb",
+                        "  a\n  |a\nb\n  a\nb\nb\nc",
+                    );
+                }
+
+                #[test]
+                fn empty_and_blank_lines_keep_the_caret_on_the_inserted_line() {
+                    check("yyP", "|", "", "|\n");
+                    check("yyp", "a\n|\nb", "", "a\n\n|\nb");
+                    check("yy2p", "|  \nend", "  ", "  \n | \n  \nend");
+                    check(
+                        "2yyP",
+                        "|\n\tcat\nnext",
+                        "\n\tcat",
+                        "|\n\tcat\n\n\tcat\nnext",
+                    );
+                }
+
+                #[test]
+                fn inserts_lf_and_preserves_existing_crlf_separators() {
+                    check(
+                        "2yyp",
+                        "a|😀\r\nb\r\nc",
+                        "a😀\r\nb",
+                        "a😀\n|a😀\r\nb\r\nb\r\nc",
+                    );
+                }
+
+                #[test]
+                fn counted_put_limit_includes_the_separator_per_copy() {
+                    // One letter plus LF exceeds a million units at this count.
+                    check("yy500001p", "|a", "a", "|a");
+                }
             }
 
             #[test]

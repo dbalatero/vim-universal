@@ -134,6 +134,11 @@ impl<'text> GraphemeCursor<'text> {
         })
     }
 
+    pub(crate) fn is_on_blank(&self) -> bool {
+        self.current()
+            .is_some_and(|g| matches!(g.first_char(), ' ' | '\t'))
+    }
+
     pub(crate) fn is_at_eof(&self) -> bool {
         self.position().0 == self.text.0.len() as u64
     }
@@ -760,6 +765,23 @@ mod tests {
 
                 assert!(cursor.retreat());
                 assert_cursor(&cursor, 1, 1, Some("😀"));
+            }
+        }
+
+        #[test]
+        fn only_spaces_and_tabs_count_as_blanks() {
+            for (input, expected) in [
+                (" ", true),
+                ("\t", true),
+                ("a", false),
+                ("\u{2003}", false),
+                ("\r\n", false),
+                ("", false),
+            ] {
+                let text: Vec<u16> = input.encode_utf16().collect();
+                let cursor = GraphemeCursor::at(&text, Utf16Offset(0)).unwrap();
+
+                assert_eq!(cursor.is_on_blank(), expected, "{input:?}");
             }
         }
 
