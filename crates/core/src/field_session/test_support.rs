@@ -115,6 +115,21 @@ impl FakeField {
         session.handle_deletion_reply(reply, &mut self.registers)
     }
 
+    pub(super) fn reply_to_replacement(
+        &mut self,
+        session: &mut FieldSession,
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+    ) -> FieldSessionUpdate {
+        let reply = ReplacementReply {
+            session_id,
+            operation_id,
+            readback: Ok(Self::snapshot_of(&self.text, &self.selection)),
+        };
+
+        session.handle_replacement_reply(reply, &mut self.registers)
+    }
+
     pub(super) fn type_char(
         &mut self,
         session: &mut FieldSession,
@@ -252,11 +267,7 @@ impl FakeField {
                 self.selection = start..start + length;
                 self.replace_selection(&replacement);
 
-                session.handle_replacement_reply(ReplacementReply {
-                    session_id,
-                    operation_id,
-                    readback: Ok(self.snapshot()),
-                })
+                self.reply_to_replacement(session, session_id, operation_id)
             }
             PlatformRequest::HighlightRange { session_id, .. } => {
                 assert_eq!(session_id, session.id);

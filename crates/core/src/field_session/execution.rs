@@ -58,6 +58,9 @@ pub(super) enum PendingFieldRequest {
         expected_caret: Utf16Offset,
         /// Vim caret to request once the host edit is verified.
         caret_after_replacement: Utf16Offset,
+
+        /// r, normal p/P, and visual P do not write the register
+        register_write: Option<PendingRegisterWrite>,
     },
     HistoryStep {
         operation_id: OperationId,
