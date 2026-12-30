@@ -516,11 +516,18 @@ impl FieldSession {
                         return self.request_visual_selection(selection, text);
                     }
                     VimCommand::Operate { operator, target } => {
+                        let range = match (operator, target) {
+                            (VimOperator::Replace(_), _)
+                            | (_, OperatorTarget::Selection) => range,
+                            (_, OperatorTarget::Motion(_)) => {
+                                range.normalize_for_operator(text)
+                            }
+                        };
+
                         return match operator {
-                            VimOperator::Change | VimOperator::Delete => self
-                                .handle_deletion(
-                                    &snapshot, range, operator, target,
-                                ),
+                            VimOperator::Change | VimOperator::Delete => {
+                                self.handle_deletion(&snapshot, range, operator)
+                            }
                             VimOperator::Replace(ch) => self
                                 .handle_replacement(
                                     &snapshot, range, *ch, target,
@@ -1088,7 +1095,6 @@ impl FieldSession {
         registers: &mut Registers,
     ) -> FieldSessionUpdate {
         let text = snapshot.text();
-        let range = range.normalize_for_operator(text);
         let caret = range.start();
         let style = RegisterStyle::from(&range.kind);
 
@@ -1103,7 +1109,8 @@ impl FieldSession {
             value,
         );
 
-        if caret.0 == snapshot.selection().start() {
+        if self.mode == Mode::Normal && caret.0 == snapshot.selection().start()
+        {
             // Already in the right spot, so we can return early
             return self.finish_operation();
         }
@@ -1204,7 +1211,6 @@ impl FieldSession {
         snapshot: &FieldSnapshot<'_>,
         range: MotionRange,
         operator: &VimOperator,
-        target: &OperatorTarget,
     ) -> FieldSessionUpdate {
         let text = snapshot.text();
         let (mode, operation) = match operator {
@@ -1213,11 +1219,6 @@ impl FieldSession {
             VimOperator::Replace(_) | VimOperator::Yank => {
                 unreachable!("only change and delete use deletion handling")
             }
-        };
-
-        let range = match target {
-            OperatorTarget::Motion(_) => range.normalize_for_operator(text),
-            OperatorTarget::Selection => range,
         };
 
         let style = RegisterStyle::from(&range.kind);
@@ -3479,6 +3480,71 @@ mod tests {
                 assert_eq!(moved.failure, None);
                 assert!(moved.requests.is_empty());
                 assert_eq!(field.marked_text(), "|one two t|hree");
+            }
+
+            #[test]
+            fn visual_yank_saves_text_and_waits_for_verified_collapse() {
+                for (motion, before, saved, after) in [
+                    ("", "|one two", "o", "|one two"),
+                    ("w", "|one two", "one t", "|one two"),
+                    ("b", "one |two", "one t", "|one two"),
+                    ("4l", "|one two", "one t", "|one two"),
+                    ("$", "|one\ntwo", "one\n", "|one\ntwo"),
+                    ("$", "o|ne\r\ntwo", "ne\r\n", "o|ne\r\ntwo"),
+                    ("j", "|one\ntwo", "one\nt", "|one\ntwo"),
+                    ("", "abc|", "", "abc|"),
+                ] {
+                    let mut field = FakeField::from_marked_text(before);
+                    let mut session = enter_visual(&mut field);
+                    let mut id = 2;
+
+                    for key in motion.chars() {
+                        let response = field.type_char(&mut session, id, key);
+                        assert_eq!(
+                            response.decision,
+                            KeyHandlingDecision::Consume
+                        );
+                        id += 1;
+
+                        let mut update = response.update;
+                        while !update.requests.is_empty() {
+                            update =
+                                fulfill_one(&mut session, &mut field, update);
+                        }
+                        assert_eq!(update.failure, None);
+                    }
+
+                    let visual = session.ui_state().mode;
+                    assert!(matches!(visual, Mode::Visual(_)));
+
+                    let yank = field.type_char(&mut session, id, 'y');
+                    assert_eq!(yank.decision, KeyHandlingDecision::Consume);
+                    let plan =
+                        fulfill_one(&mut session, &mut field, yank.update);
+
+                    assert_unnamed_register(
+                        &field,
+                        saved,
+                        RegisterStyle::Characterwise,
+                    );
+                    assert_eq!(plan.ui_state.mode, visual);
+                    assert!(matches!(
+                        plan.requests.as_slice(),
+                        [PlatformRequest::SetSelection { length: 0, .. }]
+                    ));
+
+                    let finished = fulfill_one(&mut session, &mut field, plan);
+
+                    assert_eq!(finished.failure, None);
+                    assert!(finished.requests.is_empty());
+                    assert_eq!(finished.ui_state.mode, Mode::Normal);
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "v{motion}y on {before:?}"
+                    );
+                    assert!(session.execution.pending_request().is_none());
+                }
             }
 
             #[test]

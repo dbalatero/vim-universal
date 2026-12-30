@@ -249,6 +249,10 @@ impl PendingCommand {
                             count,
                         )
                     }
+                    VimKey(Char('y'), Plain) => {
+                        self.handle_operator(VimOperator::Yank, mode, count)
+                    }
+
                     // guard against unimplemented visual mode commands
                     _ if matches!(mode, Mode::Visual(_)) => {
                         *self = Self::new();
@@ -283,9 +287,6 @@ impl PendingCommand {
                         if self.pending_operator.is_none() =>
                     {
                         self.complete_history_step(HistoryDirection::Undo)
-                    }
-                    VimKey(Char('y'), Plain) => {
-                        self.handle_operator(VimOperator::Yank, mode, count)
                     }
                     _ => {
                         *self = Self::new();
@@ -424,10 +425,6 @@ impl PendingCommand {
     ) -> VimParseResult {
         if matches!(mode, Mode::Visual(_)) {
             *self = Self::new();
-
-            if operator == VimOperator::Yank {
-                return VimParseResult::Unsupported;
-            }
 
             return VimParseResult::Complete(VimCommand::Operate {
                 operator,
