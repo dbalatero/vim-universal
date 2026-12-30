@@ -449,6 +449,10 @@ impl FieldSession {
                     }
                 };
 
+                if let VimCommand::EnterInsertMode(placement) = command {
+                    return self.handle_insert(text, origin, placement);
+                }
+
                 if matches!(command, VimCommand::EnterVisualMode) {
                     return self.request_visual_selection(
                         VisualSelection::at(origin),
@@ -1072,11 +1076,12 @@ impl FieldSession {
                 InsertPlacement::Here,
             )) => Vec::new(),
             VimParseResult::Complete(
-                command @ (VimCommand::Move(_)
+                command @ (VimCommand::EnterInsertMode(_)
+                | VimCommand::EnterVisualMode
                 | VimCommand::ExtendSelection(_)
+                | VimCommand::Move(_)
                 | VimCommand::Operate { .. }
-                | VimCommand::Put { .. }
-                | VimCommand::EnterVisualMode),
+                | VimCommand::Put { .. }),
             ) => {
                 vec![self.request_field_snapshot(
                     FieldOperationPurpose::ExecuteCommand(command),
@@ -1171,6 +1176,58 @@ impl FieldSession {
         }
 
         update
+    }
+
+    fn handle_insert(
+        &mut self,
+        text: &[u16],
+        origin: Utf16Offset,
+        placement: InsertPlacement,
+    ) -> FieldSessionUpdate {
+        let Ok(cursor) = GraphemeCursor::at(text, origin) else {
+            return FieldSessionUpdate {
+                failure: Some(FieldSessionFailure::InvalidPlanningContext),
+                ..self.retire()
+            };
+        };
+
+        let mut cursor = cursor.current_line_only();
+
+        match placement {
+            // noop
+            InsertPlacement::Here => {}
+            InsertPlacement::After => {
+                cursor.advance();
+            }
+            InsertPlacement::LineEnd => {
+                cursor.move_to_line_end();
+            }
+            InsertPlacement::FirstNonblank => {
+                cursor.move_to_line_start();
+
+                while cursor.is_on_blank() {
+                    cursor.advance();
+                }
+            }
+        };
+
+        if cursor.position() == origin {
+            // Don't request a cursor change if we're already there!
+            self.mode = Mode::Insert;
+            return self.finish_operation();
+        }
+
+        let request = self.request_selection_change(
+            Mode::Insert,
+            cursor.position(),
+            0,
+            text,
+        );
+
+        FieldSessionUpdate {
+            requests: vec![request],
+            ..self.empty_update()
+        }
     }
 
     fn handle_put(
@@ -4120,6 +4177,131 @@ mod tests {
                     assert!(update.requests.is_empty());
                     assert_eq!(field.marked_text(), changed);
                 }
+            }
+        }
+
+        mod insert_placement {
+            use super::*;
+
+            #[test]
+            fn typing_waits_for_the_verified_caret() {
+                for (key, before, after) in [
+                    ('a', "a|😀b", "a😀x|b"),
+                    ('a', "|e\u{301}\r\ncd", "e\u{301}x|\r\ncd"),
+                    ('A', "ab\nc|de\r\nf", "ab\ncdex|\r\nf"),
+                    ('A', "|abc", "abcx|"),
+                    ('I', "ab\n \tc|de", "ab\n \tx|cde"),
+                    ('I', "|   \nabc", "   x|\nabc"),
+                ] {
+                    let mut session = normal_session();
+                    let mut field = FakeField::from_marked_text(before);
+
+                    let command = field.type_char(&mut session, 1, key);
+                    let queued = field.type_char(&mut session, 2, 'x');
+
+                    assert_eq!(command.decision, KeyHandlingDecision::Consume);
+                    assert_eq!(command.update.ui_state.mode, Mode::Normal);
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+                    let [snapshot] =
+                        command.update.requests.try_into().unwrap();
+                    let planned = field.fulfill(&mut session, snapshot);
+
+                    assert_eq!(planned.ui_state.mode, Mode::Normal);
+                    assert_eq!(field.marked_text(), before);
+                    let [caret] = planned.requests.try_into().unwrap();
+                    assert!(matches!(
+                        caret,
+                        PlatformRequest::SetSelection { length: 0, .. }
+                    ));
+
+                    let verified = field.fulfill(&mut session, caret);
+
+                    assert_eq!(verified.ui_state.mode, Mode::Insert);
+                    assert_eq!(verified.failure, None);
+                    let [delivery] = verified.requests.try_into().unwrap();
+                    let finished = field.fulfill(&mut session, delivery);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{key} on {before:?}"
+                    );
+                    assert!(field.retained.is_empty());
+                    assert_eq!(finished.failure, None);
+                    assert!(finished.requests.is_empty());
+                }
+            }
+
+            #[test]
+            fn matching_caret_skips_the_move_and_releases_typing() {
+                for (key, before, after) in [
+                    ('a', "ab\n|\r\ncd", "ab\nx|\r\ncd"),
+                    ('A', "|", "x|"),
+                    ('I', "  |cat", "  x|cat"),
+                ] {
+                    let mut session = normal_session();
+                    let mut field = FakeField::from_marked_text(before);
+                    let command = field.type_char(&mut session, 1, key);
+                    let [snapshot] =
+                        command.update.requests.try_into().unwrap();
+                    let queued = field.type_char(&mut session, 2, 'x');
+                    assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                    let entered = field.fulfill(&mut session, snapshot);
+
+                    assert_eq!(entered.ui_state.mode, Mode::Insert);
+                    let [delivery] = entered.requests.try_into().unwrap();
+                    assert!(matches!(
+                        delivery,
+                        PlatformRequest::DeliverInputs { .. }
+                    ));
+                    let finished = field.fulfill(&mut session, delivery);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{key} on {before:?}"
+                    );
+                    assert_eq!(finished.failure, None);
+                    assert!(finished.requests.is_empty());
+                }
+            }
+
+            #[test]
+            fn refused_move_stays_normal_and_discards_typing() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("|abc");
+                let command = field.type_char(&mut session, 1, 'A');
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [
+                    PlatformRequest::SetSelection {
+                        session_id,
+                        operation_id,
+                        ..
+                    },
+                ] = planned.requests.as_slice()
+                else {
+                    panic!("expected a caret move");
+                };
+                let queued = field.type_char(&mut session, 2, 'x');
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                let refused = session.handle_selection_change_reply(
+                    SelectionChangeReply {
+                        session_id: *session_id,
+                        operation_id: *operation_id,
+                        outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                    },
+                );
+
+                assert_eq!(refused.ui_state.mode, Mode::Normal);
+                assert_eq!(
+                    refused.failure,
+                    Some(FieldSessionFailure::SelectionChangeRefused)
+                );
+                assert_only_discard(&refused, InputId(2));
+                assert_eq!(field.marked_text(), "|abc");
             }
         }
 
