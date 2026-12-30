@@ -65,7 +65,10 @@ pub(crate) fn current_lines_range(
 }
 
 /// Content from the start of the first affected line to the end of the last.
-fn line_contents(text: &[u16], motion: &MotionRange) -> std::ops::Range<usize> {
+pub(super) fn line_contents(
+    text: &[u16],
+    motion: &MotionRange,
+) -> std::ops::Range<usize> {
     let start = motion.start().as_usize();
     let end = motion.end().as_usize();
 

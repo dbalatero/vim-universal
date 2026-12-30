@@ -16,7 +16,7 @@ static SESSION_REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
 
 pub(super) fn session_registry() -> &'static SessionRegistry {
     SESSION_REGISTRY
-        .get_or_init(|| SessionRegistry::new(ClipboardMode::UnnamedPlus))
+        .get_or_init(|| SessionRegistry::new(ClipboardMode::Independent))
 }
 
 pub(super) struct SessionRegistry {

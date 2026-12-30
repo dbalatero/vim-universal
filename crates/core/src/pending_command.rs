@@ -23,16 +23,8 @@ enum PendingCommandState {
     AwaitGCommand,
 }
 
-// Yank takes the same targets as change and delete, but must never reach
-// the deletion planner.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingOperatorKind {
-    Edit(VimOperator),
-    Yank,
-}
-
 struct PendingOperator {
-    kind: PendingOperatorKind,
+    operator: VimOperator,
     count: Option<u32>,
 }
 
@@ -90,13 +82,13 @@ impl PendingCommand {
             let operator_count =
                 pending.count.map(|n| n.to_string()).unwrap_or_default();
 
-            let operator_key = match pending.kind {
-                PendingOperatorKind::Edit(VimOperator::Change) => "c",
-                PendingOperatorKind::Edit(VimOperator::Delete) => "d",
-                PendingOperatorKind::Edit(VimOperator::Replace(_)) => {
+            let operator_key = match pending.operator {
+                VimOperator::Change => "c",
+                VimOperator::Delete => "d",
+                VimOperator::Yank => "y",
+                VimOperator::Replace(_) => {
                     unreachable!("replacement operators complete immediately")
                 }
-                PendingOperatorKind::Yank => "y",
             };
 
             format!(
@@ -164,16 +156,12 @@ impl PendingCommand {
                     VimKey(Char('b'), Plain) => {
                         self.complete_motion(VimMotion::WordBackward { count })
                     }
-                    VimKey(Char('c'), Plain) => self.handle_operator(
-                        PendingOperatorKind::Edit(VimOperator::Change),
-                        mode,
-                        count,
-                    ),
-                    VimKey(Char('d'), Plain) => self.handle_operator(
-                        PendingOperatorKind::Edit(VimOperator::Delete),
-                        mode,
-                        count,
-                    ),
+                    VimKey(Char('c'), Plain) => {
+                        self.handle_operator(VimOperator::Change, mode, count)
+                    }
+                    VimKey(Char('d'), Plain) => {
+                        self.handle_operator(VimOperator::Delete, mode, count)
+                    }
                     VimKey(Char('e'), Plain) => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
@@ -296,11 +284,9 @@ impl PendingCommand {
                     {
                         self.complete_history_step(HistoryDirection::Undo)
                     }
-                    VimKey(Char('y'), Plain) => self.handle_operator(
-                        PendingOperatorKind::Yank,
-                        mode,
-                        count,
-                    ),
+                    VimKey(Char('y'), Plain) => {
+                        self.handle_operator(VimOperator::Yank, mode, count)
+                    }
                     _ => {
                         *self = Self::new();
                         VimParseResult::Unsupported
@@ -396,11 +382,7 @@ impl PendingCommand {
         mode: Mode,
         count: u32,
     ) -> VimParseResult {
-        let result = self.handle_operator(
-            PendingOperatorKind::Edit(operator),
-            mode,
-            count,
-        );
+        let result = self.handle_operator(operator, mode, count);
 
         match result {
             VimParseResult::Pending => {
@@ -436,26 +418,25 @@ impl PendingCommand {
 
     fn handle_operator(
         &mut self,
-        kind: PendingOperatorKind,
+        operator: VimOperator,
         mode: Mode,
         count: u32,
     ) -> VimParseResult {
         if matches!(mode, Mode::Visual(_)) {
             *self = Self::new();
 
-            return match kind {
-                PendingOperatorKind::Edit(operator) => {
-                    VimParseResult::Complete(VimCommand::Operate {
-                        operator,
-                        target: OperatorTarget::Selection,
-                    })
-                }
-                PendingOperatorKind::Yank => VimParseResult::Unsupported,
-            };
+            if operator == VimOperator::Yank {
+                return VimParseResult::Unsupported;
+            }
+
+            return VimParseResult::Complete(VimCommand::Operate {
+                operator,
+                target: OperatorTarget::Selection,
+            });
         }
 
         if let Some(pending) = &self.pending_operator {
-            if pending.kind == kind {
+            if pending.operator == operator {
                 return self.complete_motion(VimMotion::CurrentLines { count });
             }
 
@@ -464,7 +445,7 @@ impl PendingCommand {
         }
 
         self.pending_operator = Some(PendingOperator {
-            kind,
+            operator,
             // Move the accumulated count into this pending operator, so we can
             // build an (optional) separate count for the target/motion
             // afterwards.
@@ -474,25 +455,16 @@ impl PendingCommand {
     }
 
     fn complete_motion(&mut self, motion: VimMotion) -> VimParseResult {
-        let kind = self.pending_operator.take().map(|pending| pending.kind);
+        let operator =
+            self.pending_operator.take().map(|pending| pending.operator);
         *self = Self::new();
 
-        match kind {
+        match operator {
             None => VimParseResult::Complete(VimCommand::Move(motion)),
-            Some(PendingOperatorKind::Edit(operator)) => {
-                VimParseResult::Complete(VimCommand::Operate {
-                    operator,
-                    target: OperatorTarget::Motion(motion),
-                })
-            }
-            Some(PendingOperatorKind::Yank) => {
-                VimParseResult::Unimplemented(match motion {
-                    VimMotion::CurrentLines { .. } => {
-                        UnsupportedCommand::YankLine
-                    }
-                    _ => UnsupportedCommand::Yank,
-                })
-            }
+            Some(operator) => VimParseResult::Complete(VimCommand::Operate {
+                operator,
+                target: OperatorTarget::Motion(motion),
+            }),
         }
     }
 
@@ -523,6 +495,7 @@ pub(crate) enum VimOperator {
     Change,
     Delete,
     Replace(char),
+    Yank,
 }
 
 /// A motion that can move the caret or supply a range to an operator.
@@ -785,7 +758,12 @@ mod tests {
 
             assert!(matches!(
                 result,
-                VimParseResult::Unimplemented(UnsupportedCommand::YankLine)
+                VimParseResult::Complete(VimCommand::Operate {
+                    operator: VimOperator::Yank,
+                    target: OperatorTarget::Motion(VimMotion::CurrentLines {
+                        count: 4
+                    }),
+                })
             ));
             assert!(pending.display_text().is_empty());
         }
