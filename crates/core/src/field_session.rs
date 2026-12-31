@@ -540,9 +540,10 @@ impl FieldSession {
                         };
 
                         return match operator {
-                            VimOperator::Change | VimOperator::Delete => {
-                                self.handle_deletion(&snapshot, range, operator)
-                            }
+                            VimOperator::Change | VimOperator::Delete => self
+                                .handle_deletion(
+                                    &snapshot, range, operator, registers,
+                                ),
                             VimOperator::Replace(ch) => self
                                 .handle_replacement(
                                     &snapshot, range, *ch, target,
@@ -1603,6 +1604,7 @@ impl FieldSession {
         snapshot: &FieldSnapshot<'_>,
         range: MotionRange,
         operator: &VimOperator,
+        registers: &mut Registers,
     ) -> FieldSessionUpdate {
         let text = snapshot.text();
         let (mode, operation) = match operator {
@@ -1616,7 +1618,20 @@ impl FieldSession {
         let style = RegisterStyle::from(&range.kind);
         let plan = Self::plan_operator_deletion(text, range, operator);
 
+        let register_write = RegisterWrite {
+            target: RegisterTarget::Default,
+            operation,
+            value: RegisterValue {
+                text: text[plan.register_range.clone()].to_vec(),
+                style,
+            },
+        };
+
         let request = if plan.delete_range.is_empty() {
+            if style == RegisterStyle::Linewise {
+                registers.write(register_write);
+            }
+
             if let Some(position) = plan.caret_after_deletion
                 && (
                     // `cc` may need to move past the indent.
@@ -1631,15 +1646,6 @@ impl FieldSession {
                 return self.finish_operation();
             }
         } else {
-            let register_write = RegisterWrite {
-                target: RegisterTarget::Default,
-                operation,
-                value: RegisterValue {
-                    text: text[plan.register_range.clone()].to_vec(),
-                    style,
-                },
-            };
-
             self.request_delete_range(text, plan, mode, register_write)
         };
 
@@ -2573,6 +2579,21 @@ mod tests {
             // Explicit fake-harness precondition; native activation is VIM-36.
             session.mode = Mode::Normal;
             session
+        }
+
+        fn field_with_yank(before: &str, saved: Option<&str>) -> FakeField {
+            let mut field = FakeField::from_marked_text(before);
+            if let Some(text) = saved {
+                field.registers.write(RegisterWrite {
+                    target: RegisterTarget::Default,
+                    operation: RegisterOperation::Yank,
+                    value: RegisterValue {
+                        text: text.encode_utf16().collect(),
+                        style: RegisterStyle::Characterwise,
+                    },
+                });
+            }
+            field
         }
 
         fn assert_unnamed_register(
@@ -4111,6 +4132,16 @@ mod tests {
                     run_visual_operator("vC", "one\n|\ntwo", Mode::Insert);
 
                 assert_eq!(field.marked_text(), "one\n|\ntwo");
+                assert_unnamed_register(&field, "", RegisterStyle::Linewise);
+            }
+
+            #[test]
+            fn visual_c_on_indentation_alone_saves_the_whole_line() {
+                let field =
+                    run_visual_operator("vC", "one\n | \ntwo", Mode::Insert);
+
+                assert_eq!(field.marked_text(), "one\n  |\ntwo");
+                assert_unnamed_register(&field, "  ", RegisterStyle::Linewise);
             }
 
             #[test]
@@ -6380,21 +6411,6 @@ mod tests {
         mod put {
             use super::*;
 
-            fn field_with_yank(before: &str, saved: Option<&str>) -> FakeField {
-                let mut field = FakeField::from_marked_text(before);
-                if let Some(text) = saved {
-                    field.registers.write(RegisterWrite {
-                        target: RegisterTarget::Default,
-                        operation: RegisterOperation::Yank,
-                        value: RegisterValue {
-                            text: text.encode_utf16().collect(),
-                            style: RegisterStyle::Characterwise,
-                        },
-                    });
-                }
-                field
-            }
-
             fn plan(
                 before: &str,
                 keys: &str,
@@ -7266,9 +7282,9 @@ mod tests {
             }
 
             #[test]
-            fn x_on_an_empty_line_requests_no_edit() {
+            fn x_on_an_empty_line_preserves_the_register_without_an_edit() {
                 let mut session = normal_session();
-                let mut field = FakeField::from_marked_text("one\n|\ntwo");
+                let mut field = field_with_yank("one\n|\ntwo", Some("prior"));
 
                 let command = field.type_char(&mut session, 1, 'x');
                 let [snapshot @ PlatformRequest::ReadFieldSnapshot { .. }]: [_;
@@ -7282,6 +7298,11 @@ mod tests {
                 assert!(finished.requests.is_empty());
                 assert_eq!(finished.ui_state.mode, Mode::Normal);
                 assert_eq!(field.marked_text(), "one\n|\ntwo");
+                assert_unnamed_register(
+                    &field,
+                    "prior",
+                    RegisterStyle::Characterwise,
+                );
             }
         }
 
@@ -7871,9 +7892,34 @@ mod tests {
         }
 
         #[test]
+        fn cc_and_dd_save_an_empty_line_without_requesting_an_edit() {
+            // A field snapshot represents an empty field as one blank line.
+            for (key, before, mode) in [
+                ('c', "one\n|\ntwo", Mode::Insert),
+                ('c', "|", Mode::Insert),
+                ('d', "|", Mode::Normal),
+            ] {
+                let mut session = normal_session();
+                let mut field = field_with_yank(before, Some("prior"));
+
+                let prefix = field.type_char(&mut session, 1, key);
+                assert!(prefix.update.requests.is_empty());
+                let command = field.type_char(&mut session, 2, key);
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, snapshot);
+
+                assert_eq!(finished.failure, None);
+                assert!(finished.requests.is_empty());
+                assert_eq!(finished.ui_state.mode, mode);
+                assert_eq!(field.marked_text(), before);
+                assert_unnamed_register(&field, "", RegisterStyle::Linewise);
+            }
+        }
+
+        #[test]
         fn cc_on_indentation_only_line_moves_to_end_before_delivering_typing() {
             let mut session = normal_session();
-            let mut field = FakeField::from_marked_text("  |  ");
+            let mut field = field_with_yank("  |  ", Some("prior"));
 
             field.type_char(&mut session, 1, 'c');
             let command = field.type_char(&mut session, 2, 'c');
@@ -7883,6 +7929,8 @@ mod tests {
             assert!(typing.update.requests.is_empty());
 
             let planned = field.fulfill(&mut session, snapshot);
+
+            assert_unnamed_register(&field, "    ", RegisterStyle::Linewise);
             assert!(
                 matches!(
                     planned.requests.as_slice(),
