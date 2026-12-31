@@ -16,6 +16,43 @@ pub(crate) enum PreferredColumn {
     EndOfLine,
 }
 
+impl PreferredColumn {
+    /// Find the UTF-16 offset for a zero-based grapheme column.
+    ///
+    /// On short lines, `cursor_policy` determines whether the cursor
+    /// clamps to the last grapheme or the boundary immediately after it.
+    ///
+    /// | Line     | Column | `OnCharacter` | `AllowPastEnd` |
+    /// |----------|--------|---------------|----------------|
+    /// | `"abc"`  | 1      | 1             | 1              |
+    /// | `"abc"`  | 3      | 2             | 3              |
+    /// | `"abc"`  | 9      | 2             | 3              |
+    /// | `"😀ab"` | 1      | 2             | 2              |
+    /// | `"😀ab"` | 9      | 3             | 4              |
+    /// | `""`     | 9      | 0             | 0              |
+    pub(super) fn offset(&self, line: &[u16], policy: CursorPolicy) -> usize {
+        let mut last_start = 0;
+
+        for (index, start) in GraphemeClusterSegmenter::new()
+            .segment_utf16(line)
+            .enumerate()
+        {
+            if start == line.len() && policy == CursorPolicy::OnCharacter {
+                // The segmenter also yields the boundary past the last grapheme
+                break;
+            }
+
+            if *self == Self::Column(index) {
+                return start;
+            }
+
+            last_start = start;
+        }
+
+        last_start
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LineMotion {
     Left,  // h

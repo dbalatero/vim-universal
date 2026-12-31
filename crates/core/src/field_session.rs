@@ -1615,8 +1615,15 @@ impl FieldSession {
             }
         };
 
+        let preferred_column = self.preferred_column.take();
+
         let style = RegisterStyle::from(&range.kind);
-        let plan = Self::plan_operator_deletion(text, range, operator);
+        let plan = Self::plan_operator_deletion(
+            text,
+            range,
+            operator,
+            preferred_column,
+        );
 
         let register_write = RegisterWrite {
             target: RegisterTarget::Default,
@@ -1659,6 +1666,7 @@ impl FieldSession {
         text: &[u16],
         range: MotionRange,
         operator: &VimOperator,
+        preferred_column: Option<PreferredColumn>,
     ) -> DeletionPlan {
         match range.kind {
             MotionRangeKind::Characterwise(endpoint) => {
@@ -1702,7 +1710,9 @@ impl FieldSession {
             }
             MotionRangeKind::Linewise => match operator {
                 VimOperator::Change => plan_line_change(text, &range),
-                VimOperator::Delete => plan_line_deletion(text, &range),
+                VimOperator::Delete => {
+                    plan_line_deletion(text, &range, preferred_column)
+                }
                 VimOperator::Replace(_) | VimOperator::Yank => {
                     unreachable!("only change and delete use deletion planning")
                 }
@@ -4101,6 +4111,15 @@ mod tests {
                         RegisterStyle::Linewise,
                     );
                 }
+            }
+
+            #[test]
+            fn visual_d_after_dollar_lands_at_the_end_of_the_surviving_line() {
+                let field =
+                    run_visual_operator("v$D", "o|ne\nabcdef", Mode::Normal);
+
+                assert_eq!(field.marked_text(), "abcde|f");
+                assert_unnamed_register(&field, "one", RegisterStyle::Linewise);
             }
 
             #[test]
@@ -7749,6 +7768,38 @@ mod tests {
                     "$2k",
                     "abcdef\nx\n|abc",
                     "abcde|f\nx\nabc",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn dd_after_dollar_lands_at_the_end_of_the_surviving_line() {
+                check_keys("$dd", "|one\nabcdef", "abcde|f", Mode::Normal);
+                check_keys("$dd", "abcdef\n|one", "abcde|f", Mode::Normal);
+                check_keys(
+                    "$2dd",
+                    "|one\ntwo\nabcdef",
+                    "abcde|f",
+                    Mode::Normal,
+                );
+            }
+
+            #[test]
+            fn dj_after_dollar_lands_at_the_end_of_the_next_line() {
+                check_keys("$dj", "|one\ntwo\nabcdef", "abcde|f", Mode::Normal);
+            }
+
+            #[test]
+            fn dk_after_dollar_at_eof_lands_at_the_end_of_the_previous_line() {
+                check_keys("$dk", "abcdef\none\n|two", "abcde|f", Mode::Normal);
+            }
+
+            #[test]
+            fn j_after_dollar_dd_uses_the_column_where_dd_landed() {
+                check_keys(
+                    "$ddj",
+                    "|one\nabcdef\nabcdefgh",
+                    "abcdef\nabcde|fgh",
                     Mode::Normal,
                 );
             }
