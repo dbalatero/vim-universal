@@ -17,7 +17,6 @@ use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
-use crate::field_session::execution::PendingRegisterWrite;
 use crate::field_session::protocol::VisualSelection;
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{GraphemeCursor, Utf16Offset, logical_line_range};
@@ -37,7 +36,7 @@ use crate::pending_command::{
 };
 use crate::registers::{
     PutSource, RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue,
-    Registers,
+    RegisterWrite, Registers,
 };
 use crate::user_facing_notice::{
     UserFacingError, UserFacingNotice, UserFacingWarning,
@@ -780,11 +779,7 @@ impl FieldSession {
                     };
 
                     if let Some(register_write) = register_write {
-                        registers.write(
-                            register_write.target,
-                            register_write.operation,
-                            register_write.value,
-                        );
+                        registers.write(register_write);
                     }
                 });
             }
@@ -852,11 +847,7 @@ impl FieldSession {
                         unreachable!("verified deletion must still be pending");
                     };
 
-                    registers.write(
-                        register_write.target,
-                        register_write.operation,
-                        register_write.value,
-                    );
+                    registers.write(register_write);
                 });
             }
             Ok(_) => FieldSessionFailure::DeletionReadbackMismatch,
@@ -1151,16 +1142,14 @@ impl FieldSession {
         let style = RegisterStyle::from(&range.kind);
         let saved = range.register_range(text);
 
-        let value = RegisterValue {
-            text: text[saved.clone()].to_vec(),
-            style,
-        };
-
-        registers.write(
-            RegisterTarget::Default,
-            RegisterOperation::Yank,
-            value,
-        );
+        registers.write(RegisterWrite {
+            target: RegisterTarget::Default,
+            operation: RegisterOperation::Yank,
+            value: RegisterValue {
+                text: text[saved.clone()].to_vec(),
+                style,
+            },
+        });
 
         let mut update = if self.mode == Mode::Normal
             && caret.0 == snapshot.selection().start()
@@ -1481,7 +1470,7 @@ impl FieldSession {
             // even when the incoming register contains whole lines.
             PutPlacement::Selection {
                 preserve_register: false,
-            } if !range.is_empty() => Some(PendingRegisterWrite {
+            } if !range.is_empty() => Some(RegisterWrite {
                 target: RegisterTarget::Default,
                 operation: RegisterOperation::Delete,
                 value: RegisterValue {
@@ -1570,7 +1559,7 @@ impl FieldSession {
         range: Range<usize>,
         replacement_text: Vec<u16>,
         caret_after_replacement: usize,
-        register_write: Option<PendingRegisterWrite>,
+        register_write: Option<RegisterWrite>,
         mode_after_replacement: Mode,
     ) -> FieldSessionUpdate {
         let expected_caret = range.start + replacement_text.len();
@@ -1642,7 +1631,7 @@ impl FieldSession {
                 return self.finish_operation();
             }
         } else {
-            let register_write = PendingRegisterWrite {
+            let register_write = RegisterWrite {
                 target: RegisterTarget::Default,
                 operation,
                 value: RegisterValue {
@@ -1720,7 +1709,7 @@ impl FieldSession {
         text: &[u16],
         plan: DeletionPlan,
         mode_after_deletion: Mode,
-        register_write: PendingRegisterWrite,
+        register_write: RegisterWrite,
     ) -> PlatformRequest {
         let range = plan.delete_range;
         let operation_id = self.allocate_operation_id();
@@ -6394,14 +6383,14 @@ mod tests {
             fn field_with_yank(before: &str, saved: Option<&str>) -> FakeField {
                 let mut field = FakeField::from_marked_text(before);
                 if let Some(text) = saved {
-                    field.registers.write(
-                        RegisterTarget::Default,
-                        RegisterOperation::Yank,
-                        RegisterValue {
+                    field.registers.write(RegisterWrite {
+                        target: RegisterTarget::Default,
+                        operation: RegisterOperation::Yank,
+                        value: RegisterValue {
                             text: text.encode_utf16().collect(),
                             style: RegisterStyle::Characterwise,
                         },
-                    );
+                    });
                 }
                 field
             }
@@ -8376,14 +8365,14 @@ mod tests {
                     Err(error) => Err(error),
                 };
 
-                field.registers.write(
-                    RegisterTarget::Default,
-                    RegisterOperation::Delete,
-                    RegisterValue {
+                field.registers.write(RegisterWrite {
+                    target: RegisterTarget::Default,
+                    operation: RegisterOperation::Delete,
+                    value: RegisterValue {
                         text: "prior".encode_utf16().collect(),
                         style: RegisterStyle::Characterwise,
                     },
-                );
+                });
 
                 let reply = DeletionReply {
                     session_id,

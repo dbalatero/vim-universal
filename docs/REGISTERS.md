@@ -67,6 +67,12 @@ struct RegisterValue {
     style: RegisterStyle,
 }
 
+struct RegisterWrite {
+    target: RegisterTarget,
+    operation: RegisterOperation,
+    value: RegisterValue,
+}
+
 struct ClipboardWrite {
     text: Vec<u16>,
 }
@@ -78,12 +84,7 @@ enum PutSource {
 
 impl Registers {
     fn new(mode: ClipboardMode) -> Self
-    fn write(
-        &mut self,
-        target: RegisterTarget,
-        operation: RegisterOperation,
-        value: RegisterValue,
-    ) -> Option<ClipboardWrite>
+    fn write(&mut self, write: RegisterWrite) -> Option<ClipboardWrite>
     fn put_source(&self, target: RegisterTarget) -> Option<PutSource>
 }
 ```
@@ -130,7 +131,7 @@ range for the host.
   there. It removes `"two"` and saves the whole line, `"  two"`.
 
 Just before requesting deletion, Rust copies `text[plan.register_range]` into
-a `PendingRegisterWrite`. All motions share that step. Rust updates the
+a `RegisterWrite`. All motions share that step. Rust updates the
 register after verifying Swift's readback of the text and caret.
 
 ## How explicit targets fit later
@@ -264,13 +265,14 @@ sequenceDiagram
     S->>H: Read text and selection
     H-->>S: "one two", caret 0
     S->>F: replyToSnapshot(7, 41, "one two", caret 0)
-    Note over F: Save candidate "one " and expected result "two", caret 0
+    Note over F: Prepare RegisterWrite for a characterwise delete of "one " into Default
+    Note over F: Expect "two", caret 0
     F-->>S: DeleteRange(7, 42, start 0, length 4)
     S->>H: Select and verify [0, 4), check focus, post Backspace
     H-->>S: "two", caret 0
     S->>F: replyToDeletion(7, 42, "two", caret 0)
     Note over F: Verify IDs, exact UTF-16 text and collapsed caret
-    F->>R: write(Default, Delete, {text: "one ", style: Characterwise})
+    F->>R: write(register_write)
     alt Independent
         R-->>F: None
     else UnnamedPlus (proposed)
