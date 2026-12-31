@@ -8082,8 +8082,22 @@ mod tests {
         }
 
         #[test]
-        fn word_operators_respect_line_boundaries_and_counts() {
+        fn operators_respect_line_boundaries_and_counts() {
             for (keys, before, after, mode) in [
+                ("C", "on|e\ntwo", "on|\ntwo", Mode::Insert),
+                ("D", "on|e\ntwo", "o|n\ntwo", Mode::Normal),
+                (
+                    "2C",
+                    "on|e\ntwo\nthree\nfour",
+                    "on|\nthree\nfour",
+                    Mode::Insert,
+                ),
+                (
+                    "2D",
+                    "on|e\ntwo\nthree\nfour",
+                    "o|n\nthree\nfour",
+                    Mode::Normal,
+                ),
                 ("db", "one\n|two", "|two", Mode::Normal),
                 ("cb", "  one\r\n|two", "  |\r\ntwo", Mode::Insert),
                 ("db", "hello one\n|two", "hello| \ntwo", Mode::Normal),

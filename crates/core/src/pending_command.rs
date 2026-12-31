@@ -289,6 +289,24 @@ impl PendingCommand {
                     {
                         self.complete_insert(InsertPlacement::LineEnd)
                     }
+                    VimKey(Char('C'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.handle_operator(VimOperator::Change, mode, count);
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::End,
+                        })
+                    }
+                    VimKey(Char('D'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.handle_operator(VimOperator::Delete, mode, count);
+                        self.complete_motion(VimMotion::Line {
+                            count,
+                            motion: LineMotion::End,
+                        })
+                    }
                     VimKey(Char('g'), Plain) => {
                         self.state = PendingCommandState::AwaitGCommand;
                         VimParseResult::Pending
@@ -849,6 +867,8 @@ mod tests {
                 ("y", 'r'),
                 ("d", 'a'),
                 ("c", 'A'),
+                ("c", 'C'),
+                ("d", 'D'),
                 ("y", 'I'),
                 ("d", 'o'),
                 ("c", 'O'),
@@ -1492,6 +1512,46 @@ mod tests {
         }
 
         #[test]
+        fn line_end_shortcuts_apply_the_count_once() {
+            for (prefix, key, expected_operator, expected_count) in [
+                ("", 'C', VimOperator::Change, 1),
+                ("", 'D', VimOperator::Delete, 1),
+                ("2", 'C', VimOperator::Change, 2),
+                ("2", 'D', VimOperator::Delete, 2),
+                ("2c2", '$', VimOperator::Change, 4),
+                ("2d2", '$', VimOperator::Delete, 4),
+            ] {
+                let mut pending = PendingCommand::new();
+                for ch in prefix.chars() {
+                    assert!(matches!(
+                        pending.handle_key(plain_char(ch), Mode::Normal),
+                        VimParseResult::Pending
+                    ));
+                }
+
+                let result = pending.handle_key(plain_char(key), Mode::Normal);
+
+                let VimParseResult::Complete(VimCommand::Operate {
+                    operator,
+                    target:
+                        OperatorTarget::Motion(VimMotion::Line {
+                            motion: LineMotion::End,
+                            count,
+                        }),
+                }) = result
+                else {
+                    panic!("unexpected result for {prefix}{key}: {result:?}");
+                };
+                assert_eq!(
+                    (operator, count),
+                    (expected_operator, expected_count)
+                );
+                assert!(pending.display_text().is_empty());
+                assert_eq!(pending.effective_count(), 1);
+            }
+        }
+
+        #[test]
         fn delete_accepts_left_and_line_end_as_motion_targets() {
             for (key, expected) in
                 [('h', LineMotion::Left), ('$', LineMotion::End)]
@@ -1629,7 +1689,8 @@ mod tests {
         #[test]
         fn accepts_space_and_command_letters_as_find_targets() {
             for target in [
-                ' ', 'a', 'A', 'f', 'F', 'i', 'I', 'o', 'O', 'r', 'u', 'v', 'w',
+                ' ', 'a', 'A', 'C', 'D', 'f', 'F', 'i', 'I', 'o', 'O', 'r',
+                'u', 'v', 'w',
             ] {
                 let mut pending = PendingCommand::new();
                 pending.handle_key(plain_char('f'), Mode::Normal);
