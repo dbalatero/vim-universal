@@ -66,6 +66,12 @@ pub enum Mode {
     Visual(VisualSelection),
 }
 
+impl Mode {
+    pub fn is_visual(&self) -> bool {
+        matches!(self, Self::Visual(_))
+    }
+}
+
 /// What the platform adapter should display after a session event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiState {
@@ -101,6 +107,10 @@ impl VisualSelection {
             anchor: position,
             cursor: position,
         }
+    }
+
+    pub(crate) fn anchor(&self) -> Utf16Offset {
+        self.anchor
     }
 
     pub(crate) fn cursor(&self) -> Utf16Offset {

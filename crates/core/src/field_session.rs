@@ -32,8 +32,8 @@ use crate::motion::{
 };
 use crate::normal_entry::plan_normal_entry_caret;
 use crate::pending_command::{
-    InsertPlacement, OperatorTarget, PendingCommand, PutPlacement, VimCommand,
-    VimMotion, VimOperator, VimParseResult,
+    InsertPlacement, OperatorTarget, PendingCommand, PutPlacement,
+    SelectionTarget, VimCommand, VimMotion, VimOperator, VimParseResult,
 };
 use crate::registers::{
     PutSource, RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue,
@@ -534,7 +534,7 @@ impl FieldSession {
                     VimCommand::Operate { operator, target } => {
                         let range = match (operator, target) {
                             (VimOperator::Replace(_), _)
-                            | (_, OperatorTarget::Selection) => range,
+                            | (_, OperatorTarget::Selection(_)) => range,
                             (_, OperatorTarget::Motion(_)) => {
                                 range.normalize_for_operator(text)
                             }
@@ -1551,7 +1551,7 @@ impl FieldSession {
         let expected_caret = start + replacement_text.len();
         let caret_after_replacement = match target {
             OperatorTarget::Motion(_) => expected_caret - encoded.len(),
-            OperatorTarget::Selection => start,
+            OperatorTarget::Selection(_) => start,
         };
 
         self.request_replacement(
@@ -1629,7 +1629,12 @@ impl FieldSession {
 
         let request = if plan.delete_range.is_empty() {
             if let Some(position) = plan.caret_after_deletion
-                && position.0 != snapshot.selection().start()
+                && (
+                    // `cc` may need to move past the indent.
+                    position.0 != snapshot.selection().start()
+                    // `vC` may still have the newline selected.
+                    || snapshot.selection().length() != 0
+                )
             {
                 self.request_selection_change(mode, position, 0, text)
             } else {
@@ -1824,7 +1829,8 @@ impl FieldSession {
 
         let motion = match command {
             VimCommand::Operate {
-                target: OperatorTarget::Selection,
+                target:
+                    OperatorTarget::Selection(SelectionTarget::Characterwise),
                 ..
             } => {
                 let selection = snapshot.selection();
@@ -1835,6 +1841,20 @@ impl FieldSession {
                     origin: Utf16Offset(start),
                     destination: Utf16Offset(end),
                     kind: MotionRangeKind::char_exclusive(),
+                }));
+            }
+            VimCommand::Operate {
+                target: OperatorTarget::Selection(SelectionTarget::Linewise),
+                ..
+            } => {
+                let Mode::Visual(selection) = self.mode else {
+                    unreachable!("selection targets require visual mode")
+                };
+
+                return Ok(Some(MotionRange {
+                    origin,
+                    destination: selection.anchor(),
+                    kind: MotionRangeKind::Linewise,
                 }));
             }
             VimCommand::Operate {
@@ -4003,6 +4023,30 @@ mod tests {
                 }
             }
 
+            fn run_visual_operator(
+                keys: &str,
+                before: &str,
+                expected_mode: Mode,
+            ) -> FakeField {
+                let mut field = FakeField::from_marked_text(before);
+                let mut session = normal_session();
+
+                for (id, key) in (1..).zip(keys.chars()) {
+                    let response = field.type_char(&mut session, id, key);
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+
+                    let mut update = response.update;
+                    while !update.requests.is_empty() {
+                        update = fulfill_one(&mut session, &mut field, update);
+                    }
+                    assert_eq!(update.failure, None, "{keys} on {before:?}");
+                }
+
+                assert_eq!(session.ui_state().mode, expected_mode, "{keys}");
+                assert!(session.ui_state().pending_input.is_empty());
+                field
+            }
+
             #[test]
             fn visual_operators_delete_the_selection_in_either_direction() {
                 for (keys, before, after, mode) in [
@@ -4016,27 +4060,68 @@ mod tests {
                     ("vd", "ab|c", "a|b", Mode::Normal),
                     ("vc", "ab|c", "ab|", Mode::Insert),
                 ] {
-                    let mut field = FakeField::from_marked_text(before);
-                    let mut session = normal_session();
-
-                    for (id, key) in (1..).zip(keys.chars()) {
-                        let response = field.type_char(&mut session, id, key);
-                        assert_eq!(
-                            response.decision,
-                            KeyHandlingDecision::Consume
-                        );
-
-                        let mut update = response.update;
-                        while !update.requests.is_empty() {
-                            update =
-                                fulfill_one(&mut session, &mut field, update);
-                        }
-                        assert_eq!(update.failure, None, "{keys}");
-                    }
+                    let field = run_visual_operator(keys, before, mode);
 
                     assert_eq!(field.marked_text(), after, "{keys}");
-                    assert_eq!(session.ui_state().mode, mode, "{keys}");
                 }
+            }
+
+            #[test]
+            fn visual_d_deletes_whole_lines_at_the_active_column() {
+                for (keys, before, after, saved) in [
+                    ("vlD", "o|ne\nabcdef", "ab|cdef", "one"),
+                    ("vhD", "o|ne\nabcdef", "|abcdef", "one"),
+                    ("v2D", "o|ne\nabcdef", "a|bcdef", "one"),
+                    ("vj0D", "  o|ne\ntwo\nabcdef", "|abcdef", "  one\ntwo"),
+                    ("vklD", "  one\nt|wo\nabcdef", "ab|cdef", "  one\ntwo"),
+                    ("vD", "one\n|\ntwo", "one\n|two", ""),
+                    ("vD", "one\nt|wo", "o|ne", "two"),
+                    ("vD", "o|ne", "|", "one"),
+                ] {
+                    let field = run_visual_operator(keys, before, Mode::Normal);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{keys} on {before:?}"
+                    );
+                    assert_unnamed_register(
+                        &field,
+                        saved,
+                        RegisterStyle::Linewise,
+                    );
+                }
+            }
+
+            #[test]
+            fn visual_c_keeps_the_first_lines_indent_in_either_direction() {
+                for (keys, before, after, saved) in [
+                    ("v2C", "  o|ne\nabcdef", "  |\nabcdef", "  one"),
+                    ("v$C", "  o|ne\nabcdef", "  |\nabcdef", "  one"),
+                    ("vjC", "  o|ne\ntwo\nabcdef", "  |\nabcdef", "  one\ntwo"),
+                    ("vkC", "  one\nt|wo\nabcdef", "  |\nabcdef", "  one\ntwo"),
+                ] {
+                    let field = run_visual_operator(keys, before, Mode::Insert);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{keys} on {before:?}"
+                    );
+                    assert_unnamed_register(
+                        &field,
+                        saved,
+                        RegisterStyle::Linewise,
+                    );
+                }
+            }
+
+            #[test]
+            fn visual_c_on_an_empty_line_collapses_the_selection() {
+                let field =
+                    run_visual_operator("vC", "one\n|\ntwo", Mode::Insert);
+
+                assert_eq!(field.marked_text(), "one\n|\ntwo");
             }
 
             #[test]
@@ -4082,7 +4167,7 @@ mod tests {
 
             #[test]
             fn visual_commands_reject_a_changed_native_selection() {
-                for key in ['w', 'd', 'x', 'c'] {
+                for key in ['w', 'd', 'D', 'x', 'c', 'C'] {
                     let mut field = FakeField::from_marked_text("|one two");
                     let mut session = enter_visual(&mut field);
                     let command = field.type_char(&mut session, 2, key);
