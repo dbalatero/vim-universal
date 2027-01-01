@@ -542,7 +542,8 @@ impl FieldSession {
                         return match operator {
                             VimOperator::Change | VimOperator::Delete => self
                                 .handle_deletion(
-                                    &snapshot, range, operator, registers,
+                                    &snapshot, range, operator, target,
+                                    registers,
                                 ),
                             VimOperator::Replace(ch) => self
                                 .handle_replacement(
@@ -1604,6 +1605,7 @@ impl FieldSession {
         snapshot: &FieldSnapshot<'_>,
         range: MotionRange,
         operator: &VimOperator,
+        target: &OperatorTarget,
         registers: &mut Registers,
     ) -> FieldSessionUpdate {
         let text = snapshot.text();
@@ -1635,7 +1637,10 @@ impl FieldSession {
         };
 
         let request = if plan.delete_range.is_empty() {
-            if style == RegisterStyle::Linewise {
+            let change_writes_to_register = *operator == VimOperator::Change
+                && target.writes_register_on_empty_change();
+
+            if style == RegisterStyle::Linewise || change_writes_to_register {
                 registers.write(register_write);
             }
 
@@ -8299,10 +8304,10 @@ mod tests {
             }
         }
 
-        mod end_of_empty_line {
+        mod characterwise_operators_on_empty_lines {
             use super::*;
 
-            fn check(keys: &str, mode: Mode) {
+            fn check(keys: &str, mode: Mode, expected_register: &str) {
                 for before in ["one\n|\ntwo", "one\r\n|\r\ntwo", "|\ntwo"] {
                     let mut session = normal_session();
                     let mut field = field_with_yank(before, Some("prior"));
@@ -8326,34 +8331,52 @@ mod tests {
 
                     assert_eq!(field.marked_text(), before, "{case}");
                     assert_eq!(session.ui_state().mode, mode, "{case}");
-                    if mode == Mode::Normal {
-                        assert_unnamed_register(
-                            &field,
-                            "prior",
-                            RegisterStyle::Characterwise,
-                        );
-                    }
+                    assert_unnamed_register(
+                        &field,
+                        expected_register,
+                        RegisterStyle::Characterwise,
+                    );
                 }
             }
 
             #[test]
             fn delete_to_end_preserves_the_newline_and_register() {
-                check("d$", Mode::Normal);
+                check("d$", Mode::Normal, "prior");
             }
 
             #[test]
             fn uppercase_d_preserves_the_newline_and_register() {
-                check("D", Mode::Normal);
+                check("D", Mode::Normal, "prior");
             }
 
             #[test]
-            fn change_to_end_enters_insert_before_the_newline() {
-                check("c$", Mode::Insert);
+            fn delete_inner_word_preserves_the_register() {
+                check("diw", Mode::Normal, "prior");
             }
 
             #[test]
-            fn uppercase_c_enters_insert_before_the_newline() {
-                check("C", Mode::Insert);
+            fn change_to_end_saves_an_empty_value() {
+                check("c$", Mode::Insert, "");
+            }
+
+            #[test]
+            fn uppercase_c_saves_an_empty_value() {
+                check("C", Mode::Insert, "");
+            }
+
+            #[test]
+            fn change_inner_word_saves_an_empty_value() {
+                check("ciw", Mode::Insert, "");
+            }
+
+            #[test]
+            fn change_to_line_start_preserves_the_register() {
+                check("c0", Mode::Insert, "prior");
+            }
+
+            #[test]
+            fn change_left_preserves_the_register() {
+                check("ch", Mode::Insert, "prior");
             }
         }
 

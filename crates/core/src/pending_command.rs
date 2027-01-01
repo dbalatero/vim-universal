@@ -636,6 +636,24 @@ pub(crate) enum OperatorTarget {
     Selection(SelectionTarget),
 }
 
+impl OperatorTarget {
+    /// On an empty line, `c$` and `c0` both enter Insert without deleting text.
+    /// Neovim writes an empty string to the register for `c$` and `ciw`, but
+    /// keeps the previous value for `c0` and `ch`.
+    pub(crate) fn writes_register_on_empty_change(&self) -> bool {
+        matches!(
+            self,
+            OperatorTarget::Motion(
+                VimMotion::InnerWord { count: 1 }
+                    | VimMotion::Line {
+                        motion: LineMotion::End,
+                        count: 1,
+                    },
+            )
+        )
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PutPlacement {
     Before,
