@@ -44,14 +44,36 @@ public final class FieldSessionController {
     // Shows a statusline below the field when actively in Vim mode(s)
     private let statusline = FieldStatusline()
 
+    // Injected function to post key events
     private let postEvent: (CGEvent, pid_t) -> Void
 
-    public convenience init() {
-        self.init(postEvent: { event, pid in event.postToPid(pid) })
+    // Injected function to write to clipboard
+    private let writeClipboard: (String) -> Bool
+
+    public convenience init(
+        postEvent: @escaping (CGEvent, pid_t) -> Void = {
+            event,
+            pid in event.postToPid(pid)
+        }
+    ) {
+        self.init(
+            writeClipboard: { text in
+                let clipboard = NSPasteboard.general
+                clipboard.clearContents()
+
+                return clipboard.setString(text, forType: .string)
+            },
+            postEvent: postEvent
+        )
     }
 
-    public init(postEvent: @escaping (CGEvent, pid_t) -> Void) {
+    public init(
+        writeClipboard: @escaping (String) -> Bool,
+        postEvent: @escaping (CGEvent, pid_t) -> Void,
+    ) {
         focused = nil
+
+        self.writeClipboard = writeClipboard
         self.postEvent = postEvent
     }
 
@@ -621,6 +643,24 @@ public final class FieldSessionController {
                         sessionId: sessionId,
                         operationId: operationId,
                         outcome: outcome
+                    )
+
+                    guard self.focused?.session === field.session else {
+                        return update
+                    }
+
+                    pendingUpdates.append(update)
+                case .writeClipboard(let sessionId, let operationId, let text):
+                    let success = writeClipboard(text)
+
+                    if !success {
+                        log.error("Failed to write to the system clipboard")
+                    }
+
+                    let update = try field.session.replyToClipboardWrite(
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        success: success
                     )
 
                     guard self.focused?.session === field.session else {

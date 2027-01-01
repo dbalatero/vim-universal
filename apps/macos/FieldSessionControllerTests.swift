@@ -6,6 +6,44 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
+    func testClipboardWriteCompletesOnceOnSuccessAndFailure() async throws {
+        for success in [true, false] {
+            let field = SnapshotProbeField()
+            let session = try FieldSession()
+            let focused = FieldSessionController.FocusedField(
+                adapter: field,
+                session: session,
+                facts: try XCTUnwrap(field.readInputFacts()),
+                processID: getpid()
+            )
+            var writes: [String] = []
+            let controller = FieldSessionController(
+                writeClipboard: { text in
+                    writes.append(text)
+                    return success
+                },
+                postEvent: { _, _ in XCTFail("Unexpected key event") }
+            )
+            // The app still uses independent registers, so supply the request.
+            let update = FieldSessionUpdate(
+                uiState: session.uiState,
+                requests: [
+                    .writeClipboard(sessionId: 7, operationId: 8, text: "cat\n")
+                ],
+                failure: nil
+            )
+
+            let result = try await controller.fulfillPlatformRequests(
+                in: update,
+                for: focused
+            )
+
+            XCTAssertEqual(writes, ["cat\n"])
+            XCTAssertNil(result.failure)
+            XCTAssertTrue(result.requests.isEmpty)
+        }
+    }
+
     func testYankHighlightLeavesTheNativeSelectionAlone() async throws {
         let field = SnapshotProbeField()
         let session = try FieldSession()

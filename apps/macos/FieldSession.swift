@@ -250,6 +250,11 @@ public enum PlatformRequest {
         operationId: UInt64,
         direction: HistoryDirection
     )
+    case writeClipboard(
+        sessionId: UInt64,
+        operationId: UInt64,
+        text: String
+    )
 }
 
 public enum InputDeliveryOutcome {
@@ -327,6 +332,19 @@ extension PlatformRequest {
                 sessionId: raw.session_id,
                 operationId: raw.operation_id,
                 direction: try HistoryDirection(raw.history_direction)
+            )
+        case VU_REQUEST_WRITE_CLIPBOARD:
+            let text = UnsafeBufferPointer(start: raw.text, count: raw.text_len)
+
+            self = .writeClipboard(
+                sessionId: raw.session_id,
+                operationId: raw.operation_id,
+                // In this case, we convert to a string because NSPasteboard
+                // works with them directly, so we might as well do this here at
+                // the FFI convert boundary.
+                //
+                // Rust can free the string whenever it wants now
+                text: String(decoding: text, as: UTF16.self)
             )
         default:
             throw SessionError.invalidRequestType(raw.request_type)
@@ -545,23 +563,14 @@ public final class FieldSession {
                 VUFieldSnapshot()
             )
         }
-        defer { vu_owned_session_update_free(raw.update) }
 
         // A rejected payload leaves this operation waiting for a valid reply.
         if raw.status == VU_STATUS_INVALID_SNAPSHOT, case .available = outcome {
+            vu_owned_session_update_free(raw.update)
             return try replyWithReadback(.acquisitionFailed, send: send)
         }
 
-        guard raw.status == VU_STATUS_OK else {
-            if raw.status == VU_STATUS_INVALID_HANDLE {
-                self.handle = nil
-            }
-            throw SessionError.apiFailure(raw.status)
-        }
-
-        let update = try decodeSessionUpdate(raw.update)
-        self.uiState = update.uiState
-        return update
+        return try consumeSessionUpdate(raw)
     }
 
     func replyToSnapshot(
@@ -569,64 +578,15 @@ public final class FieldSession {
         operationId: UInt64,
         outcome: FieldSnapshotOutcome
     ) throws -> FieldSessionUpdate {
-        guard let handle else { throw SessionError.closedSession }
-
-        var reply = VUFieldSnapshotReply()
-        reply.session_id = sessionId
-        reply.operation_id = operationId
-
-        let raw: VUSessionUpdateResult
-        switch outcome {
-        case .available(let text, let selection):
-            guard let start = UInt64(exactly: selection.location),
-                let length = UInt64(exactly: selection.length)
-            else {
-                return try replyToSnapshot(
-                    sessionId: sessionId,
-                    operationId: operationId,
-                    outcome: .acquisitionFailed
-                )
-            }
-
-            reply.outcome = VU_SNAPSHOT_OUTCOME_AVAILABLE
-
-            let units = Array(text.utf16)
-            raw = units.withUnsafeBufferPointer { buffer in
-                reply.snapshot = VUFieldSnapshot(
-                    text: buffer.baseAddress,
-                    text_len: buffer.count,
-                    selection: VUSelection(start: start, length: length)
-                )
-                return vu_session_reply_to_snapshot(handle, reply)
-            }
-        case .acquisitionFailed:
-            reply.outcome = VU_SNAPSHOT_OUTCOME_ACQUISITION_FAILED
-            raw = vu_session_reply_to_snapshot(handle, reply)
-        case .targetUnavailable:
-            reply.outcome = VU_SNAPSHOT_OUTCOME_TARGET_UNAVAILABLE
-            raw = vu_session_reply_to_snapshot(handle, reply)
-        }
-        defer { vu_owned_session_update_free(raw.update) }
-
-        // A rejected payload leaves this operation waiting for a valid reply.
-        if raw.status == VU_STATUS_INVALID_SNAPSHOT, case .available = outcome {
-            return try replyToSnapshot(
-                sessionId: sessionId,
-                operationId: operationId,
-                outcome: .acquisitionFailed
+        try replyWithReadback(outcome) { handle, status, snapshot in
+            let reply = VUFieldSnapshotReply(
+                session_id: sessionId,
+                operation_id: operationId,
+                outcome: status,
+                snapshot: snapshot
             )
+            return vu_session_reply_to_snapshot(handle, reply)
         }
-
-        guard raw.status == VU_STATUS_OK else {
-            if raw.status == VU_STATUS_INVALID_HANDLE {
-                self.handle = nil
-            }
-            throw SessionError.apiFailure(raw.status)
-        }
-
-        let update = try decodeSessionUpdate(raw.update)
-        self.uiState = update.uiState
-        return update
     }
 
     public func replyToInputDelivery(
@@ -657,18 +617,8 @@ public final class FieldSession {
                 outcome: rawOutcome
             )
         )
-        defer { vu_owned_session_update_free(raw.update) }
 
-        guard raw.status == VU_STATUS_OK else {
-            if raw.status == VU_STATUS_INVALID_HANDLE {
-                self.handle = nil
-            }
-            throw SessionError.apiFailure(raw.status)
-        }
-
-        let update = try decodeSessionUpdate(raw.update)
-        self.uiState = update.uiState
-        return update
+        return try consumeSessionUpdate(raw)
     }
 
     func replyToSelectionChange(
@@ -699,6 +649,31 @@ public final class FieldSession {
                 return vu_session_reply_to_selection_change(handle, reply)
             }
         }
+
+        return try consumeSessionUpdate(raw)
+    }
+
+    func replyToClipboardWrite(
+        sessionId: UInt64,
+        operationId: UInt64,
+        success: Bool
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
+
+        let reply = VUClipboardWriteReply(
+            session_id: sessionId,
+            operation_id: operationId,
+            success: success ? 1 : 0
+        )
+
+        let raw = vu_session_reply_to_clipboard_write(handle, reply)
+
+        return try consumeSessionUpdate(raw)
+    }
+
+    private func consumeSessionUpdate(
+        _ raw: VUSessionUpdateResult
+    ) throws -> FieldSessionUpdate {
         defer { vu_owned_session_update_free(raw.update) }
 
         guard raw.status == VU_STATUS_OK else {
