@@ -193,10 +193,17 @@ pub(crate) fn line_motion_range(
                 cursor.retreat();
             }
 
+            let kind =
+                if cursor.is_on_empty_line() && cursor.position() == origin {
+                    MotionRangeKind::char_exclusive()
+                } else {
+                    MotionRangeKind::char_inclusive()
+                };
+
             Ok(Some(MotionRange {
                 origin,
                 destination: cursor.position(),
-                kind: MotionRangeKind::char_inclusive(),
+                kind,
             }))
         }
         LineMotion::Up | LineMotion::Down => {
@@ -338,9 +345,32 @@ mod tests {
         }
 
         #[test]
-        fn end_never_retreats_across_an_empty_destination_line() {
+        fn end_on_an_empty_line_excludes_the_line_break() {
+            for (input, origin) in
+                [("\nxyz", 0), ("abc\n\nxyz", 4), ("abc\r\n\r\nxyz", 5)]
+            {
+                let text: Vec<_> = input.encode_utf16().collect();
+
+                let result = line_motion_range(
+                    &text,
+                    Utf16Offset(origin),
+                    LineMotion::End,
+                    1,
+                    None,
+                    CursorPolicy::OnCharacter,
+                );
+
+                assert_eq!(
+                    result,
+                    Ok(Some(motion_range(origin, origin, Exclusive))),
+                    "{input:?} at offset {origin}"
+                );
+            }
+        }
+
+        #[test]
+        fn counted_end_never_retreats_across_an_empty_destination_line() {
             for (input, origin, count, destination) in [
-                ("abc\n\nxyz", 4, 1, 4),
                 ("abc\n\nxyz", 0, 2, 4),
                 ("abc\r\n\r\nxyz", 1, 2, 5),
                 ("abc\r\n", 0, 2, 5),
