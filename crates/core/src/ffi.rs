@@ -3,12 +3,12 @@ mod session_registry;
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
     field_session::protocol::{
-        CompositionState, DeletionReply, FieldInputFacts, FieldSessionFailure,
-        FieldSessionId, FieldSessionUpdate, FieldSnapshotFailure,
-        FieldSnapshotReply, HistoryDirection, HistoryStepReply,
-        InputDeliveryOutcome, InputDeliveryReply, InputId, KeyHandlingDecision,
-        KeyResponse, OperationId, PlatformRequest, ReplacementReply,
-        SelectionChangeOutcome, SelectionChangeReply,
+        ClipboardWriteReply, CompositionState, DeletionReply, FieldInputFacts,
+        FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
+        FieldSnapshotFailure, FieldSnapshotReply, HistoryDirection,
+        HistoryStepReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
+        KeyHandlingDecision, KeyResponse, OperationId, PlatformRequest,
+        ReplacementReply, SelectionChangeOutcome, SelectionChangeReply,
     },
     field_snapshot::FieldSnapshot,
     user_facing_notice::{
@@ -29,6 +29,7 @@ const VU_STATUS_INVALID_SNAPSHOT_REPLY: u32 = 8;
 const VU_STATUS_INVALID_SELECTION_CHANGE_REPLY: u32 = 9;
 const VU_STATUS_INVALID_INPUT_DELIVERY_REPLY: u32 = 10;
 const VU_STATUS_INVALID_HISTORY_STEP_REPLY: u32 = 11;
+const VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY: u32 = 12;
 
 fn session_registry_error_status(error: SessionRegistryError) -> u32 {
     match error {
@@ -190,6 +191,13 @@ pub struct VUHistoryStepReply {
     posted: u32,
     readback_outcome: u32,
     readback: VUFieldSnapshot,
+}
+
+#[repr(C)]
+pub struct VUClipboardWriteReply {
+    session_id: u64,
+    operation_id: u64,
+    success: u32,
 }
 
 const VU_INPUT_DELIVERY_OUTCOME_DELIVERED: u32 = 0;
@@ -873,6 +881,41 @@ pub unsafe extern "C" fn vu_session_reply_to_history_step(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn vu_session_reply_to_clipboard_write(
+    handle: VUSessionHandle,
+    reply: VUClipboardWriteReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        let reply = ClipboardWriteReply {
+            session_id: FieldSessionId(reply.session_id),
+            operation_id: OperationId(reply.operation_id),
+            success: decode_abi_bool(reply.success)
+                .map_err(|_| VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY)?,
+        };
+
+        let update = session_registry()
+            .with_session(handle, |session| {
+                session.handle_clipboard_write_reply(reply)
+            })
+            .map_err(session_registry_error_status)?;
+
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn vu_session_reply_to_input_delivery(
     handle: VUSessionHandle,
     reply: VUInputDeliveryReply,
@@ -1005,6 +1048,7 @@ const VU_REQUEST_DELETE_RANGE: u32 = 4;
 const VU_REQUEST_HISTORY_STEP: u32 = 5;
 const VU_REQUEST_REPLACE_RANGE: u32 = 6;
 const VU_REQUEST_HIGHLIGHT_RANGE: u32 = 7;
+const VU_REQUEST_WRITE_CLIPBOARD: u32 = 8;
 
 const VU_HISTORY_DIRECTION_UNDO: u32 = 1;
 const VU_HISTORY_DIRECTION_REDO: u32 = 2;
@@ -1028,9 +1072,18 @@ pub struct VUPlatformRequest {
     pub range_start: u64,
     pub range_length: u64,
 
-    // Owned by the enclosing update. Length is in UTF-16 code units.
-    pub replacement: *const u16,
-    pub replacement_len: usize,
+    // REPLACE_RANGE and WRITE_CLIPBOARD. Owned by the enclosing update.
+    pub text: *const u16,
+    pub text_len: usize,
+}
+
+fn to_ffi_text(text: Vec<u16>) -> (*const u16, usize) {
+    if text.is_empty() {
+        return (std::ptr::null(), 0);
+    }
+
+    let len = text.len();
+    (Box::into_raw(text.into_boxed_slice()) as *const u16, len)
 }
 
 fn to_ffi_input_ids(input_ids: Vec<InputId>) -> (usize, *const u64) {
@@ -1106,12 +1159,7 @@ impl VUPlatformRequest {
                 length,
                 replacement,
             } => {
-                let replacement_len = replacement.len();
-                let replacement = if replacement.is_empty() {
-                    std::ptr::null()
-                } else {
-                    Box::into_raw(replacement.into_boxed_slice()) as *const u16
-                };
+                let (text, text_len) = to_ffi_text(replacement);
 
                 VUPlatformRequest {
                     request_type: VU_REQUEST_REPLACE_RANGE,
@@ -1119,8 +1167,8 @@ impl VUPlatformRequest {
                     operation_id: operation_id.0,
                     range_start: start.0,
                     range_length: length,
-                    replacement,
-                    replacement_len,
+                    text,
+                    text_len,
                     ..Self::default()
                 }
             }
@@ -1168,6 +1216,22 @@ impl VUPlatformRequest {
                 },
                 ..Self::default()
             },
+            PlatformRequest::WriteClipboard {
+                session_id,
+                operation_id,
+                text,
+            } => {
+                let (text, text_len) = to_ffi_text(text);
+
+                VUPlatformRequest {
+                    request_type: VU_REQUEST_WRITE_CLIPBOARD,
+                    session_id: session_id.0,
+                    operation_id: operation_id.0,
+                    text,
+                    text_len,
+                    ..Self::default()
+                }
+            }
         }
     }
 }
@@ -1244,10 +1308,10 @@ pub unsafe extern "C" fn vu_owned_session_update_free(
         let requests = unsafe { Box::from_raw(requests) };
 
         for request in requests.iter() {
-            if !request.replacement.is_null() {
+            if !request.text.is_null() {
                 let text = std::ptr::slice_from_raw_parts_mut(
-                    request.replacement as *mut u16,
-                    request.replacement_len,
+                    request.text as *mut u16,
+                    request.text_len,
                 );
 
                 // SAFETY: from_request transferred a boxed UTF-16 slice
@@ -1293,8 +1357,8 @@ mod tests {
         assert_eq!(raw.range_start, 3);
         assert_eq!(raw.range_length, 5);
         assert_eq!(raw.operation_id, 0);
-        assert!(raw.replacement.is_null());
-        assert_eq!(raw.replacement_len, 0);
+        assert!(raw.text.is_null());
+        assert_eq!(raw.text_len, 0);
     }
 
     #[test]
@@ -1313,8 +1377,8 @@ mod tests {
         assert_eq!(raw.operation_id, 8);
         assert_eq!(raw.range_start, 3);
         assert_eq!(raw.range_length, 5);
-        assert!(raw.replacement.is_null());
-        assert_eq!(raw.replacement_len, 0);
+        assert!(raw.text.is_null());
+        assert_eq!(raw.text_len, 0);
     }
 
     #[test]
@@ -1351,24 +1415,65 @@ mod tests {
             assert_eq!(request.operation_id, 8);
             assert_eq!(request.range_start, 4);
             assert_eq!(request.range_length, length);
-            assert_eq!(request.replacement_len, expected.len());
+            assert_eq!(request.text_len, expected.len());
             assert!(request.input_ids.is_null());
 
             if expected.is_empty() {
-                assert!(request.replacement.is_null());
+                assert!(request.text.is_null());
             } else {
-                assert!(!request.replacement.is_null());
+                assert!(!request.text.is_null());
                 // SAFETY: The update owns these units until it is freed below.
                 let units = unsafe {
-                    std::slice::from_raw_parts(
-                        request.replacement,
-                        request.replacement_len,
-                    )
+                    std::slice::from_raw_parts(request.text, request.text_len)
                 };
                 assert_eq!(units, expected.as_slice());
             }
 
             // SAFETY: All reads are finished. Free the original update once.
+            unsafe { vu_owned_session_update_free(raw) };
+        }
+    }
+
+    #[test]
+    fn clipboard_write_exports_owned_utf16_including_empty_text() {
+        use crate::field_session::protocol::{Mode, UiState};
+
+        for text in ["", "\n", "e\u{301}\0\u{1F600}\r\n"] {
+            let expected: Vec<u16> = text.encode_utf16().collect();
+            let update = FieldSessionUpdate {
+                ui_state: UiState {
+                    mode: Mode::Normal,
+                    pending_input: String::new(),
+                    notice: None,
+                },
+                requests: vec![PlatformRequest::WriteClipboard {
+                    session_id: FieldSessionId(4),
+                    operation_id: OperationId(5),
+                    text: expected.clone(),
+                }],
+                failure: None,
+            };
+
+            let raw = VUOwnedSessionUpdate::from_update(update);
+
+            assert_eq!(raw.requests_len, 1);
+            // SAFETY: The live update owns one request.
+            let request = unsafe { &*raw.requests };
+            assert_eq!(request.request_type, VU_REQUEST_WRITE_CLIPBOARD);
+            assert_eq!(request.session_id, 4);
+            assert_eq!(request.operation_id, 5);
+            assert_eq!((request.range_start, request.range_length), (0, 0));
+            assert_eq!(request.text_len, expected.len());
+            assert_eq!(request.text.is_null(), expected.is_empty());
+            if !expected.is_empty() {
+                // SAFETY: The update owns the buffer until freed below.
+                let units = unsafe {
+                    std::slice::from_raw_parts(request.text, request.text_len)
+                };
+                assert_eq!(units, expected.as_slice());
+            }
+
+            // SAFETY: All reads are finished. Release the owning update once.
             unsafe { vu_owned_session_update_free(raw) };
         }
     }
@@ -1526,6 +1631,83 @@ mod tests {
         // SAFETY: the caller owns this update and is finished reading it.
         unsafe { vu_owned_session_update_free(result.update) };
         assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+    }
+
+    #[test]
+    fn only_a_matching_clipboard_reply_resumes_queued_input_once() {
+        use crate::field_session::test_support::prepare_pending_clipboard_write;
+
+        for success in [0, 1] {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+            // SAFETY: The create result owns this standalone UI state.
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+            let update = session_registry()
+                .with_session(created.handle, prepare_pending_clipboard_write)
+                .ok()
+                .expect("registered test session");
+            let raw = VUOwnedSessionUpdate::from_update(update);
+            assert_eq!(raw.requests_len, 1);
+            // SAFETY: The live update owns one request.
+            let request = unsafe { &*raw.requests };
+            assert_eq!(request.request_type, VU_REQUEST_WRITE_CLIPBOARD);
+            let session_id = request.session_id;
+            let operation_id = request.operation_id;
+            // SAFETY: Only the copied IDs are needed after this point.
+            unsafe { vu_owned_session_update_free(raw) };
+
+            let reply = |session_id, operation_id, success| {
+                vu_session_reply_to_clipboard_write(
+                    created.handle,
+                    VUClipboardWriteReply {
+                        session_id,
+                        operation_id,
+                        success,
+                    },
+                )
+            };
+
+            for (result, status) in [
+                (
+                    reply(session_id, operation_id, 2),
+                    VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY,
+                ),
+                (reply(session_id + 1, operation_id, success), VU_STATUS_OK),
+                (reply(session_id, operation_id + 1, success), VU_STATUS_OK),
+            ] {
+                assert_eq!(result.status, status);
+                assert_eq!(result.update.requests_len, 0);
+                // SAFETY: Each reply returns its own update, including errors.
+                unsafe { vu_owned_session_update_free(result.update) };
+            }
+
+            let result = reply(session_id, operation_id, success);
+
+            assert_eq!(result.status, VU_STATUS_OK);
+            assert_eq!(result.update.failure, VU_SESSION_FAILURE_NONE);
+            assert_eq!(result.update.requests_len, 2);
+            // SAFETY: The live update owns the two requests.
+            let requests = unsafe {
+                std::slice::from_raw_parts(result.update.requests, 2)
+            };
+            assert_eq!(requests[0].request_type, VU_REQUEST_DISCARD_INPUTS);
+            assert_eq!(
+                requests[1].request_type,
+                VU_REQUEST_READ_FIELD_SNAPSHOT
+            );
+            assert_ne!(requests[1].operation_id, operation_id);
+            // SAFETY: All reads are finished.
+            unsafe { vu_owned_session_update_free(result.update) };
+
+            let duplicate = reply(session_id, operation_id, success);
+
+            assert_eq!(duplicate.status, VU_STATUS_OK);
+            assert_eq!(duplicate.update.requests_len, 0);
+            // SAFETY: The duplicate reply also returned an owned update.
+            unsafe { vu_owned_session_update_free(duplicate.update) };
+            assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+        }
     }
 
     #[test]

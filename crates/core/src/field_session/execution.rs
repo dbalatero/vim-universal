@@ -2,7 +2,7 @@ use super::protocol::{Mode, OperationId};
 use crate::field_session::protocol::VisualSelection;
 use crate::grapheme::Utf16Offset;
 use crate::pending_command::VimCommand;
-use crate::registers::RegisterWrite;
+use crate::registers::{ClipboardWrite, RegisterWrite};
 
 #[derive(Clone, Copy)]
 pub(super) enum FieldOperationPurpose {
@@ -14,6 +14,7 @@ pub(super) enum FieldOperationPurpose {
 pub(super) struct InFlightOperation {
     request: PendingFieldRequest,
     input_suspended: bool,
+    deferred_clipboard_write: Option<ClipboardWrite>,
 }
 
 impl InFlightOperation {
@@ -43,7 +44,7 @@ pub(super) enum PendingFieldRequest {
         expected_caret: Utf16Offset,
         mode_after_deletion: Mode,
         caret_after_deletion: Option<Utf16Offset>,
-        register_write: RegisterWrite,
+        register_write: Option<RegisterWrite>,
     },
     Replacement {
         operation_id: OperationId,
@@ -57,6 +58,9 @@ pub(super) enum PendingFieldRequest {
         mode_after_replacement: Mode,
     },
     HistoryStep {
+        operation_id: OperationId,
+    },
+    ClipboardWrite {
         operation_id: OperationId,
     },
 }
@@ -75,19 +79,60 @@ impl FieldExecutionState {
         &mut self,
         next: Option<PendingFieldRequest>,
     ) -> Option<PendingFieldRequest> {
-        let new_state = match next {
-            None => Self::Idle,
-            Some(request) => Self::InFlight(InFlightOperation {
-                request,
-                input_suspended: self.is_input_suspended(),
-            }),
+        match (self, next) {
+            (state @ Self::Idle, Some(request)) => {
+                *state = Self::InFlight(InFlightOperation {
+                    request,
+                    input_suspended: false,
+                    deferred_clipboard_write: None,
+                });
+
+                None
+            }
+
+            (Self::InFlight(operation), Some(request)) => {
+                Some(std::mem::replace(&mut operation.request, request))
+            }
+
+            (state, None) => match std::mem::replace(state, Self::Idle) {
+                Self::Idle => None,
+                Self::InFlight(operation) => Some(operation.request),
+            },
+        }
+    }
+
+    pub(super) fn defer_clipboard_write(&mut self, write: ClipboardWrite) {
+        let Self::InFlight(operation) = self else {
+            unreachable!(
+                "deferring a clipboard write requires an in-flight operation"
+            );
         };
 
-        let previous = std::mem::replace(self, new_state);
+        operation.deferred_clipboard_write = Some(write);
+    }
 
-        match previous {
-            FieldExecutionState::Idle => None,
-            FieldExecutionState::InFlight(operation) => Some(operation.request),
+    pub(super) fn take_deferred_clipboard_write(
+        &mut self,
+    ) -> Option<ClipboardWrite> {
+        match self {
+            Self::Idle => None,
+            Self::InFlight(operation) => {
+                operation.deferred_clipboard_write.take()
+            }
+        }
+    }
+
+    pub(super) fn take_register_write(&mut self) -> Option<RegisterWrite> {
+        let Self::InFlight(operation) = self else {
+            return None;
+        };
+
+        match &mut operation.request {
+            PendingFieldRequest::Deletion { register_write, .. }
+            | PendingFieldRequest::Replacement { register_write, .. } => {
+                register_write.take()
+            }
+            _ => None,
         }
     }
 
@@ -113,6 +158,7 @@ impl FieldExecutionState {
             | PendingFieldRequest::Deletion { operation_id, .. }
             | PendingFieldRequest::Replacement { operation_id, .. }
             | PendingFieldRequest::HistoryStep { operation_id }
+            | PendingFieldRequest::ClipboardWrite { operation_id }
             | PendingFieldRequest::InputDelivery { operation_id } => {
                 Some(*operation_id)
             }

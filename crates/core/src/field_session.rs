@@ -17,7 +17,7 @@ use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
-use crate::field_session::protocol::VisualSelection;
+use crate::field_session::protocol::{ClipboardWriteReply, VisualSelection};
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{GraphemeCursor, Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
@@ -35,8 +35,8 @@ use crate::pending_command::{
     SelectionTarget, VimCommand, VimMotion, VimOperator, VimParseResult,
 };
 use crate::registers::{
-    PutSource, RegisterOperation, RegisterStyle, RegisterTarget, RegisterValue,
-    RegisterWrite, Registers,
+    ClipboardWrite, PutSource, RegisterOperation, RegisterStyle,
+    RegisterTarget, RegisterValue, RegisterWrite, Registers,
 };
 use crate::user_facing_notice::{
     UserFacingError, UserFacingNotice, UserFacingWarning,
@@ -680,6 +680,27 @@ impl FieldSession {
         self.finish_operation()
     }
 
+    pub fn handle_clipboard_write_reply(
+        &mut self,
+        reply: ClipboardWriteReply,
+    ) -> FieldSessionUpdate {
+        let Some(PendingFieldRequest::ClipboardWrite { operation_id }) =
+            self.execution.pending_request()
+        else {
+            return self.empty_update();
+        };
+
+        if reply.session_id != self.id || reply.operation_id != *operation_id {
+            return self.empty_update();
+        }
+
+        // A failed clipboard write shouldn't discard queued typing, at least
+        // for now.
+        let _ = reply.success;
+
+        self.finish_operation()
+    }
+
     pub fn handle_history_step_reply(
         &mut self,
         reply: HistoryStepReply<'_>,
@@ -770,20 +791,7 @@ impl FieldSession {
                     ))
                 };
 
-                return self.complete_request(next, |previous| {
-                    let PendingFieldRequest::Replacement {
-                        register_write, ..
-                    } = previous
-                    else {
-                        unreachable!(
-                            "verified replacement must still be pending"
-                        );
-                    };
-
-                    if let Some(register_write) = register_write {
-                        registers.write(register_write);
-                    }
-                });
+                return self.complete_edit(next, registers);
             }
             Ok(_) => FieldSessionFailure::ReplacementReadbackMismatch,
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -841,16 +849,7 @@ impl FieldSession {
                     )
                 });
 
-                return self.complete_request(next, |previous| {
-                    let PendingFieldRequest::Deletion {
-                        register_write, ..
-                    } = previous
-                    else {
-                        unreachable!("verified deletion must still be pending");
-                    };
-
-                    registers.write(register_write);
-                });
+                return self.complete_edit(next, registers);
             }
             Ok(_) => FieldSessionFailure::DeletionReadbackMismatch,
             Err(FieldSnapshotFailure::AcquisitionFailed) => {
@@ -884,33 +883,54 @@ impl FieldSession {
         })
     }
 
-    fn complete_request(
+    fn complete_edit(
         &mut self,
         next: Option<(PendingFieldRequest, PlatformRequest)>,
-        on_complete: impl FnOnce(PendingFieldRequest),
+        registers: &mut Registers,
     ) -> FieldSessionUpdate {
-        let (pending, request) = next.unzip();
+        if let Some(write) = self.execution.take_register_write() {
+            self.write_register_and_defer_clipboard(registers, write);
+        }
 
-        let previous = self
-            .execution
-            .transition_to(pending)
-            .expect("completing a request requires a pending request");
+        if let Some((pending, request)) = next {
+            self.execution.set_pending_request(pending);
 
-        on_complete(previous);
-
-        if let Some(request) = request {
             return FieldSessionUpdate {
                 requests: vec![request],
                 ..self.empty_update()
             };
         }
 
-        return self.drain_queued_inputs();
+        self.finish_operation()
     }
 
     fn finish_operation(&mut self) -> FieldSessionUpdate {
+        if let Some(clipboard_write) =
+            self.execution.take_deferred_clipboard_write()
+        {
+            let (pending, request) =
+                self.prepare_clipboard_write(clipboard_write);
+
+            self.execution.set_pending_request(pending);
+
+            return FieldSessionUpdate {
+                requests: vec![request],
+                ..self.empty_update()
+            };
+        }
+
         self.execution.reset();
         self.drain_queued_inputs()
+    }
+
+    fn write_register_and_defer_clipboard(
+        &mut self,
+        registers: &mut Registers,
+        write: RegisterWrite,
+    ) {
+        if let Some(clipboard_write) = registers.write(write) {
+            self.execution.defer_clipboard_write(clipboard_write);
+        }
     }
 
     fn fail_operation(
@@ -1144,14 +1164,17 @@ impl FieldSession {
         let style = RegisterStyle::from(&range.kind);
         let saved = range.register_range(text);
 
-        registers.write(RegisterWrite {
-            target: RegisterTarget::Default,
-            operation: RegisterOperation::Yank,
-            value: RegisterValue {
-                text: text[saved.clone()].to_vec(),
-                style,
+        self.write_register_and_defer_clipboard(
+            registers,
+            RegisterWrite {
+                target: RegisterTarget::Default,
+                operation: RegisterOperation::Yank,
+                value: RegisterValue {
+                    text: text[saved.clone()].to_vec(),
+                    style,
+                },
             },
-        });
+        );
 
         let mut update = if self.mode == Mode::Normal
             && caret.0 == snapshot.selection().start()
@@ -1641,7 +1664,10 @@ impl FieldSession {
                 && target.writes_register_on_empty_change();
 
             if style == RegisterStyle::Linewise || change_writes_to_register {
-                registers.write(register_write);
+                self.write_register_and_defer_clipboard(
+                    registers,
+                    register_write,
+                );
             }
 
             if let Some(position) = plan.caret_after_deletion
@@ -1740,7 +1766,7 @@ impl FieldSession {
             .set_pending_request(PendingFieldRequest::Deletion {
                 operation_id,
                 expected_text,
-                register_write,
+                register_write: Some(register_write),
                 expected_caret: Utf16Offset(range.start as u64),
                 mode_after_deletion,
                 caret_after_deletion: plan.caret_after_deletion,
@@ -1770,6 +1796,22 @@ impl FieldSession {
 
         self.execution.set_pending_request(pending);
         request
+    }
+
+    fn prepare_clipboard_write(
+        &mut self,
+        write: ClipboardWrite,
+    ) -> (PendingFieldRequest, PlatformRequest) {
+        let operation_id = self.allocate_operation_id();
+
+        let pending = PendingFieldRequest::ClipboardWrite { operation_id };
+        let request = PlatformRequest::WriteClipboard {
+            session_id: self.id,
+            operation_id,
+            text: write.text,
+        };
+
+        (pending, request)
     }
 
     fn prepare_selection_change(
@@ -2676,6 +2718,209 @@ mod tests {
             assert_eq!(update.failure, None);
             assert_eq!(update.ui_state.mode, Mode::Normal);
             assert_eq!(update.ui_state.pending_input, "");
+        }
+
+        mod clipboard_writes {
+            use super::*;
+
+            fn clipboard_field(before: &str) -> FakeField {
+                let mut field = FakeField::from_marked_text(before);
+                field.registers = Registers::new(ClipboardMode::UnnamedPlus);
+                field
+            }
+
+            #[test]
+            fn linewise_yank_waits_for_publication_before_a_queued_put() {
+                let mut session = normal_session();
+                let mut field = clipboard_field("|cat\ndog");
+                field.type_char(&mut session, 1, 'y');
+                let yank = field.type_char(&mut session, 2, 'y');
+                let [snapshot] = yank.update.requests.try_into().unwrap();
+                let mut update = field.fulfill(&mut session, snapshot);
+                check_yank_highlight(
+                    &mut session,
+                    &mut field,
+                    &mut update,
+                    "cat",
+                );
+                let [write] = update.requests.try_into().unwrap();
+
+                let put = field.type_char(&mut session, 3, 'p');
+
+                assert_eq!(put.decision, KeyHandlingDecision::Defer);
+                assert!(put.update.requests.is_empty());
+                assert_eq!(field.clipboard, None);
+
+                let resumed = field.fulfill(&mut session, write);
+
+                assert_eq!(
+                    field.clipboard,
+                    Some("cat\n".encode_utf16().collect())
+                );
+                assert_eq!(field.marked_text(), "|cat\ndog");
+                assert!(matches!(
+                    resumed.requests.as_slice(),
+                    [
+                        PlatformRequest::DiscardInputs { .. },
+                        PlatformRequest::ReadFieldSnapshot { .. }
+                    ]
+                ));
+            }
+
+            #[test]
+            fn deletion_restores_the_column_before_writing_once() {
+                let mut session = normal_session();
+                let mut field = clipboard_field("one\nt|wo\nthree");
+                field.type_char(&mut session, 1, 'd');
+                let command = field.type_char(&mut session, 2, 'd');
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [delete] = planned.requests.try_into().unwrap();
+
+                let deleted = field.fulfill(&mut session, delete);
+                let [caret] = deleted.requests.try_into().unwrap();
+
+                assert!(matches!(caret, PlatformRequest::SetSelection { .. }));
+                assert_eq!(field.marked_text(), "one\n|three");
+                assert_eq!(field.clipboard, None);
+
+                let corrected = field.fulfill(&mut session, caret);
+                let [write] = corrected.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, write);
+
+                assert_eq!(field.marked_text(), "one\nt|hree");
+                assert_eq!(
+                    field.clipboard,
+                    Some("two\n".encode_utf16().collect())
+                );
+                assert_unchanged_update(&finished);
+                assert!(session.execution.pending_request().is_none());
+            }
+
+            #[test]
+            fn unchanged_field_after_dw_never_requests_a_clipboard_write() {
+                let mut session = normal_session();
+                let mut field = clipboard_field("|one two");
+                let PlatformRequest::DeleteRange {
+                    session_id,
+                    operation_id,
+                    ..
+                } = queue_motion_behind_deletion(&mut session, &mut field)
+                else {
+                    panic!("expected dw to request deletion");
+                };
+
+                // Report the original field without executing the deletion.
+                let failed = field.reply_to_deletion(
+                    &mut session,
+                    session_id,
+                    operation_id,
+                );
+
+                assert_eq!(
+                    failed.failure,
+                    Some(FieldSessionFailure::DeletionReadbackMismatch)
+                );
+                assert_only_discard(&failed, InputId(3));
+            }
+
+            #[test]
+            fn deleting_an_empty_line_publishes_a_newline_without_an_edit() {
+                let mut session = normal_session();
+                let mut field = clipboard_field("|");
+                field.type_char(&mut session, 1, 'd');
+                let command = field.type_char(&mut session, 2, 'd');
+                let [snapshot] = command.update.requests.try_into().unwrap();
+
+                let planned = field.fulfill(&mut session, snapshot);
+                let [write] = planned.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, write);
+
+                assert_eq!(field.clipboard, Some(vec![u16::from(b'\n')]));
+                assert_eq!(field.marked_text(), "|");
+                assert_unchanged_update(&finished);
+            }
+
+            #[test]
+            fn failed_write_after_change_still_delivers_queued_typing() {
+                let mut session = normal_session();
+                let mut field = clipboard_field("|one two");
+                field.type_char(&mut session, 1, 'c');
+                let change = field.type_char(&mut session, 2, 'w');
+                let [snapshot] = change.update.requests.try_into().unwrap();
+                let planned = field.fulfill(&mut session, snapshot);
+                let [delete] = planned.requests.try_into().unwrap();
+                let typing = field.type_char(&mut session, 3, 'X');
+                assert_eq!(typing.decision, KeyHandlingDecision::Defer);
+
+                let deleted = field.fulfill(&mut session, delete);
+                let [
+                    PlatformRequest::WriteClipboard {
+                        session_id,
+                        operation_id,
+                        text,
+                    },
+                ] = deleted.requests.as_slice()
+                else {
+                    panic!("expected only a clipboard write");
+                };
+
+                assert_eq!(text, &"one".encode_utf16().collect::<Vec<_>>());
+                assert_eq!(field.marked_text(), "| two");
+                assert_eq!(deleted.ui_state.mode, Mode::Insert);
+
+                let resumed =
+                    session.handle_clipboard_write_reply(ClipboardWriteReply {
+                        session_id: *session_id,
+                        operation_id: *operation_id,
+                        success: false,
+                    });
+                let [delivery] = resumed.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, delivery);
+
+                assert_eq!(resumed.failure, None);
+                assert_eq!(finished.ui_state.mode, Mode::Insert);
+                assert_eq!(field.marked_text(), "X| two");
+                assert!(field.retained.is_empty());
+                assert!(finished.requests.is_empty());
+            }
+
+            #[test]
+            fn only_visual_lowercase_put_publishes_the_displaced_text() {
+                for preserve_register in [false, true] {
+                    let mut session = normal_session();
+                    session.mode = test_support::visual_mode(1, 2);
+                    let mut field = clipboard_field("a|bc|d");
+                    let source: Vec<u16> = "cat".encode_utf16().collect();
+
+                    // Start with a resolved put source until clipboard reads land.
+                    let planned = session.handle_characterwise_put(
+                        &field.snapshot(),
+                        PutPlacement::Selection { preserve_register },
+                        1,
+                        &source,
+                    );
+                    let [edit] = planned.requests.try_into().unwrap();
+                    let replaced = field.fulfill(&mut session, edit);
+                    let [caret] = replaced.requests.try_into().unwrap();
+                    let corrected = field.fulfill(&mut session, caret);
+
+                    assert_eq!(field.marked_text(), "aca|td");
+                    assert_eq!(field.clipboard, None);
+                    if preserve_register {
+                        assert_unchanged_update(&corrected);
+                    } else {
+                        let [write] = corrected.requests.try_into().unwrap();
+                        let finished = field.fulfill(&mut session, write);
+
+                        assert_eq!(
+                            field.clipboard,
+                            Some("bc".encode_utf16().collect())
+                        );
+                        assert_unchanged_update(&finished);
+                    }
+                }
+            }
         }
 
         #[test]

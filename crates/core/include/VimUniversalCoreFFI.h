@@ -20,6 +20,7 @@ extern "C" {
 #define VU_STATUS_INVALID_SELECTION_CHANGE_REPLY 9U
 #define VU_STATUS_INVALID_INPUT_DELIVERY_REPLY 10U
 #define VU_STATUS_INVALID_HISTORY_STEP_REPLY 11U
+#define VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY 12U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -93,6 +94,7 @@ typedef struct {
 #define VU_REQUEST_REPLACE_RANGE 6U
 // Visual feedback only. No selection change or reply.
 #define VU_REQUEST_HIGHLIGHT_RANGE 7U
+#define VU_REQUEST_WRITE_CLIPBOARD 8U
 
 #define VU_HISTORY_DIRECTION_UNDO 1U
 #define VU_HISTORY_DIRECTION_REDO 2U
@@ -121,11 +123,11 @@ typedef struct {
   uint64_t range_start;
   uint64_t range_length;
 
-  // REPLACE_RANGE only. Copy before freeing the owning update.
+  // REPLACE_RANGE and WRITE_CLIPBOARD. Copy before freeing the owning update.
   // Counts UTF-16 code units independently of range_length. No terminator.
   // Empty or unused text has a NULL pointer and zero length.
-  const uint16_t *replacement;
-  size_t replacement_len;
+  const uint16_t *text;
+  size_t text_len;
 } VUPlatformRequest;
 
 #define VU_SESSION_FAILURE_NONE 0U
@@ -277,6 +279,12 @@ typedef struct {
   VUFieldSnapshot readback;
 } VUHistoryStepReply;
 
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  uint32_t success; // 1 if the clipboard write succeeded, 0 otherwise.
+} VUClipboardWriteReply;
+
 #define VU_INPUT_DELIVERY_OUTCOME_DELIVERED 0U
 #define VU_INPUT_DELIVERY_OUTCOME_REFUSED 1U
 // Terminal: the adapter confirmed delivery of a nonempty prefix and released
@@ -350,6 +358,15 @@ VUSessionUpdateResult vu_session_reply_to_replacement(VUSessionHandle handle,
 VUSessionUpdateResult
 vu_session_reply_to_history_step(VUSessionHandle handle,
                                  VUHistoryStepReply reply);
+
+/**
+ * Echo both IDs after WRITE_CLIPBOARD finishes, even if the write failed.
+ * Invalid success values return VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY.
+ * Free result.update once with vu_owned_session_update_free on every result.
+ */
+VUSessionUpdateResult
+vu_session_reply_to_clipboard_write(VUSessionHandle handle,
+                                    VUClipboardWriteReply reply);
 
 VUSessionUpdateResult
 vu_session_reply_to_input_delivery(VUSessionHandle handle,

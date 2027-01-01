@@ -267,6 +267,11 @@ pub(crate) enum PlatformRequest {
         operation_id: OperationId,
         direction: HistoryDirection,
     },
+    WriteClipboard {
+        session_id: FieldSessionId,
+        operation_id: OperationId,
+        text: Vec<u16>,
+    },
 }
 
 pub enum FieldSnapshotFailure {
@@ -303,6 +308,12 @@ pub struct HistoryStepReply<'text> {
     /// Dispatch can succeed even when the host has no more history.
     pub posted: bool,
     pub readback: Result<FieldSnapshot<'text>, FieldSnapshotFailure>,
+}
+
+pub struct ClipboardWriteReply {
+    pub session_id: FieldSessionId,
+    pub operation_id: OperationId,
+    pub success: bool,
 }
 
 pub struct SelectionChangeReply<'text> {
