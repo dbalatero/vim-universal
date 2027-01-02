@@ -6527,6 +6527,51 @@ mod tests {
             }
 
             #[test]
+            fn put_queued_during_dw_uses_the_verified_deletion() {
+                let (mut session, mut field, planned) =
+                    plan("|one two", "dw", Some("prior"));
+                let [deletion] = planned.requests.try_into().unwrap();
+
+                let put = field.type_char(&mut session, 3, 'p');
+
+                assert_eq!(put.decision, KeyHandlingDecision::Defer);
+                assert!(put.update.requests.is_empty());
+                assert_eq!(field.marked_text(), "|one two");
+                assert_unnamed_register(
+                    &field,
+                    "prior",
+                    RegisterStyle::Characterwise,
+                );
+
+                let deleted = field.fulfill(&mut session, deletion);
+
+                assert_eq!(deleted.failure, None);
+                assert_eq!(field.marked_text(), "|two");
+                assert_unnamed_register(
+                    &field,
+                    "one ",
+                    RegisterStyle::Characterwise,
+                );
+                let [discard, snapshot] = deleted.requests.try_into().unwrap();
+                assert!(field.execute(&mut session, discard).is_none());
+                assert!(field.retained.is_empty());
+
+                let planned = field.fulfill(&mut session, snapshot);
+                let [edit] = planned.requests.try_into().unwrap();
+                let inserted = field.fulfill(&mut session, edit);
+                let [caret] = inserted.requests.try_into().unwrap();
+                let finished = field.fulfill(&mut session, caret);
+
+                assert_unchanged_update(&finished);
+                assert_eq!(field.marked_text(), "tone| wo");
+                assert_unnamed_register(
+                    &field,
+                    "one ",
+                    RegisterStyle::Characterwise,
+                );
+            }
+
+            #[test]
             fn repeated_puts_reuse_the_yank_but_clear_the_count() {
                 let field =
                     run_keys("yl2pP", FakeField::from_marked_text("a|bc"));
