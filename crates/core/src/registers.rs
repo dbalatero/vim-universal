@@ -57,6 +57,12 @@ pub(crate) enum RegisterOperation {
     Yank,
 }
 
+pub(crate) struct RegisterWrite {
+    pub target: RegisterTarget,
+    pub operation: RegisterOperation,
+    pub value: RegisterValue,
+}
+
 pub(crate) struct Registers {
     clipboard_mode: ClipboardMode,
     unnamed: Option<RegisterValue>,
@@ -92,10 +98,14 @@ impl Registers {
 
     pub(crate) fn write(
         &mut self,
-        target: RegisterTarget,
-        _operation: RegisterOperation,
-        value: RegisterValue,
+        write: RegisterWrite,
     ) -> Option<ClipboardWrite> {
+        let RegisterWrite {
+            target,
+            operation: _operation,
+            value,
+        } = write;
+
         let clipboard_write = match self.clipboard_mode {
             ClipboardMode::Independent => None,
             ClipboardMode::UnnamedPlus => Some(ClipboardWrite {
@@ -138,6 +148,17 @@ mod tests {
         RegisterValue {
             text: text.encode_utf16().collect(),
             style,
+        }
+    }
+
+    fn default_write(
+        operation: RegisterOperation,
+        value: RegisterValue,
+    ) -> RegisterWrite {
+        RegisterWrite {
+            target: Default,
+            operation,
+            value,
         }
     }
 
@@ -189,7 +210,8 @@ mod tests {
 
             assert_eq!(registers.put_source(Default), None);
 
-            let write = registers.write(Default, Delete, empty_line.clone());
+            let write =
+                registers.write(default_write(Delete, empty_line.clone()));
 
             assert_eq!(write, None);
             assert_eq!(
@@ -207,7 +229,8 @@ mod tests {
                 (Delete, value("one ", Characterwise)),
                 (Change, value("two", Characterwise)),
             ] {
-                let write = registers.write(Default, operation, saved.clone());
+                let write =
+                    registers.write(default_write(operation, saved.clone()));
 
                 assert_eq!(write, None);
                 assert_eq!(
@@ -221,7 +244,7 @@ mod tests {
         fn repeated_puts_preserve_the_register() {
             let mut registers = Registers::new(ClipboardMode::Independent);
             let word = value("one ", Characterwise);
-            registers.write(Default, Delete, word.clone());
+            registers.write(default_write(Delete, word.clone()));
 
             let expected = Some(PutSource::Local(word));
             assert_eq!(registers.put_source(Default), expected);
@@ -239,7 +262,8 @@ mod tests {
 
             assert_eq!(registers.put_source(Default), clipboard);
 
-            registers.write(Default, Delete, value("one ", Characterwise));
+            registers
+                .write(default_write(Delete, value("one ", Characterwise)));
 
             assert_eq!(registers.put_source(Default), clipboard);
         }
@@ -253,7 +277,8 @@ mod tests {
                 (Delete, value("one ", Characterwise)),
                 (Change, value("e\u{301}\u{1F600}", Characterwise)),
             ] {
-                let write = registers.write(Default, operation, saved.clone());
+                let write =
+                    registers.write(default_write(operation, saved.clone()));
 
                 assert_eq!(registers.unnamed.as_ref(), Some(&saved));
                 assert_eq!(write, Some(ClipboardWrite { text: saved.text }));

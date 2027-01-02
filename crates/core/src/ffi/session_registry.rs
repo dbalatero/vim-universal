@@ -138,7 +138,7 @@ mod tests {
         use super::*;
         use crate::registers::{
             PutSource, RegisterOperation, RegisterStyle, RegisterTarget,
-            RegisterValue,
+            RegisterValue, RegisterWrite,
         };
 
         fn save_delete(
@@ -153,11 +153,11 @@ mod tests {
 
             registry
                 .with_session_and_registers(handle, |_, registers| {
-                    registers.write(
-                        RegisterTarget::Default,
-                        RegisterOperation::Delete,
-                        value.clone(),
-                    )
+                    registers.write(RegisterWrite {
+                        target: RegisterTarget::Default,
+                        operation: RegisterOperation::Delete,
+                        value: value.clone(),
+                    })
                 })
                 .ok()
                 .expect("write through a live session");
