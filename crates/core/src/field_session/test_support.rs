@@ -16,6 +16,7 @@ pub(super) struct FakeField {
     pub(super) facts: FieldInputFacts,
     pub(super) text: Vec<u16>,
     pub(super) registers: Registers,
+    pub(super) clipboard: Option<Vec<u16>>,
     selection: Range<usize>,
     undo_history: Vec<HistoryEntry>,
     redo_history: Vec<HistoryEntry>,
@@ -44,6 +45,7 @@ impl FakeField {
             facts: supported_field_facts(),
             text,
             registers: Registers::new(ClipboardMode::Independent),
+            clipboard: None,
             selection,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
@@ -269,6 +271,20 @@ impl FakeField {
 
                 self.reply_to_replacement(session, session_id, operation_id)
             }
+            PlatformRequest::WriteClipboard {
+                session_id,
+                operation_id,
+                text,
+            } => {
+                assert_eq!(session_id, session.id);
+                self.clipboard = Some(text);
+
+                session.handle_clipboard_write_reply(ClipboardWriteReply {
+                    session_id,
+                    operation_id,
+                    success: true,
+                })
+            }
             PlatformRequest::HighlightRange { session_id, .. } => {
                 assert_eq!(session_id, session.id);
                 return None;
@@ -438,6 +454,18 @@ pub(super) fn queue_motion_behind_deletion(
     assert_eq!(later.decision, KeyHandlingDecision::Defer);
     assert!(later.update.requests.is_empty());
     deletion
+}
+
+/// Leave a motion queued behind the clipboard write from a verified dw.
+pub(crate) fn prepare_pending_clipboard_write(
+    session: &mut FieldSession,
+) -> FieldSessionUpdate {
+    session.mode = Mode::Normal;
+    let mut field = FakeField::from_marked_text("|one two three");
+    field.registers = Registers::new(ClipboardMode::UnnamedPlus);
+
+    let deletion = queue_motion_behind_deletion(session, &mut field);
+    field.fulfill(session, deletion)
 }
 
 pub(crate) fn prepare_pending_undo(session: &mut FieldSession) -> OperationId {

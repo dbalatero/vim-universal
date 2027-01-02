@@ -133,8 +133,8 @@ final class FieldSessionTests: XCTestCase {
             raw.operation_id = 8
             raw.range_start = 4
             raw.range_length = 3
-            raw.replacement = UnsafePointer(buffer.baseAddress)
-            raw.replacement_len = buffer.count
+            raw.text = UnsafePointer(buffer.baseAddress)
+            raw.text_len = buffer.count
             let decoded = try PlatformRequest(raw)
             buffer[0] = 0
             return decoded

@@ -289,8 +289,8 @@ extension PlatformRequest {
             )
         case VU_REQUEST_REPLACE_RANGE:
             let replacement = UnsafeBufferPointer(
-                start: raw.replacement,
-                count: raw.replacement_len
+                start: raw.text,
+                count: raw.text_len
             )
 
             // Copy before the enclosing Rust update is freed.

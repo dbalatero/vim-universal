@@ -39,6 +39,28 @@ impl RegisterValue {
             style: RegisterStyle::Characterwise,
         }
     }
+
+    /// Given a value (text + style) we want to return a Vec of utf-16 text that
+    /// expresses the text + style, but compressed into just text since that's
+    /// all the clipboard can really store here.
+    ///
+    /// # Examples
+    ///
+    /// Register text | Style         | Clipboard text
+    /// ------------- | ------------- | ---------------
+    /// "cat"         | Characterwise | "cat"
+    /// "cat"         | Linewise      | "cat\n"
+    /// "cat\ndog"    | Linewise      | "cat\ndog\n"
+    /// ""            | Linewise      | "\n"
+    pub(crate) fn clipboard_text(&self) -> Vec<u16> {
+        let mut text = self.text.clone();
+
+        if matches!(self.style, RegisterStyle::Linewise) {
+            text.push(LF);
+        }
+
+        text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +131,7 @@ impl Registers {
         let clipboard_write = match self.clipboard_mode {
             ClipboardMode::Independent => None,
             ClipboardMode::UnnamedPlus => Some(ClipboardWrite {
-                text: value.text.clone(),
+                text: value.clipboard_text(),
             }),
         };
 
@@ -159,6 +181,39 @@ mod tests {
             target: Default,
             operation,
             value,
+        }
+    }
+
+    mod clipboard_text {
+        use super::*;
+
+        #[test]
+        fn preserves_characterwise_text_verbatim() {
+            for input in ["", "cat", "cat\n", "e\u{301}\r\n\u{1F600}"] {
+                let saved = value(input, Characterwise);
+
+                let text = saved.clipboard_text();
+
+                assert_eq!(text, saved.text, "{input:?}");
+            }
+        }
+
+        #[test]
+        fn appends_one_newline_to_linewise_text() {
+            for (input, expected) in [
+                ("", "\n"),
+                ("cat", "cat\n"),
+                ("cat\ndog", "cat\ndog\n"),
+                ("cat\r\ndog", "cat\r\ndog\n"),
+                ("cat\n", "cat\n\n"),
+            ] {
+                let saved = value(input, Linewise);
+                let expected: Vec<u16> = expected.encode_utf16().collect();
+
+                let text = saved.clipboard_text();
+
+                assert_eq!(text, expected, "{input:?}");
+            }
         }
     }
 
@@ -269,19 +324,22 @@ mod tests {
         }
 
         #[test]
-        fn writes_publish_the_exact_utf16_and_keep_the_local_style() {
+        fn writes_publish_clipboard_text_and_keep_the_local_value() {
             let mut registers = Registers::new(ClipboardMode::UnnamedPlus);
+            let unicode = "e\u{301}\u{1F600}";
 
-            for (operation, saved) in [
-                (Yank, value("one\r\ntwo", Linewise)),
-                (Delete, value("one ", Characterwise)),
-                (Change, value("e\u{301}\u{1F600}", Characterwise)),
+            for (operation, saved, expected) in [
+                (Yank, value("one\r\ntwo", Linewise), "one\r\ntwo\n"),
+                (Delete, value("one ", Characterwise), "one "),
+                (Change, value(unicode, Characterwise), unicode),
             ] {
+                let text = expected.encode_utf16().collect();
+
                 let write =
                     registers.write(default_write(operation, saved.clone()));
 
                 assert_eq!(registers.unnamed.as_ref(), Some(&saved));
-                assert_eq!(write, Some(ClipboardWrite { text: saved.text }));
+                assert_eq!(write, Some(ClipboardWrite { text }));
             }
         }
     }
