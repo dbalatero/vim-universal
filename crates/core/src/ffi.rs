@@ -1216,6 +1216,7 @@ impl VUPlatformRequest {
                 },
                 ..Self::default()
             },
+            PlatformRequest::ReadClipboard { .. } => todo!(),
             PlatformRequest::WriteClipboard {
                 session_id,
                 operation_id,

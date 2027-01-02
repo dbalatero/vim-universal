@@ -156,6 +156,51 @@ impl Registers {
     fn clipboard_mode(&self) -> ClipboardMode {
         self.config.get().clipboard.mode
     }
+
+    /// Resolve clipboard text for a put without changing the unnamed register.
+    ///
+    /// If the text matches what the unnamed register would write, reuse its
+    /// style. Otherwise, strip exactly one trailing LF, CRLF, or CR and treat
+    /// the result as linewise. Text without a final break is characterwise.
+    ///
+    /// | Unnamed register | Clipboard | Put text | Style |
+    /// | --- | --- | --- | --- |
+    /// | Characterwise `"cat\n"` | `"cat\n"` | `"cat\n"` | Characterwise |
+    /// | Linewise `"cat"` | `"cat\n"` | `"cat"` | Linewise |
+    /// | Linewise `"cat"` | `"cat"` | `"cat"` | Characterwise |
+    /// | Unset | `"cat\r\n"` | `"cat"` | Linewise |
+    /// | Unset | `"cat\n\n"` | `"cat\n"` | Linewise |
+    /// | Unset | `"\n"` | `""` | Linewise |
+    pub(crate) fn resolve_clipboard_value(
+        &self,
+        mut clipboard_text: Vec<u16>,
+    ) -> RegisterValue {
+        if let Some(value) = &self.unnamed
+            && value.clipboard_text() == clipboard_text
+        {
+            // If the clipboard matches what's in the register already, then we
+            // can clone it and skip inference
+            return value.clone();
+        }
+
+        // When linewise, we want to remove the \r and/or \n from the end
+        let style = if clipboard_text.ends_with(&[CR, LF]) {
+            clipboard_text.truncate(clipboard_text.len() - 2);
+
+            RegisterStyle::Linewise
+        } else if matches!(clipboard_text.last().copied(), Some(CR | LF)) {
+            clipboard_text.pop();
+
+            RegisterStyle::Linewise
+        } else {
+            RegisterStyle::Characterwise
+        };
+
+        RegisterValue {
+            text: clipboard_text,
+            style,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +288,67 @@ mod tests {
                 let text = saved.clipboard_text();
 
                 assert_eq!(text, expected, "{input:?}");
+            }
+        }
+    }
+
+    mod resolve_clipboard_value {
+        use super::*;
+
+        #[test]
+        fn identical_clipboard_text_preserves_the_original_style() {
+            for saved in [value("cat\n", Characterwise), value("cat", Linewise)]
+            {
+                let mut registers = Registers::new(unnamed_plus_store());
+                let write = registers
+                    .write(default_write(Yank, saved.clone()))
+                    .unwrap();
+                assert_eq!(
+                    write.text,
+                    "cat\n".encode_utf16().collect::<Vec<_>>()
+                );
+
+                let resolved = registers.resolve_clipboard_value(write.text);
+
+                assert_eq!(resolved, saved);
+            }
+        }
+
+        #[test]
+        fn external_copy_overrides_the_put_without_changing_the_register() {
+            let mut registers = Registers::new(unnamed_plus_store());
+            let saved = value("cat", Linewise);
+            registers.write(default_write(Yank, saved.clone()));
+
+            // The local text is also "cat", but its clipboard form is "cat\n".
+            let resolved = registers
+                .resolve_clipboard_value("cat".encode_utf16().collect());
+
+            assert_eq!(resolved, value("cat", Characterwise));
+            assert_eq!(registers.unnamed, Some(saved));
+        }
+
+        #[test]
+        fn infers_style_from_exactly_one_trailing_line_break() {
+            let registers = Registers::new(unnamed_plus_store());
+
+            for (input, expected, style) in [
+                ("", "", Characterwise),
+                ("cat", "cat", Characterwise),
+                ("cat\ndog", "cat\ndog", Characterwise),
+                ("cat\n", "cat", Linewise),
+                ("cat\r", "cat", Linewise),
+                ("cat\r\n", "cat", Linewise),
+                ("\n", "", Linewise),
+                ("cat\n\n", "cat\n", Linewise),
+                ("cat\r\n\r\n", "cat\r\n", Linewise),
+                ("e\u{301}\r\n\u{1F600}\n", "e\u{301}\r\n\u{1F600}", Linewise),
+            ] {
+                let text = input.encode_utf16().collect();
+
+                let resolved = registers.resolve_clipboard_value(text);
+
+                assert_eq!(resolved, value(expected, style), "{input:?}");
             }
         }
     }

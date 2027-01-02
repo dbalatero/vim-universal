@@ -272,6 +272,19 @@ impl FakeField {
 
                 self.reply_to_replacement(session, session_id, operation_id)
             }
+            PlatformRequest::ReadClipboard {
+                session_id,
+                operation_id,
+            } => {
+                assert_eq!(session_id, session.id);
+                let reply = ClipboardReadReply {
+                    session_id,
+                    operation_id,
+                    text: self.clipboard.clone(),
+                };
+
+                session.handle_clipboard_read_reply(reply, &self.registers)
+            }
             PlatformRequest::WriteClipboard {
                 session_id,
                 operation_id,

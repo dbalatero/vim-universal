@@ -17,8 +17,10 @@ use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
-use crate::config::ConfigStore;
-use crate::field_session::protocol::{ClipboardWriteReply, VisualSelection};
+use crate::config::{ClipboardMode, ConfigStore};
+use crate::field_session::protocol::{
+    ClipboardReadReply, ClipboardWriteReply, VisualSelection,
+};
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{GraphemeCursor, Utf16Offset, logical_line_range};
 use crate::key::{Key, KeyInput, VimKey, VimModifiers};
@@ -581,6 +583,27 @@ impl FieldSession {
         }
     }
 
+    fn request_clipboard_read(
+        &mut self,
+        placement: PutPlacement,
+        count: u32,
+    ) -> PlatformRequest {
+        let operation_id = self.allocate_operation_id();
+
+        self.execution.set_pending_request(
+            PendingFieldRequest::ClipboardRead {
+                operation_id,
+                placement,
+                count,
+            },
+        );
+
+        PlatformRequest::ReadClipboard {
+            session_id: self.id,
+            operation_id,
+        }
+    }
+
     fn request_history_step(
         &mut self,
         direction: HistoryDirection,
@@ -681,6 +704,46 @@ impl FieldSession {
 
         self.mode = *mode_after_selection;
         self.finish_operation()
+    }
+
+    pub fn handle_clipboard_read_reply(
+        &mut self,
+        reply: ClipboardReadReply,
+        registers: &Registers,
+    ) -> FieldSessionUpdate {
+        let Some(PendingFieldRequest::ClipboardRead {
+            operation_id,
+            placement,
+            count,
+        }) = self.execution.pending_request()
+        else {
+            return self.empty_update();
+        };
+
+        if reply.session_id != self.id || reply.operation_id != *operation_id {
+            return self.empty_update();
+        }
+
+        let Some(text) = reply.text else {
+            return self.finish_operation();
+        };
+
+        let command = VimCommand::Put {
+            placement: *placement,
+            count: *count,
+        };
+
+        let value = registers.resolve_clipboard_value(text);
+        self.execution.set_clipboard_value(value);
+
+        let request = self.request_field_snapshot(
+            FieldOperationPurpose::ExecuteCommand(command),
+        );
+
+        FieldSessionUpdate {
+            requests: vec![request],
+            ..self.empty_update()
+        }
     }
 
     pub fn handle_clipboard_write_reply(
@@ -1102,6 +1165,12 @@ impl FieldSession {
             VimParseResult::Complete(VimCommand::EnterInsertMode(
                 InsertPlacement::Here,
             )) => Vec::new(),
+            VimParseResult::Complete(VimCommand::Put { placement, count })
+                if self.config.get().clipboard.mode
+                    == ClipboardMode::UnnamedPlus =>
+            {
+                vec![self.request_clipboard_read(placement, count)]
+            }
             VimParseResult::Complete(
                 command @ (VimCommand::EnterInsertMode(_)
                 | VimCommand::EnterVisualMode
@@ -1314,10 +1383,17 @@ impl FieldSession {
         count: u32,
         registers: &Registers,
     ) -> FieldSessionUpdate {
-        let Some(PutSource::Local(value)) =
-            registers.put_source(RegisterTarget::Default)
-        else {
-            return self.finish_operation();
+        let value = match self.execution.take_clipboard_value() {
+            Some(value) => value,
+            None => {
+                let Some(PutSource::Local(value)) =
+                    registers.put_source(RegisterTarget::Default)
+                else {
+                    return self.finish_operation();
+                };
+
+                value
+            }
         };
 
         // A newline can submit a single-line field. Flatten embedded breaks
@@ -2733,7 +2809,7 @@ mod tests {
             assert_eq!(update.ui_state.pending_input, "");
         }
 
-        mod clipboard_writes {
+        mod clipboard {
             use super::*;
 
             fn clipboard_session(before: &str) -> (FieldSession, FakeField) {
@@ -2747,8 +2823,8 @@ mod tests {
                 (session, field)
             }
 
-            #[test]
-            fn linewise_yank_waits_for_publication_before_a_queued_put() {
+            fn pending_linewise_yank()
+            -> (FieldSession, FakeField, PlatformRequest) {
                 let (mut session, mut field) = clipboard_session("|cat\ndog");
                 field.type_char(&mut session, 1, 'y');
                 let yank = field.type_char(&mut session, 2, 'y');
@@ -2761,6 +2837,36 @@ mod tests {
                     "cat",
                 );
                 let [write] = update.requests.try_into().unwrap();
+
+                (session, field, write)
+            }
+
+            fn put_through_caret_move(
+                session: &mut FieldSession,
+                field: &mut FakeField,
+                read: PlatformRequest,
+            ) -> FieldSessionUpdate {
+                assert!(matches!(read, PlatformRequest::ReadClipboard { .. }));
+                let loaded = field.fulfill(session, read);
+                let [snapshot] = loaded.requests.try_into().unwrap();
+                assert!(matches!(
+                    snapshot,
+                    PlatformRequest::ReadFieldSnapshot { .. }
+                ));
+
+                let planned = field.fulfill(session, snapshot);
+                let [edit] = planned.requests.try_into().unwrap();
+                assert!(matches!(edit, PlatformRequest::ReplaceRange { .. }));
+
+                let replaced = field.fulfill(session, edit);
+                let [caret] = replaced.requests.try_into().unwrap();
+                assert!(matches!(caret, PlatformRequest::SetSelection { .. }));
+                field.fulfill(session, caret)
+            }
+
+            #[test]
+            fn linewise_yank_waits_for_publication_before_a_queued_put() {
+                let (mut session, mut field, write) = pending_linewise_yank();
 
                 let put = field.type_char(&mut session, 3, 'p');
 
@@ -2775,13 +2881,123 @@ mod tests {
                     Some("cat\n".encode_utf16().collect())
                 );
                 assert_eq!(field.marked_text(), "|cat\ndog");
-                assert!(matches!(
-                    resumed.requests.as_slice(),
-                    [
-                        PlatformRequest::DiscardInputs { .. },
-                        PlatformRequest::ReadFieldSnapshot { .. }
-                    ]
-                ));
+                let [discard, read] = resumed.requests.try_into().unwrap();
+                assert!(field.execute(&mut session, discard).is_none());
+                assert!(field.retained.is_empty());
+
+                let finished =
+                    put_through_caret_move(&mut session, &mut field, read);
+
+                assert_eq!(field.marked_text(), "cat\n|cat\ndog");
+                assert_unchanged_update(&finished);
+                assert!(session.execution.pending_request().is_none());
+            }
+
+            #[test]
+            fn external_copy_overrides_the_last_linewise_yank() {
+                let (mut session, mut field, write) = pending_linewise_yank();
+                field.fulfill(&mut session, write);
+                field.clipboard = Some("xy".encode_utf16().collect());
+
+                let put = field.type_char(&mut session, 3, 'p');
+                let [read] = put.update.requests.try_into().unwrap();
+                let finished =
+                    put_through_caret_move(&mut session, &mut field, read);
+
+                assert_eq!(field.marked_text(), "cx|yat\ndog");
+                assert_eq!(
+                    field.clipboard,
+                    Some("xy".encode_utf16().collect())
+                );
+                assert_unchanged_update(&finished);
+            }
+
+            #[test]
+            fn counted_put_reads_once_and_repeats_the_resolved_value() {
+                for (key, clipboard, after) in [
+                    ('p', "xy", "axyxyx|yb"),
+                    ('P', "xy", "xyxyx|yab"),
+                    ('p', "cat\r\n", "ab\n|cat\ncat\ncat"),
+                    ('P', "cat\r\n", "|cat\ncat\ncat\nab"),
+                ] {
+                    let (mut session, mut field) = clipboard_session("|ab");
+                    field.clipboard = Some(clipboard.encode_utf16().collect());
+
+                    let count = field.type_char(&mut session, 1, '3');
+                    assert!(count.update.requests.is_empty());
+
+                    let put = field.type_char(&mut session, 2, key);
+                    let [read] = put.update.requests.try_into().unwrap();
+                    let finished =
+                        put_through_caret_move(&mut session, &mut field, read);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "3{key} {clipboard:?}"
+                    );
+                    assert_unchanged_update(&finished);
+                }
+            }
+
+            #[test]
+            fn failed_read_skips_the_old_yank_and_resumes_queued_input() {
+                let (mut session, mut field, write) = pending_linewise_yank();
+                field.fulfill(&mut session, write);
+                field.clipboard = None;
+
+                let put = field.type_char(&mut session, 3, 'p');
+                let [read] = put.update.requests.try_into().unwrap();
+                let insert = field.type_char(&mut session, 4, 'i');
+                assert_eq!(insert.decision, KeyHandlingDecision::Defer);
+
+                let resumed = field.fulfill(&mut session, read);
+
+                assert_only_discard(&resumed, InputId(4));
+                assert_eq!(resumed.ui_state.mode, Mode::Insert);
+                assert_eq!(resumed.failure, None);
+                assert_eq!(field.marked_text(), "|cat\ndog");
+                assert!(session.execution.pending_request().is_none());
+
+                let [discard] = resumed.requests.try_into().unwrap();
+                assert!(field.execute(&mut session, discard).is_none());
+                assert!(field.retained.is_empty());
+            }
+
+            #[test]
+            fn wrong_session_or_operation_cannot_complete_a_clipboard_read() {
+                let (mut session, mut field) = clipboard_session("|ab");
+                field.clipboard = Some("x".encode_utf16().collect());
+                let put = field.type_char(&mut session, 1, 'p');
+                let [read] = put.update.requests.try_into().unwrap();
+                let PlatformRequest::ReadClipboard {
+                    session_id,
+                    operation_id,
+                } = read
+                else {
+                    panic!("expected a clipboard read");
+                };
+
+                for (session_id, operation_id) in [
+                    (FieldSessionId(session_id.0 + 1), operation_id),
+                    (session_id, OperationId(operation_id.0 + 1)),
+                ] {
+                    let reply = ClipboardReadReply {
+                        session_id,
+                        operation_id,
+                        text: Some("stale".encode_utf16().collect()),
+                    };
+                    let ignored = session
+                        .handle_clipboard_read_reply(reply, &field.registers);
+
+                    assert_unchanged_update(&ignored);
+                }
+
+                let finished =
+                    put_through_caret_move(&mut session, &mut field, read);
+
+                assert_eq!(field.marked_text(), "a|xb");
+                assert_unchanged_update(&finished);
             }
 
             #[test]
@@ -2901,26 +3117,22 @@ mod tests {
 
             #[test]
             fn only_visual_lowercase_put_publishes_the_displaced_text() {
-                for preserve_register in [false, true] {
+                for key in ['p', 'P'] {
                     let (mut session, mut field) = clipboard_session("a|bc|d");
                     session.mode = test_support::visual_mode(1, 2);
-                    let source: Vec<u16> = "cat".encode_utf16().collect();
+                    field.clipboard = Some("cat".encode_utf16().collect());
 
-                    // Start with a resolved put source until clipboard reads land.
-                    let planned = session.handle_characterwise_put(
-                        &field.snapshot(),
-                        PutPlacement::Selection { preserve_register },
-                        1,
-                        &source,
-                    );
-                    let [edit] = planned.requests.try_into().unwrap();
-                    let replaced = field.fulfill(&mut session, edit);
-                    let [caret] = replaced.requests.try_into().unwrap();
-                    let corrected = field.fulfill(&mut session, caret);
+                    let put = field.type_char(&mut session, 1, key);
+                    let [read] = put.update.requests.try_into().unwrap();
+                    let corrected =
+                        put_through_caret_move(&mut session, &mut field, read);
 
                     assert_eq!(field.marked_text(), "aca|td");
-                    assert_eq!(field.clipboard, None);
-                    if preserve_register {
+                    assert_eq!(
+                        field.clipboard,
+                        Some("cat".encode_utf16().collect())
+                    );
+                    if key == 'P' {
                         assert_unchanged_update(&corrected);
                     } else {
                         let [write] = corrected.requests.try_into().unwrap();
