@@ -1070,6 +1070,70 @@ final class FieldSessionControllerTests: XCTestCase {
         XCTAssertEqual(press(.character("x")), .passThrough)
     }
 
+    func testFocusChangeBeforeDeletionReadbackSkipsClipboardAndQueuedPut()
+        async throws
+    {
+        let (element, editor) = try await testAXField(
+            "one two",
+            multiline: true,
+            selection: NSRange(location: 1, length: 0)
+        )
+        let nextField = SnapshotProbeField()
+        let switched = XCTestExpectation(
+            description: "Focus changed after Backspace"
+        )
+        var switchFocus: (() throws -> Void)?
+        let controller = FieldSessionController(
+            readClipboard: {
+                XCTFail("The old session should discard the queued put")
+                return nil
+            },
+            writeClipboard: { _ in
+                XCTFail(
+                    "An unverified deletion should leave the clipboard alone"
+                )
+                return false
+            },
+            postEvent: { event, _ in
+                XCTAssertEqual(
+                    event.getIntegerValueField(.keyboardEventKeycode),
+                    Int64(kVK_Delete)
+                )
+                if event.type == .keyDown {
+                    editor.deleteBackward(nil)
+                } else {
+                    do {
+                        try switchFocus?()
+                        switched.fulfill()
+                    } catch {
+                        XCTFail("Could not switch focus: \(error)")
+                    }
+                }
+            }
+        )
+        switchFocus = { [unowned controller] in
+            try controller.focusChanged(to: nextField)
+        }
+        try controller.focusChanged(to: AXFieldAdapter(element))
+        let event = try XCTUnwrap(CGEvent(source: nil))
+        func press(_ key: FieldKey) -> KeyHandlingDecision {
+            controller.handleKey(key, targetPID: getpid(), event: event)
+        }
+
+        XCTAssertEqual(press(.escape), .consume)
+        try await waitForCaret(at: 0, in: editor)
+
+        XCTAssertEqual(press(.character("d")), .consume)
+        XCTAssertEqual(press(.character("w")), .consume)
+        XCTAssertEqual(press(.character("p")), .deferInput)
+        let result = await XCTWaiter.fulfillment(of: [switched], timeout: 1)
+        await waitForQueuedKeyWork()
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(editor.string, "two")
+        XCTAssertEqual(press(.character("x")), .passThrough)
+    }
+
     func testDeleteWordWaitsForSelectionAfterStaleReadback() async throws {
         let field = SnapshotProbeField()
         let caret = NSRange(location: 0, length: 0)

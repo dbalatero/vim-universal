@@ -41,7 +41,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [x] `p` puts characterwise text after the caret and `P` puts it before. Both accept counts.
 - [x] In a multiline field, `yyp` duplicates a line below and `yyP` duplicates it above.
 - [x] In a single-line field, puts replace each line break with a space and keep the original register intact.
-- [ ] Connect the [system clipboard](REGISTERS.md#system-clipboard) so a fresh Cmd-C supplies the next `p` or `P`.
+- [x] Yank, delete, and change copy plain text to the [system clipboard](REGISTERS.md#system-clipboard). A fresh Cmd-C supplies the next `p` or `P`.
 - [ ] Flash a highlight over yanked text without changing the native selection. Swift currently logs the requested range.
 - [x] `i"` targets the contents of double quotes. Try `di"` to empty a quoted string and `ci"` to replace its contents while keeping both quotes.
 - [x] `i'` targets the contents of single quotes.

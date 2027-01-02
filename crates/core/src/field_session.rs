@@ -2894,6 +2894,67 @@ mod tests {
             }
 
             #[test]
+            fn queued_dwp_reads_the_clipboard_after_the_write_reply() {
+                for (success, after) in [(true, "tone| wo"), (false, "tx|ywo")]
+                {
+                    let (mut session, mut field) =
+                        clipboard_session("|one two");
+                    field.type_char(&mut session, 1, 'd');
+                    let motion = field.type_char(&mut session, 2, 'w');
+                    let [snapshot] = motion.update.requests.try_into().unwrap();
+                    let planned = field.fulfill(&mut session, snapshot);
+                    let [delete] = planned.requests.try_into().unwrap();
+
+                    let put = field.type_char(&mut session, 3, 'p');
+
+                    assert_eq!(put.decision, KeyHandlingDecision::Defer);
+                    assert!(put.update.requests.is_empty());
+
+                    let deleted = field.fulfill(&mut session, delete);
+                    let [write] = deleted.requests.try_into().unwrap();
+                    let PlatformRequest::WriteClipboard {
+                        session_id,
+                        operation_id,
+                        ref text,
+                    } = write
+                    else {
+                        panic!("expected only the clipboard write from dw");
+                    };
+
+                    assert_eq!(field.marked_text(), "|two");
+                    assert_eq!(
+                        text,
+                        &"one ".encode_utf16().collect::<Vec<_>>()
+                    );
+                    assert_eq!(field.retained, [(InputId(3), 'p')]);
+
+                    let resumed = if success {
+                        field.fulfill(&mut session, write)
+                    } else {
+                        // A failed write makes no guarantees about what a read
+                        // will find. Simulate another app copying "xy".
+                        field.clipboard = Some("xy".encode_utf16().collect());
+                        session.handle_clipboard_write_reply(
+                            ClipboardWriteReply {
+                                session_id,
+                                operation_id,
+                                success,
+                            },
+                        )
+                    };
+
+                    let [discard, read] = resumed.requests.try_into().unwrap();
+                    assert!(field.execute(&mut session, discard).is_none());
+                    let finished =
+                        put_through_caret_move(&mut session, &mut field, read);
+
+                    assert_eq!(field.marked_text(), after);
+                    assert!(field.retained.is_empty());
+                    assert_unchanged_update(&finished);
+                }
+            }
+
+            #[test]
             fn external_copy_overrides_the_last_linewise_yank() {
                 let (mut session, mut field, write) = pending_linewise_yank();
                 field.fulfill(&mut session, write);
@@ -6999,6 +7060,28 @@ mod tests {
                 assert!(session.ui_state().pending_input.is_empty());
                 assert!(session.execution.pending_request().is_none());
                 field
+            }
+
+            #[test]
+            fn independent_put_ignores_an_external_copy() {
+                for (key, after) in [("p", "tone| wo"), ("P", "one| two")] {
+                    let mut field =
+                        run_keys("dw", FakeField::from_marked_text("|one two"));
+                    field.clipboard = Some("cat".encode_utf16().collect());
+
+                    let field = run_keys(key, field);
+
+                    assert_eq!(field.marked_text(), after);
+                    assert_eq!(
+                        field.clipboard,
+                        Some("cat".encode_utf16().collect())
+                    );
+                    assert_unnamed_register(
+                        &field,
+                        "one ",
+                        RegisterStyle::Characterwise,
+                    );
+                }
             }
 
             #[test]
