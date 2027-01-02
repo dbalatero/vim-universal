@@ -74,7 +74,7 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertEqual(multiline.ffiFacts().is_multiline, 1)
     }
 
-    func testYankHighlightsTheUTF16RangeWithoutWaitingForAReply() throws {
+    func testYankHighlightsTheUTF16RangeAndWritesTheClipboard() throws {
         let session = try FieldSession()
         let facts = supportedFieldFacts()
         var field = BridgeTestField(text: "a😀b", caret: 3)
@@ -99,10 +99,24 @@ final class FieldSessionTests: XCTestCase {
             )
         )
 
-        XCTAssertEqual(update.requests.count, 1)
+        XCTAssertEqual(update.requests.count, 2)
         guard case .highlightRange(let target, 1, 2)? = update.requests.first
         else { return XCTFail("Expected a highlight over the emoji") }
         XCTAssertEqual(target, sessionId)
+
+        guard
+            case .writeClipboard(let id, let operation, "😀")? =
+                update.requests.last
+        else {
+            return XCTFail("Expected the highlighted emoji on the clipboard")
+        }
+        XCTAssertEqual(id, sessionId)
+
+        _ = try session.replyToClipboardWrite(
+            sessionId: id,
+            operationId: operation,
+            success: true
+        )
 
         let next = try session.submitKey(.character("w"), facts: facts)
         XCTAssertEqual(next.decision, .consume)

@@ -14,8 +14,8 @@ pub(crate) struct ClipboardConfig {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ClipboardMode {
-    #[default]
     Independent,
+    #[default]
     UnnamedPlus,
 }
 

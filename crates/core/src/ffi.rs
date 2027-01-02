@@ -1702,12 +1702,30 @@ mod tests {
         // SAFETY: an error result also owns its update.
         unsafe { vu_owned_session_update_free(invalid.update) };
 
-        let result = unsafe {
+        let deleted = unsafe {
             vu_session_reply_to_deletion(
                 created.handle,
                 reply(VU_SNAPSHOT_OUTCOME_AVAILABLE),
             )
         };
+        assert_eq!(deleted.status, VU_STATUS_OK);
+        assert_eq!(deleted.update.requests_len, 1);
+        // SAFETY: The live update owns this single request.
+        let write = unsafe { &*deleted.update.requests };
+        assert_eq!(write.request_type, VU_REQUEST_WRITE_CLIPBOARD);
+        assert_eq!(write.session_id, session_id);
+
+        let result = vu_session_reply_to_clipboard_write(
+            created.handle,
+            VUClipboardWriteReply {
+                session_id: write.session_id,
+                operation_id: write.operation_id,
+                success: 1,
+            },
+        );
+        // SAFETY: The reply copied both IDs from this update.
+        unsafe { vu_owned_session_update_free(deleted.update) };
+
         assert_eq!(result.status, VU_STATUS_OK);
         assert_eq!(result.update.failure, VU_SESSION_FAILURE_NONE);
         assert_eq!(result.update.requests_len, 2);
