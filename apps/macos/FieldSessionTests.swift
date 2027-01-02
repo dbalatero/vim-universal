@@ -123,6 +123,41 @@ final class FieldSessionTests: XCTestCase {
         }
     }
 
+    func testClipboardWriteCopiesUTF16BeforeReleasingTheUpdate() throws {
+        let expected = Array("e\u{301}\0\u{1F600}\r\n".utf16)
+        var units = expected
+
+        let request = try units.withUnsafeMutableBufferPointer { buffer in
+            var raw = VUPlatformRequest()
+            raw.request_type = VU_REQUEST_WRITE_CLIPBOARD
+            raw.session_id = 7
+            raw.operation_id = 8
+            raw.text = UnsafePointer(buffer.baseAddress)
+            raw.text_len = buffer.count
+
+            let decoded = try PlatformRequest(raw)
+            buffer[0] = 0
+            return decoded
+        }
+
+        guard case .writeClipboard(7, 8, let text) = request else {
+            return XCTFail("Expected a clipboard write with both request IDs")
+        }
+        XCTAssertEqual(Array(text.utf16), expected)
+    }
+
+    func testClipboardWriteDecodesEmptyTextFromANullBuffer() throws {
+        var raw = VUPlatformRequest()
+        raw.request_type = VU_REQUEST_WRITE_CLIPBOARD
+
+        let request = try PlatformRequest(raw)
+
+        guard case .writeClipboard(_, _, let text) = request else {
+            return XCTFail("Expected a clipboard write")
+        }
+        XCTAssertTrue(text.isEmpty)
+    }
+
     func testReplaceRangeCopiesUTF16BeforeReleasingTheUpdate() throws {
         let expected = Array("😀\0e\u{301}\r\n".utf16)
         var units = expected
@@ -466,6 +501,7 @@ final class FieldSessionTests: XCTestCase {
             case discardInputs
             case deliverInputs
             case historyStep
+            case writeClipboard
         }
 
         func fulfill(_ request: PlatformRequest) throws -> FieldSessionUpdate {
@@ -509,6 +545,8 @@ final class FieldSessionTests: XCTestCase {
                 throw UnexpectedRequest.deliverInputs
             case .historyStep:
                 throw UnexpectedRequest.historyStep
+            case .writeClipboard:
+                throw UnexpectedRequest.writeClipboard
             }
         }
 
