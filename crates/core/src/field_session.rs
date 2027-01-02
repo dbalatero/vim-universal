@@ -8299,6 +8299,64 @@ mod tests {
             }
         }
 
+        mod end_of_empty_line {
+            use super::*;
+
+            fn check(keys: &str, mode: Mode) {
+                for before in ["one\n|\ntwo", "one\r\n|\r\ntwo", "|\ntwo"] {
+                    let mut session = normal_session();
+                    let mut field = field_with_yank(before, Some("prior"));
+                    let case = format!("{keys} on {before:?}");
+
+                    for (id, key) in (1..).zip(keys.chars()) {
+                        let response = field.type_char(&mut session, id, key);
+                        assert_eq!(
+                            response.decision,
+                            KeyHandlingDecision::Consume,
+                            "{case}"
+                        );
+                        let mut update = response.update;
+                        while !update.requests.is_empty() {
+                            let [request] =
+                                update.requests.try_into().expect(&case);
+                            update = field.fulfill(&mut session, request);
+                        }
+                        assert_eq!(update.failure, None, "{case}");
+                    }
+
+                    assert_eq!(field.marked_text(), before, "{case}");
+                    assert_eq!(session.ui_state().mode, mode, "{case}");
+                    if mode == Mode::Normal {
+                        assert_unnamed_register(
+                            &field,
+                            "prior",
+                            RegisterStyle::Characterwise,
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn delete_to_end_preserves_the_newline_and_register() {
+                check("d$", Mode::Normal);
+            }
+
+            #[test]
+            fn uppercase_d_preserves_the_newline_and_register() {
+                check("D", Mode::Normal);
+            }
+
+            #[test]
+            fn change_to_end_enters_insert_before_the_newline() {
+                check("c$", Mode::Insert);
+            }
+
+            #[test]
+            fn uppercase_c_enters_insert_before_the_newline() {
+                check("C", Mode::Insert);
+            }
+        }
+
         #[test]
         fn operators_respect_line_boundaries_and_counts() {
             for (keys, before, after, mode) in [
