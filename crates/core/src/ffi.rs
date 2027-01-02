@@ -3,14 +3,16 @@ mod session_registry;
 use crate::{
     ffi::session_registry::{SessionRegistryError, session_registry},
     field_session::protocol::{
-        ClipboardWriteReply, CompositionState, DeletionReply, FieldInputFacts,
-        FieldSessionFailure, FieldSessionId, FieldSessionUpdate,
-        FieldSnapshotFailure, FieldSnapshotReply, HistoryDirection,
-        HistoryStepReply, InputDeliveryOutcome, InputDeliveryReply, InputId,
-        KeyHandlingDecision, KeyResponse, OperationId, PlatformRequest,
-        ReplacementReply, SelectionChangeOutcome, SelectionChangeReply,
+        ClipboardReadReply, ClipboardWriteReply, CompositionState,
+        DeletionReply, FieldInputFacts, FieldSessionFailure, FieldSessionId,
+        FieldSessionUpdate, FieldSnapshotFailure, FieldSnapshotReply,
+        HistoryDirection, HistoryStepReply, InputDeliveryOutcome,
+        InputDeliveryReply, InputId, KeyHandlingDecision, KeyResponse,
+        OperationId, PlatformRequest, ReplacementReply, SelectionChangeOutcome,
+        SelectionChangeReply,
     },
     field_snapshot::FieldSnapshot,
+    grapheme::ValidatedUtf16,
     user_facing_notice::{
         UserFacingError, UserFacingNotice, UserFacingWarning,
     },
@@ -30,6 +32,7 @@ const VU_STATUS_INVALID_SELECTION_CHANGE_REPLY: u32 = 9;
 const VU_STATUS_INVALID_INPUT_DELIVERY_REPLY: u32 = 10;
 const VU_STATUS_INVALID_HISTORY_STEP_REPLY: u32 = 11;
 const VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY: u32 = 12;
+const VU_STATUS_INVALID_CLIPBOARD_READ_REPLY: u32 = 13;
 
 fn session_registry_error_status(error: SessionRegistryError) -> u32 {
     match error {
@@ -198,6 +201,50 @@ pub struct VUClipboardWriteReply {
     session_id: u64,
     operation_id: u64,
     success: u32,
+}
+
+#[repr(C)]
+pub struct VUClipboardReadReply {
+    session_id: u64,
+    operation_id: u64,
+    has_text: u32,
+    text: *const u16,
+    text_len: usize,
+}
+
+impl VUClipboardReadReply {
+    /// # Safety
+    /// For present text with a non-null pointer and 1..=MAX_UTF16_UNITS
+    /// units, the caller must keep that many initialized u16s readable,
+    /// aligned and unchanged in one allocation until this call returns.
+    unsafe fn decode(self) -> Result<ClipboardReadReply, u32> {
+        let has_text = decode_abi_bool(self.has_text)
+            .map_err(|_| VU_STATUS_INVALID_CLIPBOARD_READ_REPLY)?;
+
+        let text = if !has_text {
+            None
+        } else if self.text_len == 0 {
+            Some(Vec::new())
+        } else {
+            if self.text.is_null() || self.text_len > MAX_UTF16_UNITS {
+                return Err(VU_STATUS_INVALID_CLIPBOARD_READ_REPLY);
+            }
+
+            // SAFETY: The caller guarantees the checked buffer is readable
+            // until we copy it for the pending put.
+            let units =
+                unsafe { std::slice::from_raw_parts(self.text, self.text_len) };
+            ValidatedUtf16::new(units)
+                .map_err(|_| VU_STATUS_INVALID_CLIPBOARD_READ_REPLY)?;
+            Some(units.to_vec())
+        };
+
+        Ok(ClipboardReadReply {
+            session_id: FieldSessionId(self.session_id),
+            operation_id: OperationId(self.operation_id),
+            text,
+        })
+    }
 }
 
 const VU_INPUT_DELIVERY_OUTCOME_DELIVERED: u32 = 0;
@@ -880,6 +927,40 @@ pub unsafe extern "C" fn vu_session_reply_to_history_step(
     }
 }
 
+/// # Safety
+/// A reply with text must satisfy `VUClipboardReadReply::decode`'s buffer
+/// contract for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vu_session_reply_to_clipboard_read(
+    handle: VUSessionHandle,
+    reply: VUClipboardReadReply,
+) -> VUSessionUpdateResult {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: The caller keeps the UTF-16 buffer valid during decoding.
+        let reply = unsafe { reply.decode()? };
+
+        let update = session_registry()
+            .with_session_and_registers(handle, |session, registers| {
+                session.handle_clipboard_read_reply(reply, registers)
+            })
+            .map_err(session_registry_error_status)?;
+
+        Ok(VUOwnedSessionUpdate::from_update(update))
+    })
+    .unwrap_or(Err(VU_STATUS_INTERNAL_ERROR));
+
+    match result {
+        Ok(update) => VUSessionUpdateResult {
+            status: VU_STATUS_OK,
+            update,
+        },
+        Err(status) => VUSessionUpdateResult {
+            status,
+            update: VUOwnedSessionUpdate::for_error(status),
+        },
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn vu_session_reply_to_clipboard_write(
     handle: VUSessionHandle,
@@ -1049,6 +1130,7 @@ const VU_REQUEST_HISTORY_STEP: u32 = 5;
 const VU_REQUEST_REPLACE_RANGE: u32 = 6;
 const VU_REQUEST_HIGHLIGHT_RANGE: u32 = 7;
 const VU_REQUEST_WRITE_CLIPBOARD: u32 = 8;
+const VU_REQUEST_READ_CLIPBOARD: u32 = 9;
 
 const VU_HISTORY_DIRECTION_UNDO: u32 = 1;
 const VU_HISTORY_DIRECTION_REDO: u32 = 2;
@@ -1216,7 +1298,15 @@ impl VUPlatformRequest {
                 },
                 ..Self::default()
             },
-            PlatformRequest::ReadClipboard { .. } => todo!(),
+            PlatformRequest::ReadClipboard {
+                session_id,
+                operation_id,
+            } => VUPlatformRequest {
+                request_type: VU_REQUEST_READ_CLIPBOARD,
+                session_id: session_id.0,
+                operation_id: operation_id.0,
+                ..Self::default()
+            },
             PlatformRequest::WriteClipboard {
                 session_id,
                 operation_id,
@@ -1632,6 +1722,172 @@ mod tests {
         // SAFETY: the caller owns this update and is finished reading it.
         unsafe { vu_owned_session_update_free(result.update) };
         assert_eq!(vu_session_release(created.handle), VU_STATUS_OK);
+    }
+
+    mod clipboard_read {
+        use super::*;
+        use crate::field_session::test_support::prepare_pending_clipboard_read;
+
+        fn pending_read() -> (VUSessionHandle, VUClipboardReadReply) {
+            let created = vu_session_create();
+            assert_eq!(created.status, VU_STATUS_OK);
+            // SAFETY: The create result owns this standalone UI state.
+            unsafe { vu_owned_ui_state_free(created.ui_state) };
+
+            let update = session_registry()
+                .with_session(created.handle, prepare_pending_clipboard_read)
+                .ok()
+                .expect("registered test session");
+            let raw = VUOwnedSessionUpdate::from_update(update);
+
+            assert_eq!(raw.requests_len, 1);
+            // SAFETY: The live update owns one request.
+            let request = unsafe { &*raw.requests };
+            assert_eq!(request.request_type, VU_REQUEST_READ_CLIPBOARD);
+            assert_eq!(request.session_id, created.handle);
+            assert!(request.text.is_null());
+            assert_eq!(request.text_len, 0);
+
+            let reply = VUClipboardReadReply {
+                session_id: request.session_id,
+                operation_id: request.operation_id,
+                has_text: 1,
+                text: std::ptr::null(),
+                text_len: 0,
+            };
+            // SAFETY: The reply only copied IDs from this update.
+            unsafe { vu_owned_session_update_free(raw) };
+            (created.handle, reply)
+        }
+
+        #[test]
+        fn unavailable_text_finishes_but_an_empty_string_requests_a_snapshot() {
+            for has_text in [0, 1] {
+                let (handle, mut reply) = pending_read();
+                reply.has_text = has_text;
+
+                // SAFETY: Both cases have a zero-length buffer.
+                let result = unsafe {
+                    vu_session_reply_to_clipboard_read(handle, reply)
+                };
+
+                assert_eq!(result.status, VU_STATUS_OK);
+                assert_eq!(result.update.failure, VU_SESSION_FAILURE_NONE);
+                if has_text == 0 {
+                    assert_eq!(result.update.requests_len, 0);
+                } else {
+                    assert_eq!(result.update.requests_len, 1);
+                    // SAFETY: The live update owns one request.
+                    let request = unsafe { &*result.update.requests };
+                    assert_eq!(
+                        request.request_type,
+                        VU_REQUEST_READ_FIELD_SNAPSHOT
+                    );
+                }
+
+                // SAFETY: All reads from this update are finished.
+                unsafe { vu_owned_session_update_free(result.update) };
+                assert_eq!(vu_session_release(handle), VU_STATUS_OK);
+            }
+        }
+
+        #[test]
+        fn invalid_replies_leave_the_read_pending_for_a_valid_retry() {
+            let (handle, reply) = pending_read();
+            let unpaired = [0xD800_u16];
+
+            for (has_text, text, text_len) in [
+                (2, std::ptr::null(), 0),
+                (1, std::ptr::null(), 1),
+                (1, unpaired.as_ptr(), MAX_UTF16_UNITS + 1),
+                (1, unpaired.as_ptr(), 1),
+            ] {
+                let invalid = VUClipboardReadReply {
+                    has_text,
+                    text,
+                    text_len,
+                    ..reply
+                };
+                // SAFETY: Null and oversized buffers are rejected before
+                // dereferencing. The only readable unit is alive above.
+                let result = unsafe {
+                    vu_session_reply_to_clipboard_read(handle, invalid)
+                };
+
+                assert_eq!(
+                    result.status,
+                    VU_STATUS_INVALID_CLIPBOARD_READ_REPLY
+                );
+                assert_eq!(result.update.requests_len, 0);
+                // SAFETY: Each error also returns an owned update.
+                unsafe { vu_owned_session_update_free(result.update) };
+            }
+
+            // SAFETY: The original reply is a valid empty string.
+            let retry =
+                unsafe { vu_session_reply_to_clipboard_read(handle, reply) };
+            assert_eq!(retry.status, VU_STATUS_OK);
+            assert_eq!(retry.update.requests_len, 1);
+            // SAFETY: The update is no longer needed.
+            unsafe { vu_owned_session_update_free(retry.update) };
+            assert_eq!(vu_session_release(handle), VU_STATUS_OK);
+        }
+
+        #[test]
+        fn put_owns_the_clipboard_text_while_waiting_for_the_field() {
+            let (handle, mut reply) = pending_read();
+            let expected: Vec<u16> =
+                "e\u{301}\0\u{1F600}".encode_utf16().collect();
+            let mut buffer = expected.clone();
+            reply.text = buffer.as_ptr();
+            reply.text_len = buffer.len();
+
+            // SAFETY: The caller keeps the UTF-16 buffer alive through the call.
+            let read =
+                unsafe { vu_session_reply_to_clipboard_read(handle, reply) };
+            buffer.fill(0);
+
+            assert_eq!(read.status, VU_STATUS_OK);
+            assert_eq!(read.update.requests_len, 1);
+            // SAFETY: The live update owns one request.
+            let request = unsafe { &*read.update.requests };
+            assert_eq!(request.request_type, VU_REQUEST_READ_FIELD_SNAPSHOT);
+            let snapshot = VUFieldSnapshotReply {
+                session_id: request.session_id,
+                operation_id: request.operation_id,
+                outcome: VU_SNAPSHOT_OUTCOME_AVAILABLE,
+                snapshot: VUFieldSnapshot {
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    selection: VUSelection {
+                        start: 0,
+                        length: 0,
+                    },
+                },
+            };
+            // SAFETY: The snapshot only copied IDs from this update.
+            unsafe { vu_owned_session_update_free(read.update) };
+
+            // SAFETY: The field is empty, so no buffer is borrowed.
+            let planned =
+                unsafe { vu_session_reply_to_snapshot(handle, snapshot) };
+
+            assert_eq!(planned.status, VU_STATUS_OK);
+            assert_eq!(planned.update.requests_len, 1);
+            // SAFETY: The live update owns the request and its nonempty text.
+            let edit = unsafe { &*planned.update.requests };
+            assert_eq!(edit.request_type, VU_REQUEST_REPLACE_RANGE);
+            assert_eq!(edit.text_len, expected.len());
+            assert!(!edit.text.is_null());
+            // SAFETY: The edit owns this buffer until the update is freed.
+            let units =
+                unsafe { std::slice::from_raw_parts(edit.text, edit.text_len) };
+            assert_eq!(units, expected.as_slice());
+
+            // SAFETY: All reads from this update are finished.
+            unsafe { vu_owned_session_update_free(planned.update) };
+            assert_eq!(vu_session_release(handle), VU_STATUS_OK);
+        }
     }
 
     #[test]
