@@ -719,7 +719,11 @@ impl VimCommand {
             {
                 Some(PreferredColumn::EndOfLine)
             }
-            Self::EnterVisualMode => current_preference,
+            Self::EnterVisualMode
+            | Self::Operate {
+                operator: VimOperator::Delete,
+                ..
+            } => current_preference,
             _ => None,
         }
     }

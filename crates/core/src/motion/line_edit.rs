@@ -10,6 +10,7 @@ use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{
     Utf16Offset, logical_line_range, previous_line_end_before,
 };
+use crate::motion::PreferredColumn;
 
 fn next_line_start(text: &[u16], line_end: usize) -> usize {
     line_end
@@ -107,16 +108,22 @@ pub(crate) fn plan_line_change(
 pub(crate) fn plan_line_deletion(
     text: &[u16],
     motion: &MotionRange,
+    preferred_column: Option<PreferredColumn>,
 ) -> DeletionPlan {
     let line = line_contents(text, motion);
     let last_end = line.end;
-    let origin = motion.origin.as_usize();
-    let origin_start = logical_line_range(text, origin).start;
 
-    let column = GraphemeClusterSegmenter::new()
-        .segment_utf16(&text[origin_start..origin])
-        .count()
-        - 1;
+    let column = preferred_column.unwrap_or_else(|| {
+        let origin = motion.origin.as_usize();
+        let origin_start = logical_line_range(text, origin).start;
+
+        PreferredColumn::Column(
+            GraphemeClusterSegmenter::new()
+                .segment_utf16(&text[origin_start..origin])
+                .count()
+                - 1,
+        )
+    });
 
     if last_end < text.len() {
         let next_start = next_line_start(text, last_end);
@@ -124,11 +131,7 @@ pub(crate) fn plan_line_deletion(
 
         // The next surviving line slides up to the start of the deletion.
         let caret = line.start
-            + offset_at_grapheme_column(
-                &text[next_line],
-                column,
-                CursorPolicy::OnCharacter,
-            );
+            + column.offset(&text[next_line], CursorPolicy::OnCharacter);
 
         return DeletionPlan {
             delete_range: line.start..next_start,
@@ -140,11 +143,7 @@ pub(crate) fn plan_line_deletion(
     if let Some(previous_end) = previous_line_end_before(text, line.start) {
         let previous_line = logical_line_range(text, previous_end);
         let caret = previous_line.start
-            + offset_at_grapheme_column(
-                &text[previous_line],
-                column,
-                CursorPolicy::OnCharacter,
-            );
+            + column.offset(&text[previous_line], CursorPolicy::OnCharacter);
 
         return DeletionPlan {
             delete_range: previous_end..text.len(),
@@ -159,45 +158,6 @@ pub(crate) fn plan_line_deletion(
         register_range: line,
         caret_after_deletion: Some(Utf16Offset(0)),
     }
-}
-
-/// Find the UTF-16 offset for a zero-based grapheme column.
-///
-/// On short lines, `cursor_policy` determines whether the cursor
-/// clamps to the last grapheme or the boundary immediately after it.
-///
-/// | Line     | Column | `OnCharacter` | `AllowPastEnd` |
-/// |----------|--------|---------------|----------------|
-/// | `"abc"`  | 1      | 1             | 1              |
-/// | `"abc"`  | 3      | 2             | 3              |
-/// | `"abc"`  | 9      | 2             | 3              |
-/// | `"😀ab"` | 1      | 2             | 2              |
-/// | `"😀ab"` | 9      | 3             | 4              |
-/// | `""`     | 9      | 0             | 0              |
-fn offset_at_grapheme_column(
-    line: &[u16],
-    column: usize,
-    cursor_policy: CursorPolicy,
-) -> usize {
-    let mut last_start = 0;
-
-    for (index, start) in GraphemeClusterSegmenter::new()
-        .segment_utf16(line)
-        .enumerate()
-    {
-        if start == line.len() && cursor_policy == CursorPolicy::OnCharacter {
-            // The segmenter also yields the boundary past the last grapheme
-            break;
-        }
-
-        if index == column {
-            return start;
-        }
-
-        last_start = start;
-    }
-
-    last_start
 }
 
 #[cfg(test)]
@@ -254,7 +214,7 @@ mod tests {
 
                 let motion =
                     current_lines_range(&snapshot, 1).unwrap().unwrap();
-                let plan = plan_line_deletion(&text, &motion);
+                let plan = plan_line_deletion(&text, &motion, None);
 
                 assert_eq!(plan.delete_range, deleted, "{input:?}");
                 assert_eq!(plan.register_range, saved, "{input:?}");
@@ -280,7 +240,7 @@ mod tests {
 
                 let motion =
                     current_lines_range(&snapshot, count).unwrap().unwrap();
-                let plan = plan_line_deletion(&text, &motion);
+                let plan = plan_line_deletion(&text, &motion, None);
 
                 assert_eq!(plan.delete_range, deleted, "{input:?}");
                 assert_eq!(plan.register_range, saved, "{input:?}");
