@@ -1,8 +1,8 @@
 use super::protocol::{Mode, OperationId};
 use crate::field_session::protocol::VisualSelection;
 use crate::grapheme::Utf16Offset;
-use crate::pending_command::VimCommand;
-use crate::registers::{ClipboardWrite, RegisterWrite};
+use crate::pending_command::{PutPlacement, VimCommand};
+use crate::registers::{ClipboardWrite, RegisterValue, RegisterWrite};
 
 #[derive(Clone, Copy)]
 pub(super) enum FieldOperationPurpose {
@@ -15,6 +15,7 @@ pub(super) struct InFlightOperation {
     request: PendingFieldRequest,
     input_suspended: bool,
     deferred_clipboard_write: Option<ClipboardWrite>,
+    clipboard_value: Option<RegisterValue>,
 }
 
 impl InFlightOperation {
@@ -60,6 +61,11 @@ pub(super) enum PendingFieldRequest {
     HistoryStep {
         operation_id: OperationId,
     },
+    ClipboardRead {
+        operation_id: OperationId,
+        placement: PutPlacement,
+        count: u32,
+    },
     ClipboardWrite {
         operation_id: OperationId,
     },
@@ -85,6 +91,7 @@ impl FieldExecutionState {
                     request,
                     input_suspended: false,
                     deferred_clipboard_write: None,
+                    clipboard_value: None,
                 });
 
                 None
@@ -98,6 +105,23 @@ impl FieldExecutionState {
                 Self::Idle => None,
                 Self::InFlight(operation) => Some(operation.request),
             },
+        }
+    }
+
+    pub(super) fn set_clipboard_value(&mut self, value: RegisterValue) {
+        let Self::InFlight(operation) = self else {
+            unreachable!(
+                "setting a clipboard value requires an in-flight operation"
+            );
+        };
+
+        operation.clipboard_value = Some(value);
+    }
+
+    pub(super) fn take_clipboard_value(&mut self) -> Option<RegisterValue> {
+        match self {
+            Self::Idle => None,
+            Self::InFlight(operation) => operation.clipboard_value.take(),
         }
     }
 
@@ -158,6 +182,7 @@ impl FieldExecutionState {
             | PendingFieldRequest::Deletion { operation_id, .. }
             | PendingFieldRequest::Replacement { operation_id, .. }
             | PendingFieldRequest::HistoryStep { operation_id }
+            | PendingFieldRequest::ClipboardRead { operation_id, .. }
             | PendingFieldRequest::ClipboardWrite { operation_id }
             | PendingFieldRequest::InputDelivery { operation_id } => {
                 Some(*operation_id)
