@@ -316,6 +316,36 @@ final class FieldSessionTests: XCTestCase {
         XCTAssertEqual(session.uiState.mode, .normal)
     }
 
+    func testInsertPlacementMovesTheCaretBeforePassingTypingToTheHost() throws {
+        let facts = supportedFieldFacts()
+
+        for (key, expected): (Unicode.Scalar, Int) in [
+            ("a", 5), ("A", 6), ("I", 2),
+        ] {
+            let session = try FieldSession()
+            var field = BridgeTestField(text: "  a😀b\nnext", caret: 5)
+            _ = try field.finishMotion(
+                session.submitKey(.escape, facts: facts),
+                in: session
+            )
+            XCTAssertEqual(field.caret, 3)
+
+            let command = try session.submitKey(.character(key), facts: facts)
+
+            XCTAssertEqual(command.decision, .consume)
+            XCTAssertEqual(command.update.uiState.mode, .normal)
+
+            let entered = try field.finishMotion(command, in: session)
+
+            XCTAssertNil(entered.failure)
+            XCTAssertEqual(entered.uiState.mode, .insert)
+            XCTAssertEqual(field.caret, expected, "\(key)")
+
+            let typing = try session.submitKey(.character("x"), facts: facts)
+            XCTAssertEqual(typing.decision, .passThrough)
+        }
+    }
+
     func testGgWarnsOnlyWhenCompleteAndNextKeyClearsTheNotice() throws {
         let session = try FieldSession()
         let facts = supportedFieldFacts()

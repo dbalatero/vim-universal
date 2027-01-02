@@ -29,6 +29,7 @@ The [command parser](../crates/core/src/pending_command.rs) and [session tests](
 - [x] `0` and `$` move to the start and end of a line. Try `d$` and `c$` to edit through the end of the line.
 - [x] `j` and `k` move between lines, preserving the desired column across a shorter line.
 - [ ] In Normal mode, `o` opens a line below the current line and `O` opens one above it. Both enter Insert mode.
+- [x] `a`, `A`, and `I`
 - [x] `t{char}` stops just before the target. Try `dt,` to delete up to a comma and keep the comma.
 - [x] `T{char}` searches backward on the current line and stops just after the target.
 

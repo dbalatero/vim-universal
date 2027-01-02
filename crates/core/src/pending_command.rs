@@ -182,12 +182,7 @@ impl PendingCommand {
                     VimKey(Char('i'), Plain) => {
                         match (&self.pending_operator, mode) {
                             (None, Mode::Normal) => {
-                                *self = Self::new();
-                                VimParseResult::Complete(
-                                    VimCommand::EnterInsertMode(
-                                        InsertPlacement::Here,
-                                    ),
-                                )
+                                self.complete_insert(InsertPlacement::Here)
                             }
                             _ => self.await_inner_text_object(),
                         }
@@ -284,6 +279,16 @@ impl PendingCommand {
                     }
 
                     // NORMAL mode commands only:
+                    VimKey(Char('a'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.complete_insert(InsertPlacement::After)
+                    }
+                    VimKey(Char('A'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.complete_insert(InsertPlacement::LineEnd)
+                    }
                     VimKey(Char('g'), Plain) => {
                         self.state = PendingCommandState::AwaitGCommand;
                         VimParseResult::Pending
@@ -295,6 +300,11 @@ impl PendingCommand {
                         VimParseResult::Unimplemented(
                             UnsupportedCommand::LastLine,
                         )
+                    }
+                    VimKey(Char('I'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.complete_insert(InsertPlacement::FirstNonblank)
                     }
                     VimKey(Char('r'), Ctrl)
                         if self.pending_operator.is_none() =>
@@ -409,6 +419,15 @@ impl PendingCommand {
             }
             result => result,
         }
+    }
+
+    fn complete_insert(
+        &mut self,
+        placement: InsertPlacement,
+    ) -> VimParseResult {
+        *self = Self::new();
+
+        VimParseResult::Complete(VimCommand::EnterInsertMode(placement))
     }
 
     fn complete_history_step(
@@ -571,7 +590,10 @@ pub(crate) enum PutPlacement {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InsertPlacement {
-    Here, // i
+    After,         // a
+    FirstNonblank, // I
+    Here,          // i
+    LineEnd,       // A
 }
 
 /// A complete Vim editing intent.
@@ -813,6 +835,9 @@ mod tests {
                 ("d", 'r'),
                 ("c", 'r'),
                 ("y", 'r'),
+                ("d", 'a'),
+                ("c", 'A'),
+                ("y", 'I'),
             ] {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
@@ -1254,18 +1279,28 @@ mod tests {
         }
 
         #[test]
-        fn idle_i_completes_enter_insert_mode() {
-            let mut pending = PendingCommand::new();
+        fn normal_insert_commands_select_their_placement() {
+            for (key, expected) in [
+                ('a', InsertPlacement::After),
+                ('A', InsertPlacement::LineEnd),
+                ('i', InsertPlacement::Here),
+                ('I', InsertPlacement::FirstNonblank),
+            ] {
+                let mut pending = PendingCommand::new();
 
-            let result = pending.handle_key(plain_char('i'), Mode::Normal);
+                let result = pending.handle_key(plain_char(key), Mode::Normal);
 
-            assert!(matches!(
-                result,
-                VimParseResult::Complete(VimCommand::EnterInsertMode(
-                    InsertPlacement::Here
-                ))
-            ));
-            assert!(pending.display_text().is_empty());
+                assert!(
+                    matches!(
+                        result,
+                        VimParseResult::Complete(VimCommand::EnterInsertMode(
+                            placement
+                        )) if placement == expected
+                    ),
+                    "{key} returned {result:?}"
+                );
+                assert!(pending.display_text().is_empty());
+            }
         }
 
         #[test]
@@ -1577,7 +1612,9 @@ mod tests {
 
         #[test]
         fn accepts_space_and_command_letters_as_find_targets() {
-            for target in [' ', 'f', 'F', 'w', 'i', 'u', 'v', 'r'] {
+            for target in
+                [' ', 'a', 'A', 'f', 'F', 'i', 'I', 'r', 'u', 'v', 'w']
+            {
                 let mut pending = PendingCommand::new();
                 pending.handle_key(plain_char('f'), Mode::Normal);
                 assert!(matches!(
