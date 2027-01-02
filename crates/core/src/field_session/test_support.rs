@@ -474,6 +474,15 @@ pub(super) fn queue_motion_behind_deletion(
     deletion
 }
 
+pub(crate) fn prepare_pending_clipboard_read(
+    session: &mut FieldSession,
+) -> FieldSessionUpdate {
+    session.mode = Mode::Normal;
+    session.config = unnamed_plus_store();
+
+    press_char(session, 1, 'p').update
+}
+
 /// Leave a motion queued behind the clipboard write from a verified dw.
 pub(crate) fn prepare_pending_clipboard_write(
     session: &mut FieldSession,

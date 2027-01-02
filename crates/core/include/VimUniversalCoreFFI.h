@@ -21,6 +21,7 @@ extern "C" {
 #define VU_STATUS_INVALID_INPUT_DELIVERY_REPLY 10U
 #define VU_STATUS_INVALID_HISTORY_STEP_REPLY 11U
 #define VU_STATUS_INVALID_CLIPBOARD_WRITE_REPLY 12U
+#define VU_STATUS_INVALID_CLIPBOARD_READ_REPLY 13U
 
 /**
  * Opaque ID owned by this loaded Rust library's session registry, not a
@@ -95,6 +96,7 @@ typedef struct {
 // Visual feedback only. No selection change or reply.
 #define VU_REQUEST_HIGHLIGHT_RANGE 7U
 #define VU_REQUEST_WRITE_CLIPBOARD 8U
+#define VU_REQUEST_READ_CLIPBOARD 9U
 
 #define VU_HISTORY_DIRECTION_UNDO 1U
 #define VU_HISTORY_DIRECTION_REDO 2U
@@ -285,6 +287,15 @@ typedef struct {
   uint32_t success; // 1 if the clipboard write succeeded, 0 otherwise.
 } VUClipboardWriteReply;
 
+typedef struct {
+  uint64_t session_id;
+  uint64_t operation_id;
+  // 1 for a string (including empty), 0 if no text could be read.
+  uint32_t has_text;
+  const uint16_t *text;
+  size_t text_len; // UTF-16 code units, excluding any terminator.
+} VUClipboardReadReply;
+
 #define VU_INPUT_DELIVERY_OUTCOME_DELIVERED 0U
 #define VU_INPUT_DELIVERY_OUTCOME_REFUSED 1U
 // Terminal: the adapter confirmed delivery of a nonempty prefix and released
@@ -358,6 +369,18 @@ VUSessionUpdateResult vu_session_reply_to_replacement(VUSessionHandle handle,
 VUSessionUpdateResult
 vu_session_reply_to_history_step(VUSessionHandle handle,
                                  VUHistoryStepReply reply);
+
+/**
+ * Echo both IDs from READ_CLIPBOARD. For has_text == 1, keep the UTF-16
+ * buffer readable and unchanged until this call returns. Rust copies the
+ * text. NULL with zero length represents an empty string. For has_text == 0,
+ * the buffer is ignored. Invalid flags, NULL with nonzero length, oversized
+ * buffers and malformed UTF-16 return VU_STATUS_INVALID_CLIPBOARD_READ_REPLY.
+ * Free result.update once with vu_owned_session_update_free on every result.
+ */
+VUSessionUpdateResult
+vu_session_reply_to_clipboard_read(VUSessionHandle handle,
+                                   VUClipboardReadReply reply);
 
 /**
  * Echo both IDs after WRITE_CLIPBOARD finishes, even if the write failed.
