@@ -1,3 +1,4 @@
+use crate::config::{ClipboardMode, ConfigStore};
 use crate::motion::MotionRangeKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,12 +64,6 @@ impl RegisterValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClipboardMode {
-    Independent,
-    UnnamedPlus,
-}
-
 pub(crate) enum RegisterTarget {
     Default,
 }
@@ -86,7 +81,7 @@ pub(crate) struct RegisterWrite {
 }
 
 pub(crate) struct Registers {
-    clipboard_mode: ClipboardMode,
+    config: ConfigStore,
     unnamed: Option<RegisterValue>,
 }
 
@@ -111,9 +106,9 @@ impl From<&MotionRangeKind> for RegisterStyle {
 }
 
 impl Registers {
-    pub(crate) fn new(clipboard_mode: ClipboardMode) -> Self {
+    pub(crate) fn new(config: ConfigStore) -> Self {
         Self {
-            clipboard_mode,
+            config,
             unnamed: None,
         }
     }
@@ -128,7 +123,7 @@ impl Registers {
             value,
         } = write;
 
-        let clipboard_write = match self.clipboard_mode {
+        let clipboard_write = match self.clipboard_mode() {
             ClipboardMode::Independent => None,
             ClipboardMode::UnnamedPlus => Some(ClipboardWrite {
                 text: value.clipboard_text(),
@@ -148,7 +143,7 @@ impl Registers {
         &self,
         target: RegisterTarget,
     ) -> Option<PutSource> {
-        match (target, self.clipboard_mode) {
+        match (target, self.clipboard_mode()) {
             (RegisterTarget::Default, ClipboardMode::Independent) => {
                 self.unnamed.clone().map(PutSource::Local)
             }
@@ -157,11 +152,18 @@ impl Registers {
             }
         }
     }
+
+    fn clipboard_mode(&self) -> ClipboardMode {
+        self.config.get().clipboard.mode
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::{
+        config_with_clipboard, independent_store, unnamed_plus_store,
+    };
     use RegisterOperation::{Change, Delete, Yank};
     use RegisterStyle::{Characterwise, Linewise};
     use RegisterTarget::Default;
@@ -182,6 +184,34 @@ mod tests {
             operation,
             value,
         }
+    }
+
+    #[test]
+    fn existing_registers_follow_clipboard_mode_changes() {
+        let config = independent_store();
+        let mut registers = Registers::new(config.clone());
+        let saved = value("cat", Characterwise);
+
+        config.update(config_with_clipboard(ClipboardMode::UnnamedPlus));
+        let write = registers.write(default_write(Yank, saved.clone()));
+
+        assert_eq!(write.unwrap().text, saved.text);
+        assert_eq!(
+            registers.put_source(Default),
+            Some(PutSource::SystemClipboard)
+        );
+
+        config.update(config_with_clipboard(ClipboardMode::Independent));
+
+        assert_eq!(
+            registers.put_source(Default),
+            Some(PutSource::Local(saved))
+        );
+
+        let write =
+            registers.write(default_write(Delete, value("dog", Linewise)));
+
+        assert_eq!(write, None);
     }
 
     mod clipboard_text {
@@ -260,7 +290,7 @@ mod tests {
 
         #[test]
         fn an_empty_line_is_distinct_from_an_unset_register() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
+            let mut registers = Registers::new(independent_store());
             let empty_line = value("", Linewise);
 
             assert_eq!(registers.put_source(Default), None);
@@ -277,7 +307,7 @@ mod tests {
 
         #[test]
         fn writes_only_replace_the_local_value() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
+            let mut registers = Registers::new(independent_store());
 
             for (operation, saved) in [
                 (Yank, value("one two", Linewise)),
@@ -297,7 +327,7 @@ mod tests {
 
         #[test]
         fn repeated_puts_preserve_the_register() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
+            let mut registers = Registers::new(independent_store());
             let word = value("one ", Characterwise);
             registers.write(default_write(Delete, word.clone()));
 
@@ -312,7 +342,7 @@ mod tests {
 
         #[test]
         fn put_reads_the_system_clipboard_even_after_a_local_write() {
-            let mut registers = Registers::new(ClipboardMode::UnnamedPlus);
+            let mut registers = Registers::new(unnamed_plus_store());
             let clipboard = Some(PutSource::SystemClipboard);
 
             assert_eq!(registers.put_source(Default), clipboard);
@@ -325,7 +355,7 @@ mod tests {
 
         #[test]
         fn writes_publish_clipboard_text_and_keep_the_local_value() {
-            let mut registers = Registers::new(ClipboardMode::UnnamedPlus);
+            let mut registers = Registers::new(unnamed_plus_store());
             let unicode = "e\u{301}\u{1F600}";
 
             for (operation, saved, expected) in [

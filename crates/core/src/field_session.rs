@@ -17,6 +17,7 @@ use std::ops::Range;
 
 use icu_segmenter::GraphemeClusterSegmenter;
 
+use crate::config::ConfigStore;
 use crate::field_session::protocol::{ClipboardWriteReply, VisualSelection};
 use crate::field_snapshot::FieldSnapshot;
 use crate::grapheme::{GraphemeCursor, Utf16Offset, logical_line_range};
@@ -51,6 +52,7 @@ struct QueuedInput {
 /// Owns Vim state for one interaction with a focused field
 pub struct FieldSession {
     id: FieldSessionId,
+    config: ConfigStore,
     mode: Mode,
     pending_command: PendingCommand,
     notice: Option<UserFacingNotice>,
@@ -74,9 +76,10 @@ enum FieldSessionLifecycle {
 const MAX_QUEUED_INPUTS: usize = 64;
 
 impl FieldSession {
-    pub fn new(id: FieldSessionId) -> Self {
+    pub fn new(id: FieldSessionId, config: ConfigStore) -> Self {
         Self {
             id,
+            config,
             mode: Mode::Insert,
             pending_command: PendingCommand::new(),
             notice: None,
@@ -2052,10 +2055,20 @@ pub(crate) mod test_support;
 mod tests {
     use super::test_support::{char_input, supported_field_facts};
     use super::*;
+    use crate::config::test_support::{independent_store, unnamed_plus_store};
     use crate::field_session::protocol::CompositionState;
     use crate::key::Modifiers;
     use crate::motion::FindLanding;
-    use crate::registers::ClipboardMode;
+
+    fn independent_session(id: u64) -> FieldSession {
+        FieldSession::new(FieldSessionId(id), independent_store())
+    }
+
+    fn independent_session_with_registers() -> (FieldSession, Registers) {
+        let session = independent_session(1);
+        let registers = Registers::new(session.config.clone());
+        (session, registers)
+    }
 
     mod normal_entry_flow {
         use super::*;
@@ -2073,7 +2086,7 @@ mod tests {
         }
 
         fn awaiting_entry_snapshot() -> FieldSession {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             let response = send_escape(&mut session);
             assert_eq!(response.decision, KeyHandlingDecision::Consume);
             assert!(matches!(
@@ -2087,8 +2100,8 @@ mod tests {
         }
 
         fn awaiting_entry_caret(text: &[u16]) -> FieldSession {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = awaiting_entry_snapshot();
+            let mut registers = Registers::new(session.config.clone());
             let reply = FieldSnapshotReply {
                 session_id: FieldSessionId(1),
                 operation_id: OperationId(0),
@@ -2164,7 +2177,7 @@ mod tests {
             ];
 
             for (name, facts, eligible) in cases {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
 
                 let response = session.handle_input_key(
                     InputId(1),
@@ -2229,7 +2242,7 @@ mod tests {
                     ..Modifiers::default()
                 },
             ] {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
 
                 let response = session.handle_input_key(
                     InputId(1),
@@ -2260,8 +2273,8 @@ mod tests {
                     true,
                 ),
             ] {
-                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = awaiting_entry_snapshot();
+                let mut registers = Registers::new(session.config.clone());
 
                 let reply = FieldSnapshotReply {
                     session_id: FieldSessionId(1),
@@ -2297,8 +2310,8 @@ mod tests {
 
         #[test]
         fn selection_end_inside_grapheme_retires_without_entering_normal() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = awaiting_entry_snapshot();
+            let mut registers = Registers::new(session.config.clone());
             let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
 
             let reply = FieldSnapshotReply {
@@ -2416,12 +2429,12 @@ mod tests {
             let text: Vec<u16> = "abc".encode_utf16().collect();
 
             for awaiting_caret in [false, true] {
-                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = if awaiting_caret {
                     awaiting_entry_caret(&text)
                 } else {
                     awaiting_entry_snapshot()
                 };
+                let mut registers = Registers::new(session.config.clone());
                 let operation_id = session.execution.operation_id();
                 if awaiting_caret {
                     let update = session.handle_selection_change_reply(
@@ -2511,8 +2524,8 @@ mod tests {
         #[test]
         fn wrong_session_and_operation_replies_cannot_advance_entry() {
             let text: Vec<u16> = "abc".encode_utf16().collect();
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = awaiting_entry_snapshot();
+            let mut registers = Registers::new(session.config.clone());
             for (session_id, operation_id) in [
                 (FieldSessionId(99), OperationId(0)),
                 (FieldSessionId(1), OperationId(99)),
@@ -2615,7 +2628,7 @@ mod tests {
         #[test]
         fn typing_replaces_the_marked_selection_in_utf16() {
             let mut field = FakeField::from_marked_text("😀|a🌱|z");
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
 
             assert_eq!(field.marked_text(), "😀|a🌱|z");
             let snapshot = field.snapshot();
@@ -2632,7 +2645,7 @@ mod tests {
         }
 
         fn normal_session() -> FieldSession {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             // Explicit fake-harness precondition; native activation is VIM-36.
             session.mode = Mode::Normal;
             session
@@ -2723,16 +2736,20 @@ mod tests {
         mod clipboard_writes {
             use super::*;
 
-            fn clipboard_field(before: &str) -> FakeField {
+            fn clipboard_session(before: &str) -> (FieldSession, FakeField) {
+                let config = unnamed_plus_store();
+                let mut session =
+                    FieldSession::new(FieldSessionId(1), config.clone());
+                session.mode = Mode::Normal;
+
                 let mut field = FakeField::from_marked_text(before);
-                field.registers = Registers::new(ClipboardMode::UnnamedPlus);
-                field
+                field.registers = Registers::new(config);
+                (session, field)
             }
 
             #[test]
             fn linewise_yank_waits_for_publication_before_a_queued_put() {
-                let mut session = normal_session();
-                let mut field = clipboard_field("|cat\ndog");
+                let (mut session, mut field) = clipboard_session("|cat\ndog");
                 field.type_char(&mut session, 1, 'y');
                 let yank = field.type_char(&mut session, 2, 'y');
                 let [snapshot] = yank.update.requests.try_into().unwrap();
@@ -2769,8 +2786,8 @@ mod tests {
 
             #[test]
             fn deletion_restores_the_column_before_writing_once() {
-                let mut session = normal_session();
-                let mut field = clipboard_field("one\nt|wo\nthree");
+                let (mut session, mut field) =
+                    clipboard_session("one\nt|wo\nthree");
                 field.type_char(&mut session, 1, 'd');
                 let command = field.type_char(&mut session, 2, 'd');
                 let [snapshot] = command.update.requests.try_into().unwrap();
@@ -2799,8 +2816,7 @@ mod tests {
 
             #[test]
             fn unchanged_field_after_dw_never_requests_a_clipboard_write() {
-                let mut session = normal_session();
-                let mut field = clipboard_field("|one two");
+                let (mut session, mut field) = clipboard_session("|one two");
                 let PlatformRequest::DeleteRange {
                     session_id,
                     operation_id,
@@ -2826,8 +2842,7 @@ mod tests {
 
             #[test]
             fn deleting_an_empty_line_publishes_a_newline_without_an_edit() {
-                let mut session = normal_session();
-                let mut field = clipboard_field("|");
+                let (mut session, mut field) = clipboard_session("|");
                 field.type_char(&mut session, 1, 'd');
                 let command = field.type_char(&mut session, 2, 'd');
                 let [snapshot] = command.update.requests.try_into().unwrap();
@@ -2843,8 +2858,7 @@ mod tests {
 
             #[test]
             fn failed_write_after_change_still_delivers_queued_typing() {
-                let mut session = normal_session();
-                let mut field = clipboard_field("|one two");
+                let (mut session, mut field) = clipboard_session("|one two");
                 field.type_char(&mut session, 1, 'c');
                 let change = field.type_char(&mut session, 2, 'w');
                 let [snapshot] = change.update.requests.try_into().unwrap();
@@ -2888,9 +2902,8 @@ mod tests {
             #[test]
             fn only_visual_lowercase_put_publishes_the_displaced_text() {
                 for preserve_register in [false, true] {
-                    let mut session = normal_session();
+                    let (mut session, mut field) = clipboard_session("a|bc|d");
                     session.mode = test_support::visual_mode(1, 2);
-                    let mut field = clipboard_field("a|bc|d");
                     let source: Vec<u16> = "cat".encode_utf16().collect();
 
                     // Start with a resolved put source until clipboard reads land.
@@ -3030,8 +3043,8 @@ mod tests {
 
         #[test]
         fn warning_survives_stale_replies_until_the_next_user_key() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
+            let mut registers = Registers::new(session.config.clone());
             let warning = press_char(&mut session, 1, 'G').update.ui_state;
             assert!(warning.notice.is_some());
 
@@ -4554,8 +4567,8 @@ mod tests {
             #[test]
             fn failed_exit_snapshot_keeps_visual_mode_and_allows_retry() {
                 let mut field = FakeField::from_marked_text("a|bc");
-                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = enter_visual(&mut field);
+                let mut registers = Registers::new(session.config.clone());
                 let visual = session.ui_state().mode;
 
                 let exit = escape(&mut session, 2);
@@ -4869,7 +4882,7 @@ mod tests {
 
         #[test]
         fn escape_enters_normal_only_after_verified_selection_change() {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             let mut field = FakeField::from_marked_text("ab|c");
 
             let response = session.handle_input_key(
@@ -4927,7 +4940,7 @@ mod tests {
 
         #[test]
         fn escape_find_i_then_insert_and_host_typing_complete_mode_loop() {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             let mut field = FakeField::from_marked_text("a|bic");
 
             let response = session.handle_input_key(
@@ -5081,8 +5094,8 @@ mod tests {
 
         #[test]
         fn failed_command_snapshot_discards_queued_motion_and_allows_retry() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
+            let mut registers = Registers::new(session.config.clone());
             let first = press_char(&mut session, 1, 'w');
             let [
                 PlatformRequest::ReadFieldSnapshot {
@@ -5440,8 +5453,8 @@ mod tests {
 
         #[test]
         fn failed_entry_snapshot_resumes_input_after_queue_overflow() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             let escape = KeyInput {
                 key: Key::Escape,
                 modifiers: Modifiers::default(),
@@ -5736,8 +5749,8 @@ mod tests {
 
         #[test]
         fn target_loss_discards_queued_input_on_retirement() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
+            let mut registers = Registers::new(session.config.clone());
             let first = press_char(&mut session, 1, 'w');
             let [
                 PlatformRequest::ReadFieldSnapshot {
@@ -5870,7 +5883,7 @@ mod tests {
             assert_eq!(y.decision, KeyHandlingDecision::Defer);
 
             let retired = session_a.retire();
-            let mut session_b = FieldSession::new(FieldSessionId(2));
+            let mut session_b = independent_session(2);
             session_b.mode = Mode::Normal;
             let mut field_b = FakeField::from_marked_text("other|");
             let delivery_b =
@@ -6236,9 +6249,9 @@ mod tests {
 
         #[test]
         fn invalid_normal_entry_discards_input_queued_after_escape() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let (mut session, session_id, operation_id) =
                 awaiting_entry_snapshot_with_queued_x();
+            let mut registers = Registers::new(session.config.clone());
 
             // The host reports a caret inside a grapheme cluster.
             let text: Vec<u16> = "e\u{301}".encode_utf16().collect();
@@ -6259,9 +6272,9 @@ mod tests {
 
         #[test]
         fn failed_entry_snapshot_discards_queued_input_and_allows_retry() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let (mut session, session_id, operation_id) =
                 awaiting_entry_snapshot_with_queued_x();
+            let mut registers = Registers::new(session.config.clone());
 
             let reply = FieldSnapshotReply {
                 session_id,
@@ -8870,7 +8883,7 @@ mod tests {
             use crate::field_session::test_support::prepare_pending_undo;
 
             fn awaiting_undo() -> (FieldSession, OperationId) {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
                 let operation_id = prepare_pending_undo(&mut session);
 
                 (session, operation_id)
@@ -8924,7 +8937,7 @@ mod tests {
 
             #[test]
             fn undo_reverses_host_typing_one_edit_at_a_time() {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
                 let mut field = FakeField::from_marked_text("a|b");
 
                 let typed = field.type_char(&mut session, 1, 'u');
@@ -9309,8 +9322,8 @@ mod tests {
                 (FieldSessionId(2), OperationId(0)),
                 (FieldSessionId(1), OperationId(99)),
             ] {
-                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = normal_session();
+                let mut registers = Registers::new(session.config.clone());
                 begin_find(&mut session, 1);
 
                 let reply = FieldSnapshotReply {
@@ -9347,8 +9360,8 @@ mod tests {
                 (FieldSessionId(2), OperationId(1)),
                 (FieldSessionId(1), OperationId(99)),
             ] {
-                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = normal_session();
+                let mut registers = Registers::new(session.config.clone());
                 begin_find(&mut session, 1);
                 let text: Vec<u16> = "hello".encode_utf16().collect();
                 let reply = FieldSnapshotReply {
@@ -9380,8 +9393,8 @@ mod tests {
 
         #[test]
         fn duplicate_success_replies_cannot_repeat_or_complete_new_work() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
+            let mut registers = Registers::new(session.config.clone());
             begin_find(&mut session, 1);
             let text: Vec<u16> = "hello".encode_utf16().collect();
             let snapshot_reply = || FieldSnapshotReply {
@@ -9499,7 +9512,7 @@ mod tests {
             assert_eq!(field_a.marked_text(), "|one two");
 
             session_a.retire();
-            let session_b = FieldSession::new(FieldSessionId(2));
+            let session_b = independent_session(2);
             let field_b = FakeField::from_marked_text("|another field");
 
             // The adapter completes the request using the field and session
@@ -9513,7 +9526,7 @@ mod tests {
             assert_eq!(completion.failure, None);
             assert!(session_a.is_retired());
 
-            let reopened_a = FieldSession::new(FieldSessionId(3));
+            let reopened_a = independent_session(3);
 
             assert_eq!(reopened_a.ui_state().mode, Mode::Insert);
             assert!(!reopened_a.is_retired());
@@ -9549,8 +9562,8 @@ mod tests {
             let text: Vec<u16> = "e\u{301} hello".encode_utf16().collect();
             // A selection fails before planning; a caret inside é fails during planning.
             for (start, length) in [(0, 2), (1, 0)] {
-                let mut registers = Registers::new(ClipboardMode::Independent);
                 let mut session = normal_session();
+                let mut registers = Registers::new(session.config.clone());
                 begin_find(&mut session, 1);
                 let queued = press_char(&mut session, 3, 'w');
                 assert_eq!(queued.decision, KeyHandlingDecision::Defer);
@@ -9576,8 +9589,8 @@ mod tests {
 
         #[test]
         fn invalidated_session_ignores_matching_snapshot_reply() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
+            let mut registers = Registers::new(session.config.clone());
             begin_find(&mut session, 1);
             session.retire();
 
@@ -9602,8 +9615,8 @@ mod tests {
         #[test]
         fn insufficient_matches_finish_normally_and_next_find_uses_fresh_snapshot()
          {
-            let mut registers = Registers::new(ClipboardMode::Independent);
             let mut session = normal_session();
+            let mut registers = Registers::new(session.config.clone());
             session.handle_input_key(
                 InputId(1),
                 char_input('2'),
@@ -9712,7 +9725,7 @@ mod tests {
 
         #[test]
         fn enters_visual_only_after_verifying_the_selection() {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             session.mode = Mode::Normal;
             let mut field = FakeField::from_marked_text("a|😀b");
             let visual = Mode::Visual(VisualSelection::at(Utf16Offset(1)));
@@ -9743,7 +9756,7 @@ mod tests {
             let origin = Utf16Offset(2);
 
             for (start, length) in [(2, 0), (2, 3), (0, 2)] {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
                 session.mode = Mode::Normal;
 
                 let PlatformRequest::SetSelection {
@@ -9783,8 +9796,8 @@ mod tests {
 
         #[test]
         fn retires_when_selection_readback_is_unavailable() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -9841,8 +9854,8 @@ mod tests {
             ];
 
             for (name, observed_text, start, length) in cases {
-                let mut registers = Registers::new(ClipboardMode::Independent);
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let (mut session, mut registers) =
+                    independent_session_with_registers();
                 session.mode = Mode::Normal;
                 session.handle_input_key(
                     InputId(1),
@@ -9920,8 +9933,8 @@ mod tests {
 
         #[test]
         fn ignores_matching_caret_completion_after_retirement() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -9972,8 +9985,8 @@ mod tests {
 
         #[test]
         fn unresolved_preserves_selection_change_until_verified_completion() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10032,8 +10045,8 @@ mod tests {
 
         #[test]
         fn accepts_verified_selection_change() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
 
             session.handle_input_key(
@@ -10080,8 +10093,8 @@ mod tests {
 
         #[test]
         fn refused_before_change_works() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
 
             session.handle_input_key(
@@ -10142,8 +10155,8 @@ mod tests {
 
         #[test]
         fn finishes_without_movement_when_find_has_no_match() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10174,8 +10187,8 @@ mod tests {
 
         #[test]
         fn retires_on_nonempty_selection_before_planning() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10208,8 +10221,8 @@ mod tests {
 
         #[test]
         fn retires_when_caret_splits_a_grapheme() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10242,8 +10255,8 @@ mod tests {
 
         #[test]
         fn retires_unavailable_target_and_passes_through_new_keys() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10286,8 +10299,8 @@ mod tests {
 
         #[test]
         fn reports_snapshot_acquisition_failure_and_ignores_duplicate() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10331,8 +10344,8 @@ mod tests {
 
         #[test]
         fn ignores_wrong_kind_replies_with_matching_ids() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10388,8 +10401,8 @@ mod tests {
 
         #[test]
         fn requests_selection_change_for_matching_snapshot() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
 
             session.handle_input_key(
@@ -10437,8 +10450,8 @@ mod tests {
 
         #[test]
         fn ignores_reply_for_another_operation() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
 
             session.handle_input_key(
@@ -10490,7 +10503,7 @@ mod tests {
 
         #[test]
         fn eligible_escape_requests_snapshot_before_entering_normal() {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
 
             let response = session.handle_input_key(
                 InputId(1),
@@ -10521,7 +10534,7 @@ mod tests {
                 Key::Character('j'),
                 Key::Character('k'),
             ] {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
                 let response = session.handle_input_key(
                     InputId(1),
                     KeyInput {
@@ -10542,8 +10555,8 @@ mod tests {
 
         #[test]
         fn defers_busy_input_without_replacing_pending_operation() {
-            let mut registers = Registers::new(ClipboardMode::Independent);
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let (mut session, mut registers) =
+                independent_session_with_registers();
             session.mode = Mode::Normal;
             session.handle_input_key(
                 InputId(1),
@@ -10677,7 +10690,7 @@ mod tests {
                     ..Modifiers::default()
                 },
             ] {
-                let mut session = FieldSession::new(FieldSessionId(1));
+                let mut session = independent_session(1);
                 session.mode = Mode::Normal;
                 session.handle_input_key(
                     InputId(1),
@@ -10737,7 +10750,7 @@ mod tests {
 
         #[test]
         fn accepts_shifted_character_as_find_command() {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             session.mode = Mode::Normal;
             let response = session.handle_input_key(
                 InputId(1),
@@ -10783,7 +10796,7 @@ mod tests {
 
         #[test]
         fn requests_snapshot_only_after_find_target() {
-            let mut session = FieldSession::new(FieldSessionId(1));
+            let mut session = independent_session(1);
             session.mode = Mode::Normal;
 
             let response = session.handle_input_key(

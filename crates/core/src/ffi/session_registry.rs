@@ -4,22 +4,24 @@ use std::{
 };
 
 use crate::{
+    config::ConfigStore,
     ffi::VUSessionHandle,
     field_session::{
         FieldSession,
         protocol::{FieldSessionId, UiState},
     },
-    registers::{ClipboardMode, Registers},
+    registers::Registers,
 };
 
 static SESSION_REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
 
 pub(super) fn session_registry() -> &'static SessionRegistry {
     SESSION_REGISTRY
-        .get_or_init(|| SessionRegistry::new(ClipboardMode::Independent))
+        .get_or_init(|| SessionRegistry::new(ConfigStore::default()))
 }
 
 pub(super) struct SessionRegistry {
+    config: ConfigStore,
     state: Mutex<SessionRegistryState>,
 }
 
@@ -41,14 +43,15 @@ pub(super) struct CreatedSession {
 }
 
 impl SessionRegistry {
-    fn new(clipboard_mode: ClipboardMode) -> Self {
+    fn new(config: ConfigStore) -> Self {
         let state = SessionRegistryState {
             next_handle: 1,
             sessions: HashMap::new(),
-            registers: Registers::new(clipboard_mode),
+            registers: Registers::new(config.clone()),
         };
 
         Self {
+            config,
             state: Mutex::new(state),
         }
     }
@@ -67,7 +70,8 @@ impl SessionRegistry {
             .checked_add(1)
             .ok_or(SessionRegistryError::HandleExhausted)?;
 
-        let session = FieldSession::new(FieldSessionId(id));
+        let session =
+            FieldSession::new(FieldSessionId(id), self.config.clone());
         let ui_state = session.ui_state();
         state.sessions.insert(id, session);
 
@@ -132,10 +136,14 @@ impl SessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::independent_store;
     use crate::field_session::protocol::Mode;
 
     mod registers {
         use super::*;
+        use crate::config::ClipboardMode;
+        use crate::config::test_support::config_with_clipboard;
+        use crate::field_session::test_support::session_clipboard_mode;
         use crate::registers::{
             PutSource, RegisterOperation, RegisterStyle, RegisterTarget,
             RegisterValue, RegisterWrite,
@@ -178,8 +186,45 @@ mod tests {
         }
 
         #[test]
+        fn open_sessions_and_registers_share_live_clipboard_settings() {
+            let config = independent_store();
+            let registry = SessionRegistry::new(config.clone());
+            let first = registry.create().ok().expect("create first session");
+            let saved = save_delete(&registry, first.handle, "one ");
+            let mode = |handle| {
+                registry
+                    .with_session(handle, |session| {
+                        session_clipboard_mode(session)
+                    })
+                    .ok()
+                    .expect("read a live session's config")
+            };
+
+            assert_eq!(mode(first.handle), ClipboardMode::Independent);
+
+            config.update(config_with_clipboard(ClipboardMode::UnnamedPlus));
+            let second = registry.create().ok().expect("create second session");
+
+            assert_eq!(mode(first.handle), ClipboardMode::UnnamedPlus);
+            assert_eq!(mode(second.handle), ClipboardMode::UnnamedPlus);
+            assert_eq!(
+                put_source(&registry, first.handle),
+                Some(PutSource::SystemClipboard)
+            );
+
+            config.update(config_with_clipboard(ClipboardMode::Independent));
+
+            assert_eq!(mode(first.handle), ClipboardMode::Independent);
+            assert_eq!(mode(second.handle), ClipboardMode::Independent);
+            assert_eq!(
+                put_source(&registry, second.handle),
+                Some(PutSource::Local(saved))
+            );
+        }
+
+        #[test]
         fn a_new_session_can_put_text_after_the_writer_is_released() {
-            let registry = SessionRegistry::new(ClipboardMode::Independent);
+            let registry = SessionRegistry::new(independent_store());
             let first = registry.create().ok().expect("create first session");
             let saved = save_delete(&registry, first.handle, "one ");
 
@@ -194,8 +239,8 @@ mod tests {
 
         #[test]
         fn registries_keep_their_unnamed_registers_separate() {
-            let a = SessionRegistry::new(ClipboardMode::Independent);
-            let b = SessionRegistry::new(ClipboardMode::Independent);
+            let a = SessionRegistry::new(independent_store());
+            let b = SessionRegistry::new(independent_store());
             let first = a.create().ok().expect("create session in A");
             let second = b.create().ok().expect("create session in B");
 
@@ -217,7 +262,7 @@ mod tests {
 
     #[test]
     fn creates_distinct_nonzero_handles_for_insert_sessions() {
-        let registry = SessionRegistry::new(ClipboardMode::Independent);
+        let registry = SessionRegistry::new(independent_store());
         let first = registry.create().ok().expect("create first session");
         let second = registry.create().ok().expect("create second session");
 
@@ -237,7 +282,7 @@ mod tests {
 
     #[test]
     fn releasing_one_session_preserves_another_and_does_not_reuse_handle() {
-        let registry = SessionRegistry::new(ClipboardMode::Independent);
+        let registry = SessionRegistry::new(independent_store());
         let first =
             registry.create().ok().expect("create first session").handle;
         let second = registry
@@ -265,7 +310,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_and_unknown_handles_without_removing_live_sessions() {
-        let registry = SessionRegistry::new(ClipboardMode::Independent);
+        let registry = SessionRegistry::new(independent_store());
         let live = registry.create().ok().expect("create session").handle;
 
         for handle in [0, u64::MAX] {
@@ -279,7 +324,7 @@ mod tests {
 
     #[test]
     fn exhaustion_does_not_wrap_or_remove_existing_sessions() {
-        let registry = SessionRegistry::new(ClipboardMode::Independent);
+        let registry = SessionRegistry::new(independent_store());
         registry.state.lock().unwrap().next_handle = u64::MAX - 1;
         let last = registry
             .create()
@@ -309,7 +354,7 @@ mod tests {
 
     #[test]
     fn poisoned_registry_rejects_creation_and_release() {
-        let registry = SessionRegistry::new(ClipboardMode::Independent);
+        let registry = SessionRegistry::new(independent_store());
         let live = registry.create().ok().expect("create session").handle;
 
         let panic = std::panic::catch_unwind(|| {
