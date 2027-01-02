@@ -727,6 +727,7 @@ impl FieldSession {
             expected_text,
             expected_caret,
             caret_after_replacement,
+            mode_after_replacement,
             ..
         }) = self.execution.pending_request()
         else {
@@ -743,7 +744,7 @@ impl FieldSession {
                     && snapshot.selection().start() == expected_caret.0
                     && snapshot.selection().length() == 0 =>
             {
-                self.mode = Mode::Normal;
+                self.mode = *mode_after_replacement;
 
                 let correction = (caret_after_replacement != expected_caret)
                     .then_some(*caret_after_replacement);
@@ -1376,6 +1377,7 @@ impl FieldSession {
             replacement_text,
             caret_after_replacement,
             register_write,
+            Mode::Normal,
         )
     }
 
@@ -1437,6 +1439,7 @@ impl FieldSession {
             replacement_text,
             caret_after_replacement,
             None,
+            Mode::Normal,
         )
     }
 
@@ -1447,6 +1450,7 @@ impl FieldSession {
         replacement_text: Vec<u16>,
         caret_after_replacement: usize,
         register_write: Option<PendingRegisterWrite>,
+        mode_after_replacement: Mode,
     ) -> FieldSessionUpdate {
         let expected_caret = range.start + replacement_text.len();
         let expected_text = [
@@ -1467,6 +1471,7 @@ impl FieldSession {
                     caret_after_replacement as u64,
                 ),
                 register_write,
+                mode_after_replacement,
             });
 
         let request = PlatformRequest::ReplaceRange {
