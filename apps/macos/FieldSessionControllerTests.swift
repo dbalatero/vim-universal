@@ -1178,6 +1178,30 @@ final class FieldSessionControllerTests: XCTestCase {
 
 @MainActor
 final class ReplacementTests: XCTestCase {
+    func testOpenLineBelowCopiesIndentationAfterTheNewline() async throws {
+        try await checkReplacement(
+            in: "  cat\ndog",
+            keys: "o",
+            range: NSRange(location: 5, length: 0),
+            payloads: ["\r", "  "],
+            expectedText: "  cat\n  \ndog",
+            expectedCaret: 8,
+            entersInsert: true
+        )
+    }
+
+    func testOpenLineAboveMovesBackBeforeTheNewline() async throws {
+        try await checkReplacement(
+            in: "\t cat",
+            keys: "O",
+            range: NSRange(location: 0, length: 0),
+            payloads: ["\t", " \n"],
+            expectedText: "\t \n\t cat",
+            expectedCaret: 2,
+            entersInsert: true
+        )
+    }
+
     func testSingleLinePutPostsOnlyTextAndKeepsTheSessionActive() async throws {
         try await checkReplacement(
             in: "abc",
@@ -1346,7 +1370,8 @@ final class ReplacementTests: XCTestCase {
         range: NSRange,
         payloads: [String],
         expectedText: String,
-        expectedCaret: Int
+        expectedCaret: Int,
+        entersInsert: Bool = false
     ) async throws {
         let field = SnapshotProbeField()
         field.isMultiline = isMultiline
@@ -1431,8 +1456,12 @@ final class ReplacementTests: XCTestCase {
             NSRange(location: expectedCaret, length: 0)
         )
 
-        XCTAssertEqual(press(.character("i")), .consume)
+        if !entersInsert {
+            XCTAssertEqual(press(.character("i")), .consume)
+        }
         XCTAssertEqual(press(.character("x")), .passThrough)
+        XCTAssertEqual(press(.escape), .consume)
+        await waitForQueuedKeyWork()
     }
 
     func testWrongSelectionSkipsReplacementAndRetiresTheSession() async throws {

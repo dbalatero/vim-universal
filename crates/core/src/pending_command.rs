@@ -306,6 +306,16 @@ impl PendingCommand {
                     {
                         self.complete_insert(InsertPlacement::FirstNonblank)
                     }
+                    VimKey(Char('o'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.complete_insert(InsertPlacement::Below)
+                    }
+                    VimKey(Char('O'), Plain)
+                        if self.pending_operator.is_none() =>
+                    {
+                        self.complete_insert(InsertPlacement::Above)
+                    }
                     VimKey(Char('r'), Ctrl)
                         if self.pending_operator.is_none() =>
                     {
@@ -594,6 +604,8 @@ pub(crate) enum InsertPlacement {
     FirstNonblank, // I
     Here,          // i
     LineEnd,       // A
+    Above,         // O
+    Below,         // o
 }
 
 /// A complete Vim editing intent.
@@ -838,6 +850,8 @@ mod tests {
                 ("d", 'a'),
                 ("c", 'A'),
                 ("y", 'I'),
+                ("d", 'o'),
+                ("c", 'O'),
             ] {
                 let mut pending = PendingCommand::new();
                 for key in prefix.chars() {
@@ -1285,6 +1299,8 @@ mod tests {
                 ('A', InsertPlacement::LineEnd),
                 ('i', InsertPlacement::Here),
                 ('I', InsertPlacement::FirstNonblank),
+                ('o', InsertPlacement::Below),
+                ('O', InsertPlacement::Above),
             ] {
                 let mut pending = PendingCommand::new();
 
@@ -1612,9 +1628,9 @@ mod tests {
 
         #[test]
         fn accepts_space_and_command_letters_as_find_targets() {
-            for target in
-                [' ', 'a', 'A', 'f', 'F', 'i', 'I', 'r', 'u', 'v', 'w']
-            {
+            for target in [
+                ' ', 'a', 'A', 'f', 'F', 'i', 'I', 'o', 'O', 'r', 'u', 'v', 'w',
+            ] {
                 let mut pending = PendingCommand::new();
                 pending.handle_key(plain_char('f'), Mode::Normal);
                 assert!(matches!(

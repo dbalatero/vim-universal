@@ -748,19 +748,26 @@ impl FieldSession {
                     && snapshot.selection().start() == expected_caret.0
                     && snapshot.selection().length() == 0 =>
             {
-                self.mode = *mode_after_replacement;
+                let is_caret_correctly_placed =
+                    caret_after_replacement == expected_caret;
 
-                let correction = (caret_after_replacement != expected_caret)
-                    .then_some(*caret_after_replacement);
+                // With `o`, the host leaves the caret after the new line's
+                // indentation, ready for typing. With `O`, it lands past the
+                // newline, at the start of the original line. Stay in Normal
+                // until the host confirms the move back to the new line.
+                let next = if is_caret_correctly_placed {
+                    self.mode = *mode_after_replacement;
+                    None
+                } else {
+                    self.mode = Mode::Normal;
 
-                let next = correction.map(|target| {
-                    self.prepare_selection_change(
-                        self.mode,
-                        target,
+                    Some(self.prepare_selection_change(
+                        *mode_after_replacement,
+                        *caret_after_replacement,
                         0,
                         snapshot.text(),
-                    )
-                });
+                    ))
+                };
 
                 return self.complete_request(next, |previous| {
                     let PendingFieldRequest::Replacement {
@@ -1072,6 +1079,10 @@ impl FieldSession {
         };
 
         let platform_requests = match parsed {
+            // Block o/O in single line fields
+            VimParseResult::Complete(VimCommand::EnterInsertMode(
+                InsertPlacement::Above | InsertPlacement::Below,
+            )) if !self.is_multiline => Vec::new(),
             VimParseResult::Complete(VimCommand::EnterInsertMode(
                 InsertPlacement::Here,
             )) => Vec::new(),
@@ -1209,6 +1220,9 @@ impl FieldSession {
                     cursor.advance();
                 }
             }
+            InsertPlacement::Above | InsertPlacement::Below => {
+                return self.handle_open_line(text, cursor, placement);
+            }
         };
 
         if cursor.position() == origin {
@@ -1228,6 +1242,52 @@ impl FieldSession {
             requests: vec![request],
             ..self.empty_update()
         }
+    }
+
+    fn handle_open_line(
+        &mut self,
+        text: &[u16],
+        mut cursor: GraphemeCursor<'_>,
+        placement: InsertPlacement,
+    ) -> FieldSessionUpdate {
+        cursor.move_to_line_start();
+        let line_start = cursor.position().as_usize();
+
+        while cursor.is_on_blank() {
+            cursor.advance();
+        }
+
+        let first_char_position = cursor.position().as_usize();
+        let indentation = &text[line_start..first_char_position];
+
+        let newline: &[u16] = &[u16::from(b'\n')];
+
+        let (offset, replacement_text, caret) = match placement {
+            InsertPlacement::Above => (
+                line_start,
+                [indentation, newline].concat(),
+                first_char_position,
+            ),
+            InsertPlacement::Below => {
+                cursor.move_to_line_end();
+
+                let line_end = cursor.position().as_usize();
+                let insert_text = [newline, indentation].concat();
+                let caret = line_end + insert_text.len();
+
+                (line_end, insert_text, caret)
+            }
+            _ => unreachable!(),
+        };
+
+        self.request_replacement(
+            text,
+            offset..offset,
+            replacement_text,
+            caret,
+            None,
+            Mode::Insert,
+        )
     }
 
     fn handle_put(
@@ -4302,6 +4362,134 @@ mod tests {
                 );
                 assert_only_discard(&refused, InputId(2));
                 assert_eq!(field.marked_text(), "|abc");
+            }
+        }
+
+        mod open_line {
+            use super::*;
+
+            fn insert_newline_with_queued_typing(
+                session: &mut FieldSession,
+                field: &mut FakeField,
+                key: char,
+            ) -> FieldSessionUpdate {
+                let command = field.type_char(session, 1, key);
+                let queued = field.type_char(session, 2, 'x');
+
+                assert_eq!(command.decision, KeyHandlingDecision::Consume);
+                assert_eq!(command.update.ui_state.mode, Mode::Normal);
+                assert_eq!(queued.decision, KeyHandlingDecision::Defer);
+
+                let [snapshot] = command.update.requests.try_into().unwrap();
+                let planned = field.fulfill(session, snapshot);
+
+                assert_eq!(planned.ui_state.mode, Mode::Normal);
+                let [edit] = planned.requests.try_into().unwrap();
+                assert!(matches!(
+                    edit,
+                    PlatformRequest::ReplaceRange { length: 0, .. }
+                ));
+
+                field.fulfill(session, edit)
+            }
+
+            #[test]
+            fn typing_lands_after_the_copied_indentation() {
+                for (key, before, after) in [
+                    ('o', "o|ne\ntwo", "one\nx|\ntwo"),
+                    ('O', "one\nt|wo", "one\nx|\ntwo"),
+                    ('o', " |\tcat", " \tcat\n \tx|"),
+                    ('O', " |\tcat", " \tx|\n \tcat"),
+                    ('o', "|", "\nx|"),
+                    ('O', "|", "x|\n"),
+                    ('o', "a\r\n  b|c\r\nd", "a\r\n  bc\n  x|\r\nd"),
+                    ('O', "a\n  | \nend", "a\n   x|\n   \nend"),
+                ] {
+                    let mut session = normal_session();
+                    let mut field = FakeField::from_marked_text(before);
+                    let edited = insert_newline_with_queued_typing(
+                        &mut session,
+                        &mut field,
+                        key,
+                    );
+
+                    let entered = if key == 'O' {
+                        assert_eq!(edited.ui_state.mode, Mode::Normal);
+                        let [caret] = edited.requests.try_into().unwrap();
+                        assert!(matches!(
+                            caret,
+                            PlatformRequest::SetSelection { length: 0, .. }
+                        ));
+                        field.fulfill(&mut session, caret)
+                    } else {
+                        edited
+                    };
+
+                    assert_eq!(entered.ui_state.mode, Mode::Insert);
+                    let [delivery] = entered.requests.try_into().unwrap();
+                    let finished = field.fulfill(&mut session, delivery);
+
+                    assert_eq!(
+                        field.marked_text(),
+                        after,
+                        "{key} on {before:?}"
+                    );
+                    assert!(field.retained.is_empty());
+                    assert_eq!(finished.failure, None);
+                    assert!(finished.requests.is_empty());
+                }
+            }
+
+            #[test]
+            fn refused_move_above_discards_typing_on_the_original_line() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|bc");
+                let edited = insert_newline_with_queued_typing(
+                    &mut session,
+                    &mut field,
+                    'O',
+                );
+                let [
+                    PlatformRequest::SetSelection {
+                        session_id,
+                        operation_id,
+                        ..
+                    },
+                ] = edited.requests.as_slice()
+                else {
+                    panic!("expected a move to the new line");
+                };
+
+                let refused = session.handle_selection_change_reply(
+                    SelectionChangeReply {
+                        session_id: *session_id,
+                        operation_id: *operation_id,
+                        outcome: SelectionChangeOutcome::RefusedBeforeChange,
+                    },
+                );
+
+                assert_eq!(refused.ui_state.mode, Mode::Normal);
+                assert_eq!(
+                    refused.failure,
+                    Some(FieldSessionFailure::SelectionChangeRefused)
+                );
+                assert_only_discard(&refused, InputId(2));
+                assert_eq!(field.marked_text(), "\n|abc");
+            }
+
+            #[test]
+            fn single_line_fields_consume_both_keys_without_a_snapshot() {
+                let mut session = normal_session();
+                let mut field = FakeField::from_marked_text("a|bc");
+                field.facts.is_multiline = false;
+
+                for (id, key) in [(1, 'o'), (2, 'O')] {
+                    let response = field.type_char(&mut session, id, key);
+
+                    assert_eq!(response.decision, KeyHandlingDecision::Consume);
+                    assert_unchanged_update(&response.update);
+                    assert_eq!(field.marked_text(), "a|bc");
+                }
             }
         }
 
