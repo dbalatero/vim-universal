@@ -250,6 +250,7 @@ public enum PlatformRequest {
         operationId: UInt64,
         direction: HistoryDirection
     )
+    case readClipboard(sessionId: UInt64, operationId: UInt64)
     case writeClipboard(
         sessionId: UInt64,
         operationId: UInt64,
@@ -332,6 +333,11 @@ extension PlatformRequest {
                 sessionId: raw.session_id,
                 operationId: raw.operation_id,
                 direction: try HistoryDirection(raw.history_direction)
+            )
+        case VU_REQUEST_READ_CLIPBOARD:
+            self = .readClipboard(
+                sessionId: raw.session_id,
+                operationId: raw.operation_id
             )
         case VU_REQUEST_WRITE_CLIPBOARD:
             let text = UnsafeBufferPointer(start: raw.text, count: raw.text_len)
@@ -648,6 +654,32 @@ public final class FieldSession {
                 reply.readback = snapshot
                 return vu_session_reply_to_selection_change(handle, reply)
             }
+        }
+
+        return try consumeSessionUpdate(raw)
+    }
+
+    func replyToClipboardRead(
+        sessionId: UInt64,
+        operationId: UInt64,
+        text: String?
+    ) throws -> FieldSessionUpdate {
+        guard let handle else { throw SessionError.closedSession }
+
+        let units = Array((text ?? "").utf16)
+
+        let raw = units.withUnsafeBufferPointer { buffer in
+            let reply = VUClipboardReadReply(
+                session_id: sessionId,
+                operation_id: operationId,
+                has_text: text == nil ? 0 : 1,
+                text: buffer.baseAddress,
+                text_len: buffer.count
+            )
+
+            // Swift only guarantees lifetime of the buffer in this closure,
+            // so we want to call Rust within here
+            return vu_session_reply_to_clipboard_read(handle, reply)
         }
 
         return try consumeSessionUpdate(raw)
