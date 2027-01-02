@@ -4,6 +4,27 @@ import XCTest
 
 @testable import VimUniversalBridge
 
+private final class TestClipboard {
+    var text: String?
+}
+
+@MainActor
+private func testController(
+    clipboard: TestClipboard = TestClipboard(),
+    postEvent: @escaping (CGEvent, pid_t) -> Void = { _, _ in
+        XCTFail("Unexpected key event")
+    }
+) -> FieldSessionController {
+    FieldSessionController(
+        readClipboard: { clipboard.text },
+        writeClipboard: { text in
+            clipboard.text = text
+            return true
+        },
+        postEvent: postEvent
+    )
+}
+
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
     func testClipboardReadCallsTheReaderOncePerRequest() async throws {
@@ -28,21 +49,30 @@ final class FieldSessionControllerTests: XCTestCase {
                 },
                 postEvent: { _, _ in XCTFail("Unexpected key event") }
             )
-            // Supply the request directly while the app uses independent registers.
-            let update = FieldSessionUpdate(
-                uiState: session.uiState,
-                requests: [.readClipboard(sessionId: 7, operationId: 8)],
-                failure: nil
+            var editor = BridgeTestField(text: "cat")
+            _ = try editor.finishMotion(
+                session.submitKey(.escape, facts: focused.facts),
+                in: session
             )
 
+            let put = try session.submitKey(
+                .character("p"),
+                facts: focused.facts
+            )
             let result = try await controller.fulfillPlatformRequests(
-                in: update,
+                in: put.update,
                 for: focused
             )
 
             XCTAssertEqual(reads, 1)
             XCTAssertNil(result.failure)
-            XCTAssertTrue(result.requests.isEmpty)
+            if text == nil {
+                XCTAssertTrue(result.requests.isEmpty)
+            } else {
+                guard case .readFieldSnapshot? = result.requests.first else {
+                    return XCTFail("Expected a snapshot for readable text")
+                }
+            }
         }
     }
 
@@ -68,23 +98,37 @@ final class FieldSessionControllerTests: XCTestCase {
                 },
                 postEvent: { _, _ in XCTFail("Unexpected key event") }
             )
-            // The app still uses independent registers, so supply the request.
-            let update = FieldSessionUpdate(
-                uiState: session.uiState,
-                requests: [
-                    .writeClipboard(sessionId: 7, operationId: 8, text: "cat\n")
-                ],
-                failure: nil
+            var editor = BridgeTestField(text: "cat")
+            _ = try editor.finishMotion(
+                session.submitKey(.escape, facts: focused.facts),
+                in: session
             )
+            field.onReadSnapshot = {
+                .available(
+                    text: "cat",
+                    selection: NSRange(location: 0, length: 0)
+                )
+            }
 
+            _ = try session.submitKey(.character("y"), facts: focused.facts)
+            let yank = try session.submitKey(
+                .character("y"),
+                facts: focused.facts
+            )
             let result = try await controller.fulfillPlatformRequests(
-                in: update,
+                in: yank.update,
                 for: focused
             )
 
             XCTAssertEqual(writes, ["cat\n"])
             XCTAssertNil(result.failure)
             XCTAssertTrue(result.requests.isEmpty)
+
+            let next = try session.submitKey(
+                .character("i"),
+                facts: focused.facts
+            )
+            XCTAssertEqual(next.update.uiState.mode, .insert)
         }
     }
 
@@ -92,18 +136,13 @@ final class FieldSessionControllerTests: XCTestCase {
         let field = SnapshotProbeField()
         let session = try FieldSession()
         let facts = try XCTUnwrap(field.readInputFacts())
-        var text = BridgeTestField(text: "one two")
-        _ = try text.finishMotion(
+        var editor = BridgeTestField(text: "one two")
+        _ = try editor.finishMotion(
             session.submitKey(.escape, facts: facts),
             in: session
         )
-        field.onReadSnapshot = {
-            .available(
-                text: "one two",
-                selection: NSRange(location: 0, length: 0)
-            )
-        }
-        let controller = FieldSessionController()
+        let clipboard = TestClipboard()
+        let controller = testController(clipboard: clipboard)
         let focused = FieldSessionController.FocusedField(
             adapter: field,
             session: session,
@@ -113,15 +152,30 @@ final class FieldSessionControllerTests: XCTestCase {
 
         _ = try session.submitKey(.character("y"), facts: facts)
         let motion = try session.submitKey(.character("w"), facts: facts)
+        guard
+            case .readFieldSnapshot(let id, let operation)? =
+                motion.update.requests.first
+        else { return XCTFail("Expected a snapshot request") }
+        let yank = try session.replyToSnapshot(
+            sessionId: id,
+            operationId: operation,
+            outcome: .available(
+                text: editor.text,
+                selection: NSRange(location: editor.caret, length: 0)
+            )
+        )
+        guard case .highlightRange(_, 0, 4)? = yank.requests.first else {
+            return XCTFail("Expected a highlight over the first word and space")
+        }
+
         let result = try await controller.fulfillPlatformRequests(
-            in: motion.update,
+            in: yank,
             for: focused
         )
 
         XCTAssertNil(result.failure)
-        guard case .highlightRange(_, 0, 4)? = result.requests.first else {
-            return XCTFail("Expected a highlight over the first word and space")
-        }
+        XCTAssertEqual(clipboard.text, "one ")
+        XCTAssertTrue(result.requests.isEmpty)
     }
 
     func testEscapeEntersNormalAfterStaleSelectionReadback() async throws {
@@ -150,7 +204,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return .finished(readback: original)
         }
 
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: field)
         let event = try XCTUnwrap(CGEvent(source: nil))
 
@@ -197,7 +251,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return .finished(readback: selected)
         }
 
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: field)
         let event = try XCTUnwrap(CGEvent(source: nil))
 
@@ -246,7 +300,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return .finished(readback: original)
         }
 
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: field)
         let event = try XCTUnwrap(CGEvent(source: nil))
 
@@ -305,7 +359,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return .acquisitionFailed
         }
 
-        let update = try await FieldSessionController().fulfillPlatformRequests(
+        let update = try await testController().fulfillPlatformRequests(
             in: batch,
             for: focused,
         )
@@ -366,7 +420,7 @@ final class FieldSessionControllerTests: XCTestCase {
     }
 
     func testUnfocusedFieldRefusesXDeliveryAndDiscardsQueuedY() async throws {
-        let controller = FieldSessionController(postEvent: { _, _ in
+        let controller = testController(postEvent: { _, _ in
             XCTFail("A retained event was posted after focus changed")
         })
         let adapter = SnapshotProbeField()
@@ -442,7 +496,7 @@ final class FieldSessionControllerTests: XCTestCase {
     {
         var posts: [(event: CGEvent, pid: pid_t)] = []
         var duringFirstPost: (() -> Void)?
-        let controller = FieldSessionController(postEvent: { event, pid in
+        let controller = testController(postEvent: { event, pid in
             posts.append((event, pid))
             if posts.count == 1 { duringFirstPost?() }
         })
@@ -518,7 +572,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(element))
         XCTAssertEqual(
             controller.handleKey(.escape, targetPID: getpid(), event: event),
@@ -554,7 +608,7 @@ final class FieldSessionControllerTests: XCTestCase {
             "a😀b",
             selection: NSRange(location: 3, length: 0)
         )
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
         defer { try? controller.focusChanged(to: nil) }
         let event = try XCTUnwrap(CGEvent(source: nil))
@@ -584,7 +638,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
         defer { try? controller.focusChanged(to: nil) }
         let visible = NSApp.windows.filter { $0.isVisible }
@@ -626,7 +680,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(first.element))
         XCTAssertEqual(
             controller.handleKey(.escape, targetPID: getpid(), event: event),
@@ -664,7 +718,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: secondCaret
         )
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
 
         // Identify this controller's panel by showing it once on the first field.
         try controller.focusChanged(to: AXFieldAdapter(first.element))
@@ -712,7 +766,7 @@ final class FieldSessionControllerTests: XCTestCase {
         let second = try await testAXField("second")
         let adapter = AXFieldAdapter(first.element)
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: adapter)
 
         XCTAssertEqual(
@@ -737,7 +791,7 @@ final class FieldSessionControllerTests: XCTestCase {
     func testEscapePassesThroughAfterBlur() async throws {
         let field = try await testAXField("hello")
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
 
         try controller.focusChanged(to: nil)
@@ -761,7 +815,7 @@ final class FieldSessionControllerTests: XCTestCase {
         var undoEvents: [CGEventType] = []
         var redoEvents: [CGEventType] = []
         var restoredSelection: NSRange?
-        let controller = FieldSessionController { event, pid in
+        let controller = testController { event, pid in
             XCTAssertEqual(pid, getpid())
             XCTAssertEqual(
                 event.getIntegerValueField(.eventSourceUserData),
@@ -860,7 +914,7 @@ final class FieldSessionControllerTests: XCTestCase {
                 readback: .available(text: text, selection: selection)
             )
         }
-        let controller = FieldSessionController { event, _ in
+        let controller = testController { event, _ in
             if event.type == .keyDown {
                 selection = NSRange(location: 2, length: 2)
             }
@@ -903,7 +957,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return tap.handleEvent(event)
         }
 
-        let controller = FieldSessionController { event, pid in
+        let controller = testController { event, pid in
             XCTAssertEqual(deliver(event, to: pid), .passThrough)
             if event.type == .keyDown { editor.string = "abc" }
         }
@@ -948,7 +1002,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         var posts: [CGEventType] = []
-        let controller = FieldSessionController { event, _ in
+        let controller = testController { event, _ in
             // An empty undo stack leaves both text and selection unchanged.
             posts.append(event.type)
         }
@@ -977,7 +1031,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         var posts: [CGEventType] = []
-        let controller = FieldSessionController { event, pid in
+        let controller = testController { event, pid in
             XCTAssertEqual(pid, getpid())
             XCTAssertEqual(
                 event.getIntegerValueField(.keyboardEventKeycode),
@@ -1049,7 +1103,7 @@ final class FieldSessionControllerTests: XCTestCase {
             return .available(text: "one two", selection: word)
         }
 
-        let controller = FieldSessionController { event, _ in
+        let controller = testController { event, _ in
             XCTAssertGreaterThan(
                 selectionReads,
                 1,
@@ -1101,7 +1155,7 @@ final class FieldSessionControllerTests: XCTestCase {
             XCTAssertEqual(length, 4)
             return .finished(readback: snapshot)
         }
-        let controller = FieldSessionController { _, _ in
+        let controller = testController { _, _ in
             XCTFail("Backspace requires a verified nonempty selection")
         }
         try controller.focusChanged(to: field)
@@ -1131,7 +1185,7 @@ final class FieldSessionControllerTests: XCTestCase {
 
     func testEscapePassesThroughWithoutAFocusedField() throws {
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
 
         XCTAssertEqual(
             controller.handleKey(.escape, targetPID: getpid(), event: event),
@@ -1145,7 +1199,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         let fieldPID = getpid()
         let otherPID = getppid()
         try controller.focusChanged(to: AXFieldAdapter(element))
@@ -1189,7 +1243,7 @@ final class FieldSessionControllerTests: XCTestCase {
     func testControlEscapePassesThroughInInsertMode() async throws {
         let field = try await testAXField("hello")
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(field.element))
 
         XCTAssertEqual(
@@ -1210,7 +1264,7 @@ final class FieldSessionControllerTests: XCTestCase {
             selection: NSRange(location: 1, length: 0)
         )
         let event = try XCTUnwrap(CGEvent(source: nil))
-        let controller = FieldSessionController()
+        let controller = testController()
         try controller.focusChanged(to: AXFieldAdapter(element))
 
         XCTAssertEqual(
@@ -1281,6 +1335,18 @@ final class ReplacementTests: XCTestCase {
             expectedText: "\t \n\t cat",
             expectedCaret: 2,
             entersInsert: true
+        )
+    }
+
+    func testPutUsesAnExternalCopyAfterALinewiseYank() async throws {
+        try await checkReplacement(
+            in: "abc",
+            keys: "yyp",
+            externalCopyBeforePut: "xy",
+            range: NSRange(location: 2, length: 0),
+            payloads: ["xy"],
+            expectedText: "abxyc",
+            expectedCaret: 3
         )
     }
 
@@ -1449,6 +1515,7 @@ final class ReplacementTests: XCTestCase {
         in original: String,
         isMultiline: Bool = true,
         keys: String,
+        externalCopyBeforePut: String? = nil,
         range: NSRange,
         payloads: [String],
         expectedText: String,
@@ -1482,7 +1549,8 @@ final class ReplacementTests: XCTestCase {
             return .finished(readback: snapshot())
         }
 
-        let controller = FieldSessionController { event, pid in
+        let clipboard = TestClipboard()
+        let controller = testController(clipboard: clipboard) { event, pid in
             XCTAssertEqual(pid, getpid())
 
             let index = posts.count / 2
@@ -1527,6 +1595,10 @@ final class ReplacementTests: XCTestCase {
         XCTAssertEqual(press(.escape), .consume)
         await waitForQueuedKeyWork()
         for key in keys.unicodeScalars {
+            if let externalCopyBeforePut, key == "p" || key == "P" {
+                clipboard.text = externalCopyBeforePut
+            }
+
             XCTAssertEqual(press(.character(key)), .consume)
             await waitForQueuedKeyWork()
         }
@@ -1565,7 +1637,7 @@ final class ReplacementTests: XCTestCase {
             attempts += 1
             return .finished(readback: wrongRange)
         }
-        let controller = FieldSessionController { _, _ in
+        let controller = testController { _, _ in
             XCTFail(
                 "A mismatched selection must never receive replacement text"
             )
