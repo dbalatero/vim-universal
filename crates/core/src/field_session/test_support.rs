@@ -1,8 +1,9 @@
 use super::protocol::CompositionState;
 use super::*;
+use crate::config::ClipboardMode;
+use crate::config::test_support::{independent_store, unnamed_plus_store};
 use crate::field_snapshot::FieldSnapshot;
 use crate::key::Modifiers;
-use crate::registers::ClipboardMode;
 use std::ops::Range;
 
 struct HistoryEntry {
@@ -44,7 +45,7 @@ impl FakeField {
         Self {
             facts: supported_field_facts(),
             text,
-            registers: Registers::new(ClipboardMode::Independent),
+            registers: Registers::new(independent_store()),
             clipboard: None,
             selection,
             undo_history: Vec::new(),
@@ -344,6 +345,10 @@ impl FakeField {
     }
 }
 
+pub(crate) fn session_clipboard_mode(session: &FieldSession) -> ClipboardMode {
+    session.config.get().clipboard.mode
+}
+
 pub(super) fn supported_field_facts() -> FieldInputFacts {
     FieldInputFacts {
         can_read_text_and_selection: true,
@@ -461,8 +466,10 @@ pub(crate) fn prepare_pending_clipboard_write(
     session: &mut FieldSession,
 ) -> FieldSessionUpdate {
     session.mode = Mode::Normal;
+    // Keep the FFI test's clipboard policy local to this session and fake field.
+    session.config = unnamed_plus_store();
     let mut field = FakeField::from_marked_text("|one two three");
-    field.registers = Registers::new(ClipboardMode::UnnamedPlus);
+    field.registers = Registers::new(session.config.clone());
 
     let deletion = queue_motion_behind_deletion(session, &mut field);
     field.fulfill(session, deletion)

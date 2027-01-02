@@ -10,6 +10,7 @@ exports_files(["Cargo.toml"])
 rust_library(
     name = "core",
     srcs = [
+        "src/config.rs",
         "src/ffi.rs",
         "src/ffi/session_registry.rs",
         "src/field_session.rs",

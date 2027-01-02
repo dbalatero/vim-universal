@@ -2,6 +2,7 @@
 #[macro_use(assert_eq)]
 extern crate pretty_assertions;
 
+mod config;
 mod ffi;
 mod field_session;
 mod field_snapshot;
