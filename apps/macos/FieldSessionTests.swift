@@ -123,6 +123,36 @@ final class FieldSessionTests: XCTestCase {
         }
     }
 
+    func testClipboardReadDecodesBothRequestIDs() throws {
+        var raw = VUPlatformRequest()
+        raw.request_type = VU_REQUEST_READ_CLIPBOARD
+        raw.session_id = 7
+        raw.operation_id = 8
+
+        let request = try PlatformRequest(raw)
+
+        guard case .readClipboard(7, 8) = request else {
+            return XCTFail("Expected a clipboard read with both request IDs")
+        }
+    }
+
+    func testClipboardReadReplyRejectsAClosedSession() throws {
+        let session = try FieldSession()
+        try session.close()
+
+        XCTAssertThrowsError(
+            try session.replyToClipboardRead(
+                sessionId: 7,
+                operationId: 8,
+                text: nil
+            )
+        ) { error in
+            guard case SessionError.closedSession = error else {
+                return XCTFail("Expected closedSession, got \(error)")
+            }
+        }
+    }
+
     func testClipboardWriteCopiesUTF16BeforeReleasingTheUpdate() throws {
         let expected = Array("e\u{301}\0\u{1F600}\r\n".utf16)
         var units = expected
@@ -501,6 +531,7 @@ final class FieldSessionTests: XCTestCase {
             case discardInputs
             case deliverInputs
             case historyStep
+            case readClipboard
             case writeClipboard
         }
 
@@ -545,6 +576,8 @@ final class FieldSessionTests: XCTestCase {
                 throw UnexpectedRequest.deliverInputs
             case .historyStep:
                 throw UnexpectedRequest.historyStep
+            case .readClipboard:
+                throw UnexpectedRequest.readClipboard
             case .writeClipboard:
                 throw UnexpectedRequest.writeClipboard
             }

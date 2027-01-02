@@ -47,6 +47,9 @@ public final class FieldSessionController {
     // Injected function to post key events
     private let postEvent: (CGEvent, pid_t) -> Void
 
+    // Injected function to read from the clipboard
+    private let readClipboard: () -> String?
+
     // Injected function to write to clipboard
     private let writeClipboard: (String) -> Bool
 
@@ -57,6 +60,9 @@ public final class FieldSessionController {
         }
     ) {
         self.init(
+            readClipboard: {
+                NSPasteboard.general.string(forType: .string)
+            },
             writeClipboard: { text in
                 let clipboard = NSPasteboard.general
                 clipboard.clearContents()
@@ -68,11 +74,13 @@ public final class FieldSessionController {
     }
 
     public init(
+        readClipboard: @escaping () -> String?,
         writeClipboard: @escaping (String) -> Bool,
         postEvent: @escaping (CGEvent, pid_t) -> Void,
     ) {
         focused = nil
 
+        self.readClipboard = readClipboard
         self.writeClipboard = writeClipboard
         self.postEvent = postEvent
     }
@@ -643,6 +651,18 @@ public final class FieldSessionController {
                         sessionId: sessionId,
                         operationId: operationId,
                         outcome: outcome
+                    )
+
+                    guard self.focused?.session === field.session else {
+                        return update
+                    }
+
+                    pendingUpdates.append(update)
+                case .readClipboard(let sessionId, let operationId):
+                    let update = try field.session.replyToClipboardRead(
+                        sessionId: sessionId,
+                        operationId: operationId,
+                        text: readClipboard(),
                     )
 
                     guard self.focused?.session === field.session else {

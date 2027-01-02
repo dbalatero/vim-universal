@@ -6,6 +6,46 @@ import XCTest
 
 @MainActor
 final class FieldSessionControllerTests: XCTestCase {
+    func testClipboardReadCallsTheReaderOncePerRequest() async throws {
+        for text: String? in [nil, "", "e\u{301}\0\u{1F600}\r\n"] {
+            let field = SnapshotProbeField()
+            let session = try FieldSession()
+            let focused = FieldSessionController.FocusedField(
+                adapter: field,
+                session: session,
+                facts: try XCTUnwrap(field.readInputFacts()),
+                processID: getpid()
+            )
+            var reads = 0
+            let controller = FieldSessionController(
+                readClipboard: {
+                    reads += 1
+                    return text
+                },
+                writeClipboard: { _ in
+                    XCTFail("Unexpected clipboard write")
+                    return false
+                },
+                postEvent: { _, _ in XCTFail("Unexpected key event") }
+            )
+            // Supply the request directly while the app uses independent registers.
+            let update = FieldSessionUpdate(
+                uiState: session.uiState,
+                requests: [.readClipboard(sessionId: 7, operationId: 8)],
+                failure: nil
+            )
+
+            let result = try await controller.fulfillPlatformRequests(
+                in: update,
+                for: focused
+            )
+
+            XCTAssertEqual(reads, 1)
+            XCTAssertNil(result.failure)
+            XCTAssertTrue(result.requests.isEmpty)
+        }
+    }
+
     func testClipboardWriteCompletesOnceOnSuccessAndFailure() async throws {
         for success in [true, false] {
             let field = SnapshotProbeField()
@@ -18,6 +58,10 @@ final class FieldSessionControllerTests: XCTestCase {
             )
             var writes: [String] = []
             let controller = FieldSessionController(
+                readClipboard: {
+                    XCTFail("Unexpected clipboard read")
+                    return nil
+                },
                 writeClipboard: { text in
                     writes.append(text)
                     return success
