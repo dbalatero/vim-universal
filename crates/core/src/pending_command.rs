@@ -159,9 +159,19 @@ impl PendingCommand {
                     VimKey(Char('c'), Plain) => {
                         self.handle_operator(VimOperator::Change, mode, count)
                     }
+                    VimKey(Char('C'), Plain) if mode.is_visual() => self
+                        .complete_selection_operator(
+                            VimOperator::Change,
+                            SelectionTarget::Linewise,
+                        ),
                     VimKey(Char('d'), Plain) => {
                         self.handle_operator(VimOperator::Delete, mode, count)
                     }
+                    VimKey(Char('D'), Plain) if mode.is_visual() => self
+                        .complete_selection_operator(
+                            VimOperator::Delete,
+                            SelectionTarget::Linewise,
+                        ),
                     VimKey(Char('e'), Plain) => {
                         self.complete_motion(VimMotion::WordEnd { count })
                     }
@@ -273,7 +283,7 @@ impl PendingCommand {
                     }
 
                     // guard against unimplemented visual mode commands
-                    _ if matches!(mode, Mode::Visual(_)) => {
+                    _ if mode.is_visual() => {
                         *self = Self::new();
                         VimParseResult::Unsupported
                     }
@@ -488,13 +498,11 @@ impl PendingCommand {
         mode: Mode,
         count: u32,
     ) -> VimParseResult {
-        if matches!(mode, Mode::Visual(_)) {
-            *self = Self::new();
-
-            return VimParseResult::Complete(VimCommand::Operate {
+        if mode.is_visual() {
+            return self.complete_selection_operator(
                 operator,
-                target: OperatorTarget::Selection,
-            });
+                SelectionTarget::Characterwise,
+            );
         }
 
         if let Some(pending) = &self.pending_operator {
@@ -514,6 +522,19 @@ impl PendingCommand {
             count: self.count.take(),
         });
         VimParseResult::Pending
+    }
+
+    fn complete_selection_operator(
+        &mut self,
+        operator: VimOperator,
+        target: SelectionTarget,
+    ) -> VimParseResult {
+        *self = Self::new();
+
+        VimParseResult::Complete(VimCommand::Operate {
+            operator,
+            target: OperatorTarget::Selection(target),
+        })
     }
 
     fn complete_motion(&mut self, motion: VimMotion) -> VimParseResult {
@@ -602,11 +623,17 @@ pub(crate) enum VimMotion {
     },
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionTarget {
+    Characterwise,
+    Linewise,
+}
+
 /// How to determine the range an operator acts on.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum OperatorTarget {
     Motion(VimMotion),
-    Selection,
+    Selection(SelectionTarget),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -778,7 +805,9 @@ mod tests {
                     result,
                     VimParseResult::Complete(VimCommand::Operate {
                         operator: VimOperator::Replace('x'),
-                        target: OperatorTarget::Selection,
+                        target: OperatorTarget::Selection(
+                            SelectionTarget::Characterwise
+                        ),
                     })
                 ));
                 assert!(pending.display_text().is_empty());
